@@ -22,11 +22,9 @@ export function useStatistics() {
     loading.value = true;
     error.value = null;
     
-    if (!globalFetchPromise) {
-      globalFetchPromise = invoke<InstanceStats[]>('get_all_stats').finally(() => {
-        globalFetchPromise = null;
-      });
-    }
+    globalFetchPromise ??= invoke<InstanceStats[]>('get_all_stats').finally(() => {
+      globalFetchPromise = null;
+    });
 
     try {
       allStats.value = await globalFetchPromise;

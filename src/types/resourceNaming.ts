@@ -109,7 +109,7 @@ export interface TranslationLookupResult {
 }
 
 export interface UnifiedModProject {
-  source: 'modrinth' | 'curseforge' | string;
+  source: 'modrinth' | 'curseforge' | (string & {});
   project_id: string;
   slug: string;
   title: string;

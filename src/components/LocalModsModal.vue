@@ -47,6 +47,7 @@
             <img
               v-if="mod.iconUrl && !mod.iconError"
               :src="convertFileSrc(mod.iconUrl)"
+              :alt="mod.name || mod.filename"
               class="w-full h-full object-cover"
               @error="mod.iconError = true"
             />

@@ -95,7 +95,7 @@ async function copyLogs() {
           <!-- Crash Log Display -->
           <div class="flex-1 mt-4 mb-2 overflow-hidden flex flex-col min-h-0">
             <div class="flex items-center justify-between mb-2">
-              <label class="text-sm font-medium">{{ $t('crash.viewLog') }}</label>
+              <label for="crash-report-log-viewer" class="text-sm font-medium">{{ $t('crash.viewLog') }}</label>
               <button
                 @click="copyLogs"
                 class="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border rounded-md hover:bg-muted transition-colors"
@@ -105,6 +105,7 @@ async function copyLogs() {
               </button>
             </div>
             <textarea
+              id="crash-report-log-viewer"
               readonly
               :value="formattedLogs"
               class="crash-log-scrollbar flex-1 w-full px-3 py-2 font-mono text-xs bg-black text-green-400 rounded-lg resize-none border-0 focus:ring-0"

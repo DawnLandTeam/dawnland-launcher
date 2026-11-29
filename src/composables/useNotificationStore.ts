@@ -32,7 +32,7 @@ export const useNotificationStore = () => {
   };
 
   const addNotification = (payload: Omit<NotificationMessage, 'timestamp' | 'status' | 'id'> & { id?: string | number, status?: 'unread' | 'read' }) => {
-    const id = payload.id !== undefined ? payload.id : `notif_${nextId++}`;
+    const id = payload.id ?? `notif_${nextId++}`;
     
     // Check if it already exists (to prevent duplicates if manually using add instead of update)
     const existingIndex = notifications.value.findIndex(n => n.id === id);
@@ -49,10 +49,10 @@ export const useNotificationStore = () => {
       transient: payload.transient
     };
 
-    if (existingIndex !== -1) {
-      notifications.value[existingIndex] = newNotif;
-    } else {
+    if (existingIndex === -1) {
       notifications.value.unshift(newNotif);
+    } else {
+      notifications.value[existingIndex] = newNotif;
     }
 
     if (newNotif.isPopup) {
@@ -62,7 +62,19 @@ export const useNotificationStore = () => {
 
   const updateNotification = (id: string | number, payload: Partial<Omit<NotificationMessage, 'id' | 'timestamp'>>) => {
     const index = notifications.value.findIndex(n => n.id === id);
-    if (index !== -1) {
+    if (index === -1) {
+      // If it doesn't exist, create it
+      addNotification({
+        id,
+        title: payload.title || 'Notification',
+        description: payload.description,
+        type: payload.type || 'info',
+        isPopup: payload.isPopup ?? true,
+        duration: payload.duration ?? 3000,
+        status: payload.status || 'unread',
+        transient: payload.transient
+      });
+    } else {
       const existing = notifications.value[index];
       const updated = { ...existing, ...payload };
       notifications.value[index] = updated;
@@ -76,25 +88,13 @@ export const useNotificationStore = () => {
         // If it's no longer a popup, clear any existing timeout
         clearPopupTimeout(id);
       }
-    } else {
-      // If it doesn't exist, create it
-      addNotification({
-        id,
-        title: payload.title || 'Notification',
-        description: payload.description,
-        type: payload.type || 'info',
-        isPopup: payload.isPopup ?? true,
-        duration: payload.duration ?? 3000,
-        status: payload.status || 'unread',
-        transient: payload.transient
-      });
     }
   };
 
   const schedulePopupHide = (id: string | number, duration: number) => {
     clearPopupTimeout(id);
     if (duration > 0) {
-      const timeoutId = window.setTimeout(() => {
+      const timeoutId = globalThis.setTimeout(() => {
         const index = notifications.value.findIndex(n => n.id === id);
         if (index !== -1) {
           if (notifications.value[index].transient) {
@@ -111,7 +111,7 @@ export const useNotificationStore = () => {
 
   const clearPopupTimeout = (id: string | number) => {
     if (popupTimeouts.has(id)) {
-      window.clearTimeout(popupTimeouts.get(id));
+      globalThis.clearTimeout(popupTimeouts.get(id));
       popupTimeouts.delete(id);
     }
   };

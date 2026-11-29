@@ -286,11 +286,11 @@ const getValidMcVersions = (f: UnifiedModFile): string[] => {
 
 const getLoaderName = (f: UnifiedModFile) => {
   const versions = f.mc_versions || [];
-  const lowerVers = versions.map(v => v.toLowerCase());
-  if (lowerVers.includes('forge')) return 'Forge';
-  if (lowerVers.includes('neoforge')) return 'NeoForge';
-  if (lowerVers.includes('fabric')) return 'Fabric';
-  if (lowerVers.includes('quilt')) return 'Quilt';
+  const lowerVers = new Set(versions.map(v => v.toLowerCase()));
+  if (lowerVers.has('forge')) return 'Forge';
+  if (lowerVers.has('neoforge')) return 'NeoForge';
+  if (lowerVers.has('fabric')) return 'Fabric';
+  if (lowerVers.has('quilt')) return 'Quilt';
   return 'Unknown';
 };
 
@@ -918,7 +918,7 @@ onUnmounted(() => {
           <!-- Version Selector -->
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div class="space-y-2">
-              <label class="text-sm font-medium text-neutral-700 dark:text-neutral-300">游戏版本 (MC Version)</label>
+              <span class="block text-sm font-medium text-neutral-700 dark:text-neutral-300">游戏版本 (MC Version)</span>
               <DSelect
                 v-model="selectedGroupVersion"
                 :options="mcVersionOptions"
@@ -926,7 +926,7 @@ onUnmounted(() => {
               />
             </div>
             <div class="space-y-2">
-              <label class="text-sm font-medium text-neutral-700 dark:text-neutral-300">{{ $t('downloads.modFileVersion') }}</label>
+              <span class="block text-sm font-medium text-neutral-700 dark:text-neutral-300">{{ $t('downloads.modFileVersion') }}</span>
               <DSelect
                 v-model="selectedFileId"
                 :options="filteredFileOptions"
@@ -949,7 +949,7 @@ onUnmounted(() => {
             </div>
             
             <div v-else-if="pendingDependencies.length > 0" class="space-y-2">
-              <label class="text-sm font-medium text-neutral-700 dark:text-neutral-300">{{ $t('downloads.detectedDependencies') }}</label>
+              <span class="block text-sm font-medium text-neutral-700 dark:text-neutral-300">{{ $t('downloads.detectedDependencies') }}</span>
               <div class="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800/50 rounded-lg p-3 space-y-2 max-h-40 overflow-y-auto">
                 <div v-for="dep in pendingDependencies" :key="dep.project_id" class="flex items-center gap-2 text-sm text-amber-800 dark:text-amber-300">
                   <Info class="h-4 w-4 shrink-0" />

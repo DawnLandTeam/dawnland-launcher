@@ -86,6 +86,30 @@ registerLogUiSink((entry) => {
   trimGlobalLogs();
 });
 
+async function listLogFiles(): Promise<LogFileInfo[]> {
+  return invoke<LogFileInfo[]>('list_log_files');
+}
+
+async function readLogFile(filename: string, tailLines = 500): Promise<string[]> {
+  return invoke<string[]>('read_log_file', { filename, tailLines });
+}
+
+async function openLogDirectory(): Promise<void> {
+  await invoke('open_log_directory');
+}
+
+async function exportDiagnosticLogs(
+  destPath: string,
+  includeGameLogs = false,
+  instanceId?: string,
+): Promise<string> {
+  return invoke<string>('export_diagnostic_logs', {
+    destPath,
+    includeGameLogs,
+    instanceId: instanceId ?? null,
+  });
+}
+
 export function useLogStore() {
   async function loadLogConfig(): Promise<EffectiveLogConfig> {
     const config = await invoke<EffectiveLogConfig>('get_log_config');
@@ -172,30 +196,6 @@ export function useLogStore() {
           `[${log.timestamp}] [${log.level.toUpperCase()}] [${log.target}] ${log.message}`,
       )
       .join('\n');
-  }
-
-  async function listLogFiles(): Promise<LogFileInfo[]> {
-    return invoke<LogFileInfo[]>('list_log_files');
-  }
-
-  async function readLogFile(filename: string, tailLines = 500): Promise<string[]> {
-    return invoke<string[]>('read_log_file', { filename, tailLines });
-  }
-
-  async function openLogDirectory(): Promise<void> {
-    await invoke('open_log_directory');
-  }
-
-  async function exportDiagnosticLogs(
-    destPath: string,
-    includeGameLogs = false,
-    instanceId?: string,
-  ): Promise<string> {
-    return invoke<string>('export_diagnostic_logs', {
-      destPath,
-      includeGameLogs,
-      instanceId: instanceId ?? null,
-    });
   }
 
   function __resetForTest(): void {

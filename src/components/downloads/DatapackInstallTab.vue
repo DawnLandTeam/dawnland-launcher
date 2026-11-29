@@ -239,14 +239,14 @@ const getValidMcVersions = (f: UnifiedModFile): string[] => {
 
 const getLoaderName = (f: UnifiedModFile) => {
   const versions = f.mc_versions || [];
-  const lowerVers = versions.map(v => v.toLowerCase());
+  const lowerVers = new Set(versions.map(v => v.toLowerCase()));
   const foundLoaders = [];
-  if (lowerVers.includes('forge')) foundLoaders.push('Forge');
-  if (lowerVers.includes('neoforge')) foundLoaders.push('NeoForge');
-  if (lowerVers.includes('fabric')) foundLoaders.push('Fabric');
-  if (lowerVers.includes('quilt')) foundLoaders.push('Quilt');
-  if (lowerVers.includes('optifine')) foundLoaders.push('OptiFine');
-  if (lowerVers.includes('iris')) foundLoaders.push('Iris');
+  if (lowerVers.has('forge')) foundLoaders.push('Forge');
+  if (lowerVers.has('neoforge')) foundLoaders.push('NeoForge');
+  if (lowerVers.has('fabric')) foundLoaders.push('Fabric');
+  if (lowerVers.has('quilt')) foundLoaders.push('Quilt');
+  if (lowerVers.has('optifine')) foundLoaders.push('OptiFine');
+  if (lowerVers.has('iris')) foundLoaders.push('Iris');
   
   if (foundLoaders.length > 0) return foundLoaders.join(' / ');
   return 'Unknown';
@@ -254,13 +254,13 @@ const getLoaderName = (f: UnifiedModFile) => {
 
 const getLoaderIcon = (f: UnifiedModFile) => {
   const versions = f.mc_versions || [];
-  const lowerVers = versions.map(v => v.toLowerCase());
+  const lowerVers = new Set(versions.map(v => v.toLowerCase()));
   
   let primaryLoader = '';
-  if (lowerVers.includes('fabric')) primaryLoader = 'fabric';
-  else if (lowerVers.includes('quilt')) primaryLoader = 'quilt';
-  else if (lowerVers.includes('neoforge')) primaryLoader = 'neoforge';
-  else if (lowerVers.includes('forge')) primaryLoader = 'forge';
+  if (lowerVers.has('fabric')) primaryLoader = 'fabric';
+  else if (lowerVers.has('quilt')) primaryLoader = 'quilt';
+  else if (lowerVers.has('neoforge')) primaryLoader = 'neoforge';
+  else if (lowerVers.has('forge')) primaryLoader = 'forge';
   
   if (primaryLoader) {
     return h('img', { src: `/${primaryLoader}.png`, class: 'w-4 h-4 object-contain opacity-80', alt: primaryLoader });
@@ -741,7 +741,7 @@ onUnmounted(() => {
           <!-- Version Selector -->
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div class="space-y-2">
-              <label class="text-sm font-medium text-neutral-700 dark:text-neutral-300">{{ $t('downloads.mcVersion') }}</label>
+              <span class="block text-sm font-medium text-neutral-700 dark:text-neutral-300">{{ $t('downloads.mcVersion') }}</span>
               <DSelect
                 v-model="selectedGroupVersion"
                 :options="mcVersionOptions"
@@ -749,7 +749,7 @@ onUnmounted(() => {
               />
             </div>
             <div class="space-y-2">
-              <label class="text-sm font-medium text-neutral-700 dark:text-neutral-300">{{ $t('downloads.modFileVersion') }}</label>
+              <span class="block text-sm font-medium text-neutral-700 dark:text-neutral-300">{{ $t('downloads.modFileVersion') }}</span>
               <DSelect
                 v-model="selectedFileId"
                 :options="filteredFileOptions"

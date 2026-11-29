@@ -805,9 +805,9 @@ onUnmounted(() => {
 
       <!-- Instance Selector -->
       <div v-if="!requireWorldSelectionOnly" class="space-y-1.5">
-        <label class="text-xs font-medium text-neutral-700 dark:text-zinc-300">
+        <span class="block text-xs font-medium text-neutral-700 dark:text-zinc-300">
           {{ t('dropInstall.targetInstanceLabel', 'Target Instance') }}
-        </label>
+        </span>
         <DSelect
           v-model="selectedTargetInstanceId"
           :options="availableInstanceOptions"
@@ -821,9 +821,9 @@ onUnmounted(() => {
 
       <!-- World Selector (when Datapack is included) -->
       <div v-if="pendingNeedsWorldSelection" class="space-y-1.5">
-        <label class="text-xs font-medium text-neutral-700 dark:text-zinc-300">
+        <span class="block text-xs font-medium text-neutral-700 dark:text-zinc-300">
           {{ t('dropInstall.targetWorldLabel', 'Target World (Datapack)') }}
-        </label>
+        </span>
         <DSelect
           v-model="selectedTargetWorld"
           :options="worldOptions"
@@ -874,10 +874,11 @@ onUnmounted(() => {
       </div>
 
       <div class="space-y-1.5">
-        <label class="text-xs font-medium text-neutral-700 dark:text-zinc-300">
+        <label for="drop-modpack-instance-name" class="block text-xs font-medium text-neutral-700 dark:text-zinc-300">
           {{ t('install.instanceName', 'Instance Name') }}
         </label>
         <DInput
+          id="drop-modpack-instance-name"
           v-model="modpackInstanceName"
           :placeholder="t('modpacks.defaultInstanceName', 'Enter instance name')"
           @update:model-value="modpackNameError = null"

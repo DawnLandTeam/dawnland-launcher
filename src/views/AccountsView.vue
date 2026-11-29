@@ -155,7 +155,8 @@ function getFaviconUrl(url: string | undefined): string | null {
   try {
     const urlObj = new URL(url);
     return `${urlObj.protocol}//${urlObj.host}/favicon.ico`;
-  } catch (e) {
+  } catch {
+    // Invalid URL format; omit favicon
     return null;
   }
 }
@@ -447,11 +448,11 @@ function isAuthlibAccount(account: Account): boolean {
 onMounted(async () => {
   trackEvent("Accounts Viewed");
   await loadAccounts();
-  window.addEventListener('authlib-servers-updated', loadAuthlibServers);
+  globalThis.addEventListener('authlib-servers-updated', loadAuthlibServers);
 });
 
 onUnmounted(() => {
-  window.removeEventListener('authlib-servers-updated', loadAuthlibServers);
+  globalThis.removeEventListener('authlib-servers-updated', loadAuthlibServers);
 });
 
 watch(
@@ -554,6 +555,7 @@ watch(
                 <img 
                   v-if="!faviconErrors[account.id] && getFaviconUrl(account.authlibUrl)" 
                   :src="getFaviconUrl(account.authlibUrl)!" 
+                  :alt="account.authlibServerName || account.username"
                   class="w-3 h-3 shrink-0 mt-[2px] rounded-sm object-cover" 
                   @error="handleFaviconError(account.id)" 
                 />
@@ -578,7 +580,7 @@ watch(
 
           <!-- Account Type Selection -->
           <div class="space-y-3">
-            <label class="text-sm font-medium">{{ $t('accounts.type') }}</label>
+            <span class="block text-sm font-medium">{{ $t('accounts.type') }}</span>
             <div class="flex gap-3">
               <button
                 class="flex-1 flex flex-col items-center gap-2 rounded-lg border-2 p-4 transition-all"
@@ -618,8 +620,9 @@ watch(
 
           <!-- Offline Account Form -->
           <div v-if="selectedAccountType === 'offline'" class="mt-4 space-y-3">
-            <label class="text-sm font-medium">{{ $t('accounts.username') }}</label>
+            <label for="accounts-offline-username" class="block text-sm font-medium">{{ $t('accounts.username') }}</label>
             <DInput
+              id="accounts-offline-username"
               v-model="newUsername"
               :placeholder="$t('accounts.enterUsername')"
               @keyup.enter="addOfflineAccount"
@@ -748,7 +751,7 @@ watch(
               </div>
               
               <div class="space-y-1">
-                <label class="text-sm font-medium">{{ $t('accounts.authServer') }}</label>
+                <span class="block text-sm font-medium">{{ $t('accounts.authServer') }}</span>
                 <DSelect
                   v-model="authlibUrl"
                   :options="authlibServerOptions"
@@ -759,14 +762,16 @@ watch(
               <!-- Login Form -->
               <div v-if="!authlibProfiles" class="space-y-3">
                 <div class="space-y-1">
-                  <label class="text-sm font-medium">{{ $t('accounts.emailOrUsername') }}</label>
+                  <label for="accounts-authlib-username" class="block text-sm font-medium">{{ $t('accounts.emailOrUsername') }}</label>
                   <DInput
+                    id="accounts-authlib-username"
                     v-model="authlibUsername"
                   />
                 </div>
                 <div class="space-y-1">
-                  <label class="text-sm font-medium">{{ $t('accounts.password') }}</label>
+                  <label for="accounts-authlib-password" class="block text-sm font-medium">{{ $t('accounts.password') }}</label>
                   <DInput
+                    id="accounts-authlib-password"
                     v-model="authlibPassword"
                     type="password"
                     @keyup.enter="addAuthlibAccount"

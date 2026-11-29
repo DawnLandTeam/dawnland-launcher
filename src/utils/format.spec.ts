@@ -8,7 +8,7 @@ describe('format utilities', () => {
       expect(formatBytes(-10)).toBe('0 B');
       expect(formatBytes(undefined)).toBe('0 B');
       expect(formatBytes(null)).toBe('0 B');
-      expect(formatBytes(NaN)).toBe('0 B');
+      expect(formatBytes(Number.NaN)).toBe('0 B');
     });
 
     it('formats bytes correctly', () => {
@@ -26,7 +26,7 @@ describe('format utilities', () => {
       expect(formatSpeed(-100)).toBe('');
       expect(formatSpeed(undefined)).toBe('');
       expect(formatSpeed(null)).toBe('');
-      expect(formatSpeed(NaN)).toBe('');
+      expect(formatSpeed(Number.NaN)).toBe('');
     });
 
     it('formats speed with correct units', () => {

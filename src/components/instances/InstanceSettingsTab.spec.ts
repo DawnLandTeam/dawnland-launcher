@@ -27,38 +27,38 @@ vi.mock('../../composables/useLaunchState', () => ({
   isInstanceActive: () => false,
 }));
 
+function mockBackendConfig(configOverride: Record<string, unknown> = {}) {
+  vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+    switch (cmd) {
+      case 'get_system_memory':
+        return { totalMb: 16384, recommendedMaxMb: 4096 };
+      case 'load_launcher_settings':
+        return { globalMaxMemory: 4096 };
+      case 'scan_local_javas':
+        return [];
+      case 'get_instance_config':
+        return {
+          windowWidth: 1280,
+          windowHeight: 720,
+          windowBehavior: 'keep',
+          showGameLog: false,
+          ...configOverride,
+        };
+      case 'get_jvm_tuning_preview':
+        return null;
+      case 'save_instance_config':
+        return undefined;
+      default:
+        return undefined;
+    }
+  });
+}
+
 describe('InstanceSettingsTab - Prelaunch Mod Dependency Check Switch', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     i18n.global.locale.value = 'zh-CN';
   });
-
-  function mockBackendConfig(configOverride: Record<string, unknown> = {}) {
-    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-      switch (cmd) {
-        case 'get_system_memory':
-          return { totalMb: 16384, recommendedMaxMb: 4096 };
-        case 'load_launcher_settings':
-          return { globalMaxMemory: 4096 };
-        case 'scan_local_javas':
-          return [];
-        case 'get_instance_config':
-          return {
-            windowWidth: 1280,
-            windowHeight: 720,
-            windowBehavior: 'keep',
-            showGameLog: false,
-            ...configOverride,
-          };
-        case 'get_jvm_tuning_preview':
-          return null;
-        case 'save_instance_config':
-          return undefined;
-        default:
-          return undefined;
-      }
-    });
-  }
 
   it('shows the prelaunch check toggle with translated copy for modded instances and saves changes', async () => {
     mockBackendConfig();

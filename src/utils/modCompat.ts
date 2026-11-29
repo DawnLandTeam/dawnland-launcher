@@ -18,7 +18,7 @@ export interface CompatTargetInstance {
 function parseVersion(v: string): number[] | null {
   const cleaned = v.trim().replace(/^v/i, '');
   if (!/^\d+(\.\d+)*$/.test(cleaned)) return null;
-  return cleaned.split('.').map((p) => Number(p));
+  return cleaned.split('.').map(Number);
 }
 
 function compareVersions(a: number[], b: number[]): number {
@@ -31,10 +31,25 @@ function compareVersions(a: number[], b: number[]): number {
   return 0;
 }
 
+function extractMavenSegments(range: string): string[] {
+  const segments: string[] = [];
+  let start = -1;
+  for (let i = 0; i < range.length; i++) {
+    const ch = range[i];
+    if (ch === '[' || ch === '(') {
+      start = i;
+    } else if (start !== -1 && (ch === ']' || ch === ')')) {
+      segments.push(range.slice(start, i + 1));
+      start = -1;
+    }
+  }
+  return segments;
+}
+
 /** Maven-style range used by Forge/NeoForge, e.g. `[1.20.1,1.21)` or `[1.20.1]`. */
 function matchMavenRange(range: string, target: number[]): boolean | null {
-  const segments = range.match(/[[(][^\])]*[\])]/g);
-  if (!segments || segments.length === 0) return null;
+  const segments = extractMavenSegments(range);
+  if (segments.length === 0) return null;
   for (const seg of segments) {
     const lowerInc = seg.startsWith('[');
     const upperInc = seg.endsWith(']');
@@ -57,14 +72,17 @@ function matchMavenRange(range: string, target: number[]): boolean | null {
   return false;
 }
 
+const SEMVER_OPS = ['>=', '<=', '>', '<', '=', '~', '^'] as const;
+
 /** Single Fabric/Quilt style predicate, e.g. `>=1.20`, `~1.20.1`, `1.20.x`, `1.20.1`. */
 function matchSemverPredicate(pred: string, target: number[]): boolean | null {
   const p = pred.trim();
   if (!p || p === '*') return true;
-  const m = p.match(/^(>=|<=|>|<|=|~|\^)?\s*(.+)$/);
-  if (!m) return null;
-  const op = m[1] ?? '';
-  const verStr = m[2].replace(/-.*$/, '');
+  const op = SEMVER_OPS.find((candidate) => p.startsWith(candidate)) ?? '';
+  const rawVer = p.slice(op.length).trimStart();
+  if (!rawVer) return null;
+  const dashIdx = rawVer.indexOf('-');
+  const verStr = dashIdx === -1 ? rawVer : rawVer.slice(0, dashIdx);
 
   if (/[xX*]/.test(verStr)) {
     const parts = verStr.split('.');
@@ -188,12 +206,12 @@ export function findIncompatibleMods(
   for (const file of files) {
     if (file.kind !== 'Mod') continue;
     const reasons: ModIncompatReason[] = [];
-    const candidateLoaders =
-      file.detectedLoaders && file.detectedLoaders.length > 0
-        ? file.detectedLoaders
-        : file.detectedLoader
-          ? [file.detectedLoader]
-          : [];
+    let candidateLoaders: string[] = [];
+    if (file.detectedLoaders && file.detectedLoaders.length > 0) {
+      candidateLoaders = file.detectedLoaders;
+    } else if (file.detectedLoader) {
+      candidateLoaders = [file.detectedLoader];
+    }
 
     let matchedLoader: string | undefined;
     if (instLoader === 'vanilla' || instLoader === '') {

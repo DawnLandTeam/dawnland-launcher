@@ -307,10 +307,6 @@ const releaseVersions = computed(() =>
   versions.value.filter((v) => v.versionType === "release")
 );
 
-// const snapshotVersions = computed(() => {
-//   return versions.value.filter((v) => v.versionType === "snapshot").slice(0, 50);
-// });
-
 const sortedVersions = computed(() =>
   [...versions.value].sort((a, b) => {
     const order: Record<string, number> = {
@@ -762,10 +758,10 @@ function onInstanceNameInput(val: string) {
   nameError.value = null;
   if (!val.trim()) {
     isNameManuallyEdited.value = false;
-  } else if (val !== generateInstanceName()) {
-    isNameManuallyEdited.value = true;
-  } else {
+  } else if (val === generateInstanceName()) {
     isNameManuallyEdited.value = false;
+  } else {
+    isNameManuallyEdited.value = true;
   }
 }
 
@@ -818,7 +814,8 @@ async function installVersion(): Promise<void> {
     return;
   }
 
-  const finalInstanceName = customInstanceName.value.trim() !== "" ? customInstanceName.value.trim() : selectedVersion.value;
+  const trimmedName = customInstanceName.value.trim();
+  const finalInstanceName = trimmedName === "" ? selectedVersion.value : trimmedName;
   try {
     const { fetchInstances } = useInstances();
     const installedInstances = await fetchInstances(true);
@@ -866,7 +863,7 @@ async function installVersion(): Promise<void> {
       taskId = await invoke<string>("install_vanilla_version", {
         versionId: selectedVersion.value,
         versionJsonUrl: version.url,
-        customInstanceName: customInstanceName.value.trim() !== "" ? customInstanceName.value : null,
+        customInstanceName: customInstanceName.value.trim() === "" ? null : customInstanceName.value,
       });
     }
 
@@ -1183,8 +1180,9 @@ onUnmounted(() => {
 
         <div class="space-y-3">
           <div class="mb-4">
-            <label class="block text-sm font-medium text-neutral-700 dark:text-neutral-300 mb-1">{{ $t('install.instanceName') }}</label>
+            <label for="instance-install-custom-name" class="block text-sm font-medium text-neutral-700 dark:text-neutral-300 mb-1">{{ $t('install.instanceName') }}</label>
             <DInput
+              id="instance-install-custom-name"
               v-model="customInstanceName"
               @update:model-value="onInstanceNameInput"
               @blur="onInstanceNameBlur"

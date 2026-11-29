@@ -45,7 +45,7 @@ export function parseDeepLinkUrl(urlStr: string): DeepLinkData | null {
         };
       }
     }
-  } catch (err) {
+  } catch {
     // Invalid URL format
     return null;
   }

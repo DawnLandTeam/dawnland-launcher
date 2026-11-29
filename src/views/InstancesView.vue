@@ -123,7 +123,7 @@ const handleManageQuery = async () => {
 
 onMounted(async () => {
   trackEvent("Instances Viewed");
-  window.addEventListener('task-added', handleTaskAdded);
+  globalThis.addEventListener('task-added', handleTaskAdded);
   await loadInstances();
   await fetchAllStats();
   await handleManageQuery();
@@ -140,7 +140,7 @@ onUnmounted(() => {
     clearTimeout(taskAddedDebounceTimer);
     taskAddedDebounceTimer = null;
   }
-  window.removeEventListener('task-added', handleTaskAdded);
+  globalThis.removeEventListener('task-added', handleTaskAdded);
 });
 
 // ---------------------------------------------------------------------------
@@ -196,6 +196,7 @@ async function confirmDeleteInstance(instance: InstanceItem) {
   try {
     hasDataToDelete.value = await invoke("check_instance_data", { versionId: instance.id });
   } catch (e) {
+    logger.debug("Failed to check instance data before delete:", e);
     hasDataToDelete.value = false;
   }
   showDeleteDialog.value = true;

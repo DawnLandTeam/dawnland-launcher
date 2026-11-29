@@ -19,6 +19,10 @@ function isEligibleInstanceInstallTask(task: Pick<TaskState, 'task_type'>): bool
   return isInstanceInstallTask(task.task_type) && !isDependencyInstanceInstallTask(task.task_type);
 }
 
+function isTaskDismissed(taskId: string): boolean {
+  return dismissedTaskIds.value.has(taskId);
+}
+
 /**
  * Manages shared instance-installation task restoration and dismissal state across views.
  */
@@ -34,10 +38,6 @@ export function useInstanceInstallState() {
     }
   }
 
-  function isTaskDismissed(taskId: string): boolean {
-    return dismissedTaskIds.value.has(taskId);
-  }
-
   function clearState() {
     activeInstanceTaskId.value = null;
     dismissedTaskIds.value.clear();
@@ -50,7 +50,7 @@ export function useInstanceInstallState() {
         !isTaskDismissed(t.id) &&
         isTaskActive(t.status)
     );
-    return found || null;
+    return found ?? null;
   }
 
   function findRestorableInstanceInstallTask<T extends TaskSummary>(

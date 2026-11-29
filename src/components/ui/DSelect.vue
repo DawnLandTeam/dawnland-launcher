@@ -70,8 +70,8 @@ const updatePosition = () => {
   if (!anchor) return;
 
   const rect = anchor.getBoundingClientRect();
-  const winWidth = typeof window !== 'undefined' ? window.innerWidth || 1024 : 1024;
-  const winHeight = typeof window !== 'undefined' ? window.innerHeight || 768 : 768;
+  const winWidth = typeof globalThis.window === 'undefined' ? 1024 : globalThis.window.innerWidth || 1024;
+  const winHeight = typeof globalThis.window === 'undefined' ? 768 : globalThis.window.innerHeight || 768;
 
   const spaceBelow = Math.max(0, winHeight - rect.bottom - DROPDOWN_OFFSET - VIEWPORT_PADDING);
   const spaceAbove = Math.max(0, rect.top - DROPDOWN_OFFSET - VIEWPORT_PADDING);
@@ -107,15 +107,15 @@ const handleWindowScroll = (event: Event) => {
 };
 
 const attachListeners = () => {
-  if (typeof window === 'undefined') return;
-  window.addEventListener('resize', updatePosition, { passive: true });
-  window.addEventListener('scroll', handleWindowScroll, { capture: true, passive: true });
+  if (typeof globalThis.window === 'undefined') return;
+  globalThis.window.addEventListener('resize', updatePosition, { passive: true });
+  globalThis.window.addEventListener('scroll', handleWindowScroll, { capture: true, passive: true });
 };
 
 const detachListeners = () => {
-  if (typeof window === 'undefined') return;
-  window.removeEventListener('resize', updatePosition);
-  window.removeEventListener('scroll', handleWindowScroll, true);
+  if (typeof globalThis.window === 'undefined') return;
+  globalThis.window.removeEventListener('resize', updatePosition);
+  globalThis.window.removeEventListener('scroll', handleWindowScroll, true);
 };
 
 watch(

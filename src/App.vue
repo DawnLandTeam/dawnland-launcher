@@ -170,6 +170,11 @@ const handleDeepLinkConfirm = async (data: DeepLinkData) => {
         const rawName = name || targetVersion.name || targetVersion.displayName || 'Shared Modpack';
         const finalName = rawName.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_');
         
+        const packVersionId = targetVersion.id
+          ? String(targetVersion.id)
+          : versionId
+            ? String(versionId)
+            : null;
         await invoke("download_and_install_online_modpack", {
           url: targetVersion.download_url,
           instanceName: finalName,
@@ -177,7 +182,7 @@ const handleDeepLinkConfirm = async (data: DeepLinkData) => {
           projectId: projectId,
           versionId: versionId,
           isUpdate: false,
-          packVersionId: targetVersion.id ? String(targetVersion.id) : (versionId ? String(versionId) : null),
+          packVersionId,
         });
         trackEvent("Modpack Install Completed", { name: targetVersion.name || targetVersion.displayName || name || 'Shared Modpack', projectId });
         toast.success(t('deepLink.installStarted', 'Modpack installation started'), t('deepLink.installStartedDesc', 'Check progress in the Task Center'));
@@ -195,7 +200,7 @@ const handleDeepLinkConfirm = async (data: DeepLinkData) => {
   } else if (data.type === 'authlib') {
     invoke("add_authlib_server", { url: data.payload.url })
       .then(() => {
-        window.dispatchEvent(new CustomEvent('authlib-servers-updated'));
+        globalThis.dispatchEvent(new CustomEvent('authlib-servers-updated'));
         alert(t('settings.authlib.addSuccess', { url: data.payload.url }));
         trackEvent("Authlib Added", { type: "deeplink_authlib", api: sanitizeTrackingUrl(data.payload.url) });
       })
@@ -238,7 +243,7 @@ const handleDrop = async (e: DragEvent) => {
       const url = decodeURIComponent(match[1]);
       try {
         await invoke("add_authlib_server", { url: url.trim() });
-        window.dispatchEvent(new CustomEvent('authlib-servers-updated'));
+        globalThis.dispatchEvent(new CustomEvent('authlib-servers-updated'));
         alert(t('settings.authlib.addSuccess', { url }));
         trackEvent("Authlib Added", { type: "deeplink_authlib_drop", api: sanitizeTrackingUrl(url) });
       } catch (err) {

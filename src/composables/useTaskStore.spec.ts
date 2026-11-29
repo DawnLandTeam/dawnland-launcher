@@ -242,7 +242,7 @@ describe('useTaskStore composable', () => {
     store.tasks.value = [];
 
     const eventSpy = vi.fn();
-    window.addEventListener('instance-assets-updated', eventSpy);
+    globalThis.addEventListener('instance-assets-updated', eventSpy);
 
     const task = {
       id: 'task-datapack',
@@ -255,7 +255,7 @@ describe('useTaskStore composable', () => {
     const emittedDetail = eventSpy.mock.calls[0][0].detail;
     expect(emittedDetail).toEqual({ instanceId: 'inst-1', kinds: ['Datapack'] });
 
-    window.removeEventListener('instance-assets-updated', eventSpy);
+    globalThis.removeEventListener('instance-assets-updated', eventSpy);
   });
 
   it('emits asset refresh event when InstallWorld completes', async () => {
@@ -263,7 +263,7 @@ describe('useTaskStore composable', () => {
     store.tasks.value = [];
 
     const eventSpy = vi.fn();
-    window.addEventListener('instance-assets-updated', eventSpy);
+    globalThis.addEventListener('instance-assets-updated', eventSpy);
 
     const task = {
       id: 'task-world',
@@ -276,7 +276,7 @@ describe('useTaskStore composable', () => {
     const emittedDetail = eventSpy.mock.calls[0][0].detail;
     expect(emittedDetail).toEqual({ instanceId: 'inst-2', kinds: ['World'] });
 
-    window.removeEventListener('instance-assets-updated', eventSpy);
+    globalThis.removeEventListener('instance-assets-updated', eventSpy);
   });
 
   it('emits asset refresh event when InstallPreset fails after partial progress', async () => {
@@ -284,7 +284,7 @@ describe('useTaskStore composable', () => {
     store.tasks.value = [];
 
     const eventSpy = vi.fn();
-    window.addEventListener('instance-assets-updated', eventSpy);
+    globalThis.addEventListener('instance-assets-updated', eventSpy);
 
     const task = {
       id: 'task-preset-fail',
@@ -307,7 +307,7 @@ describe('useTaskStore composable', () => {
     const emittedDetail = eventSpy.mock.calls[0][0].detail;
     expect(emittedDetail).toEqual({ instanceId: 'inst-preset', kinds: ['Mod'] });
 
-    window.removeEventListener('instance-assets-updated', eventSpy);
+    globalThis.removeEventListener('instance-assets-updated', eventSpy);
   });
 
   it('does not emit asset refresh when InstallPreset fails without any progress', async () => {
@@ -315,7 +315,7 @@ describe('useTaskStore composable', () => {
     store.tasks.value = [];
 
     const eventSpy = vi.fn();
-    window.addEventListener('instance-assets-updated', eventSpy);
+    globalThis.addEventListener('instance-assets-updated', eventSpy);
 
     const task = {
       id: 'task-preset-fail-zero',
@@ -335,6 +335,6 @@ describe('useTaskStore composable', () => {
 
     expect(eventSpy).not.toHaveBeenCalled();
 
-    window.removeEventListener('instance-assets-updated', eventSpy);
+    globalThis.removeEventListener('instance-assets-updated', eventSpy);
   });
 });

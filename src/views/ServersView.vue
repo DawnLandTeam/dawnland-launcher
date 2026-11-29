@@ -79,10 +79,23 @@ const filterMcVersionOptions = computed(() => [
   ...filterOptions.value.versions.map(v => ({ label: v, value: v }))
 ]);
 
+function formatServerTypeLabel(type: string, t: (key: string) => string): string {
+  if (type === 'vanilla') return t('servers.types.vanilla');
+  if (type === 'modded') return t('servers.types.modded');
+  if (type === 'custom') return t('servers.types.custom');
+  return type;
+}
+
+function formatAuthTypeLabel(auth: string, t: (key: string) => string): string {
+  if (auth === 'microsoft') return t('servers.auth.microsoft');
+  if (auth === 'offline') return t('servers.auth.offline');
+  return auth;
+}
+
 const filterServerTypeOptions = computed(() => [
   { label: t('servers.filters.allTypes'), value: '' },
   ...filterOptions.value.serverTypes.map(type => ({
-    label: type === 'vanilla' ? t('servers.types.vanilla') : type === 'modded' ? t('servers.types.modded') : type === 'custom' ? t('servers.types.custom') : type,
+    label: formatServerTypeLabel(type, t),
     value: type
   }))
 ]);
@@ -90,7 +103,7 @@ const filterServerTypeOptions = computed(() => [
 const filterAuthTypeOptions = computed(() => [
   { label: t('servers.filters.allAuth'), value: '' },
   ...filterOptions.value.authTypes.map(auth => ({
-    label: auth === 'microsoft' ? t('servers.auth.microsoft') : auth === 'offline' ? t('servers.auth.offline') : auth,
+    label: formatAuthTypeLabel(auth, t),
     value: auth
   }))
 ]);
@@ -376,7 +389,8 @@ const loadFavorites = () => {
   if (saved) {
     try {
       favoriteServerIds.value = JSON.parse(saved);
-    } catch (e) {
+    } catch {
+      // Malformed localStorage JSON; reset favorites
       favoriteServerIds.value = [];
     }
   }

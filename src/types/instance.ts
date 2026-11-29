@@ -73,7 +73,7 @@ export const INSTANCE_STATUS_LABELS: Record<InstanceStatus, string> = {
   cancellingUpdate: 'instances.cancellingUpdate',
 };
 
-export function getInstanceStatusLabel(status: InstanceStatus | string | undefined | null): string {
+export function getInstanceStatusLabel(status: InstanceStatus | (string & {}) | undefined | null): string {
   if (!status) return '';
   return (INSTANCE_STATUS_LABELS as Record<string, string>)[status] || '';
 }
