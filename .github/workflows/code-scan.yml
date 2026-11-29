@@ -15,15 +15,15 @@ jobs:
 
       - name: Ensure Linux Tauri Dependencies
         run: |
-          if ! dpkg -s libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf >/dev/null 2>&1; then
+          if ! dpkg -s libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libssl-dev >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+            sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libssl-dev
           fi
 
       - name: Setup Node.js & pnpm
         uses: actions/setup-node@v4
         with:
-          node-version: lts/*
+          node-version: 24
       - uses: pnpm/action-setup@v3
         with:
           version: 11
@@ -56,21 +56,18 @@ jobs:
 
       - name: SonarQube Scan (Node.js Version)
         run: |
-          if [ "${GITHUB_REF_NAME}" = "main" ]; then
-            pnpm dlx sonarqube-scanner -Dsonar.ws.timeout=600
-          else
-            if ! output=$(pnpm dlx sonarqube-scanner -Dsonar.ws.timeout=600 -Dsonar.branch.name="${GITHUB_REF_NAME}" 2>&1); then
-              echo "$output"
-              if echo "$output" | grep -qi "sonar.branch.name"; then
-                echo "Branch analysis not supported on this SonarQube edition; falling back to default project scan..."
-                env -u GITHUB_ACTIONS -u GITHUB_REF -u GITHUB_REF_NAME -u GITHUB_HEAD_REF -u GITHUB_BASE_REF \
-                  pnpm dlx sonarqube-scanner -Dsonar.ws.timeout=600
-              else
-                exit 1
-              fi
+          branch_status=$(curl -s -o /dev/null -w "%{http_code}" -u "${SONAR_TOKEN}:" \
+            "${SONAR_HOST_URL%/}/api/project_pull_requests/list?project=dawnland-launcher" || true)
+          if [ "${branch_status}" = "200" ]; then
+            if [ "${GITHUB_REF_NAME}" = "main" ]; then
+              pnpm dlx sonarqube-scanner -Dsonar.ws.timeout=600
             else
-              echo "$output"
+              pnpm dlx sonarqube-scanner -Dsonar.ws.timeout=600 -Dsonar.branch.name="${GITHUB_REF_NAME}"
             fi
+          else
+            echo "Branch analysis not supported on this SonarQube edition (status: ${branch_status}); scanning default branch..."
+            env -u GITHUB_ACTIONS -u GITHUB_REF -u GITHUB_REF_NAME -u GITHUB_HEAD_REF -u GITHUB_BASE_REF \
+              pnpm dlx sonarqube-scanner -Dsonar.ws.timeout=600
           fi
         env:
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
