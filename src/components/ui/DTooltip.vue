@@ -33,8 +33,8 @@ const calculatePosition = () => {
   const offset = 8;
   const viewportPadding = 8;
 
-  const winWidth = typeof window !== 'undefined' ? (window.innerWidth || 1024) : 1024;
-  const winHeight = typeof window !== 'undefined' ? (window.innerHeight || 768) : 768;
+  const winWidth = typeof globalThis.window === 'undefined' ? 1024 : (globalThis.window.innerWidth || 1024);
+  const winHeight = typeof globalThis.window === 'undefined' ? 768 : (globalThis.window.innerHeight || 768);
 
   let top = 0;
   let left = 0;
@@ -112,14 +112,14 @@ const handleWindowUpdate = () => {
 };
 
 onMounted(() => {
-  window.addEventListener('resize', handleWindowUpdate, { passive: true });
-  window.addEventListener('scroll', handleWindowUpdate, { capture: true, passive: true });
+  globalThis.addEventListener('resize', handleWindowUpdate, { passive: true });
+  globalThis.addEventListener('scroll', handleWindowUpdate, { capture: true, passive: true });
 });
 
 onUnmounted(() => {
   if (timer) clearTimeout(timer);
-  window.removeEventListener('resize', handleWindowUpdate);
-  window.removeEventListener('scroll', handleWindowUpdate, true);
+  globalThis.removeEventListener('resize', handleWindowUpdate);
+  globalThis.removeEventListener('scroll', handleWindowUpdate, true);
 });
 </script>
 

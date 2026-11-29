@@ -1,6 +1,6 @@
 import { onMounted, onUnmounted } from 'vue';
 
-export type TaskStatus = 'Completed' | 'Failed' | 'Cancelled' | string;
+export type TaskStatus = 'Completed' | 'Failed' | 'Cancelled' | (string & {});
 
 export function useTaskStatusReload(reloadFn: () => void | Promise<void>) {
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -28,8 +28,8 @@ export function useTaskStatusReload(reloadFn: () => void | Promise<void>) {
   };
 
   onMounted(() => {
-    window.addEventListener('task-status-changed', handleTaskStatusChanged);
-    window.addEventListener('instances-changed', handleInstancesChanged);
+    globalThis.addEventListener('task-status-changed', handleTaskStatusChanged);
+    globalThis.addEventListener('instances-changed', handleInstancesChanged);
   });
 
   onUnmounted(() => {
@@ -37,7 +37,7 @@ export function useTaskStatusReload(reloadFn: () => void | Promise<void>) {
       clearTimeout(debounceTimer);
       debounceTimer = null;
     }
-    window.removeEventListener('task-status-changed', handleTaskStatusChanged);
-    window.removeEventListener('instances-changed', handleInstancesChanged);
+    globalThis.removeEventListener('task-status-changed', handleTaskStatusChanged);
+    globalThis.removeEventListener('instances-changed', handleInstancesChanged);
   });
 }

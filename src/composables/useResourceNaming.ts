@@ -53,8 +53,8 @@ export function notifyResourceNamingUpdated(next?: ResourceNamingSettings): void
   if (next) {
     sharedNamingSettings.value = { ...DEFAULT_RESOURCE_NAMING_SETTINGS, ...next };
   }
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent(RESOURCE_NAMING_UPDATED_EVENT));
+  if (typeof globalThis.window !== 'undefined') {
+    globalThis.window.dispatchEvent(new CustomEvent(RESOURCE_NAMING_UPDATED_EVENT));
   }
 }
 
@@ -92,7 +92,11 @@ export function formatResourceDisplay(
   const orig = options.originalFilename?.trim() || options.filename;
 
   if (style === 'filenameFirst') {
-    const detail = zh ? `${zh} · ${orig !== options.filename ? orig : ''}`.replace(/ · $/, '') : (orig !== options.filename ? orig : '');
+    const origPart = orig === options.filename ? '' : orig;
+    let detail = origPart;
+    if (zh) {
+      detail = origPart ? `${zh} · ${origPart}` : zh;
+    }
     return {
       primaryTitle: options.filename,
       secondaryDetail: detail,
@@ -103,12 +107,10 @@ export function formatResourceDisplay(
 
   // TranslationFirst: title shows Chinese translation (or raw name), detail shows filename / original
   const primaryTitle = zh || fallbackName;
-  const secondaryDetail =
-    orig !== options.filename
-      ? `${options.filename}`
-      : primaryTitle === options.filename
-        ? ''
-        : options.filename;
+  let secondaryDetail = options.filename;
+  if (orig === options.filename && primaryTitle === options.filename) {
+    secondaryDetail = '';
+  }
 
   return {
     primaryTitle,

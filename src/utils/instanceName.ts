@@ -33,6 +33,14 @@ const WINDOWS_RESERVED_NAMES = new Set([
   'LPT\u00b3',
 ]);
 
+function stripTrailingDotsAndSpaces(s: string): string {
+  let end = s.length;
+  while (end > 0 && (s[end - 1] === '.' || s[end - 1] === ' ')) {
+    end--;
+  }
+  return s.slice(0, end);
+}
+
 /**
  * Validates whether a proposed instance name is safe as a single directory name
  * across Windows, macOS, and Linux, matching backend `fs_utils::is_safe_single_name`.
@@ -48,6 +56,6 @@ export function isSafeInstanceName(name: string): boolean {
   if (name.split('').every((c) => c === '.')) {
     return false;
   }
-  const stem = (name.split('.')[0] ?? name).replace(/[. ]+$/g, '').toUpperCase();
+  const stem = stripTrailingDotsAndSpaces(name.split('.')[0] ?? name).toUpperCase();
   return !WINDOWS_RESERVED_NAMES.has(stem);
 }

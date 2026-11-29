@@ -55,13 +55,13 @@ const handleCustomAdd = () => {
         <h2 class="text-xl font-semibold border-b pb-2 dark:border-zinc-800">1. Text Input (DInput)</h2>
         <div class="grid grid-cols-2 gap-8">
           <div class="space-y-2">
-            <label class="text-sm font-medium">Default</label>
-            <DInput v-model="inputValue" placeholder="Search keywords..." />
+            <label for="ui-test-input-default" class="block text-sm font-medium">Default</label>
+            <DInput id="ui-test-input-default" v-model="inputValue" placeholder="Search keywords..." />
             <p class="text-xs text-neutral-500">Value: {{ inputValue || 'empty' }}</p>
           </div>
           <div class="space-y-2">
-            <label class="text-sm font-medium">Disabled</label>
-            <DInput disabled placeholder="Cannot type here..." />
+            <label for="ui-test-input-disabled" class="block text-sm font-medium">Disabled</label>
+            <DInput id="ui-test-input-disabled" disabled placeholder="Cannot type here..." />
           </div>
         </div>
       </section>
@@ -100,7 +100,7 @@ const handleCustomAdd = () => {
         <h2 class="text-xl font-semibold border-b pb-2 dark:border-zinc-800">5. Single Select (DSelect)</h2>
         <div class="grid grid-cols-2 gap-8">
           <div class="space-y-2">
-            <label class="text-sm font-medium">With Groups & Disabled Items</label>
+            <span class="block text-sm font-medium">With Groups & Disabled Items</span>
             <DSelect 
               v-model="singleSelectValue" 
               :options="selectOptions" 
@@ -122,7 +122,7 @@ const handleCustomAdd = () => {
           </div>
           
           <div class="space-y-2">
-            <label class="text-sm font-medium">Disabled Select</label>
+            <span class="block text-sm font-medium">Disabled Select</span>
             <DSelect disabled :options="selectOptions" placeholder="Select disabled..." />
           </div>
         </div>
@@ -133,7 +133,7 @@ const handleCustomAdd = () => {
         <h2 class="text-xl font-semibold border-b pb-2 dark:border-zinc-800">6. Multi Select (DMultiSelect)</h2>
         <div class="grid grid-cols-2 gap-8">
           <div class="space-y-2">
-            <label class="text-sm font-medium">With Search & Checkmarks</label>
+            <span class="block text-sm font-medium">With Search & Checkmarks</span>
             <DMultiSelect 
               v-model="multiSelectValue" 
               :options="selectOptions" 

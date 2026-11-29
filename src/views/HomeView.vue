@@ -82,10 +82,9 @@ const {
   renameInstanceLogs,
   getInstanceLogs,
 } = useGameLogStore();
-watch(selectedInstanceId, (id) => {
-  const normalized = id || "";
-  setHomeSelectedInstanceId(normalized);
-  setActiveGameLogInstanceId(normalized);
+watch(selectedInstanceId, (id = "") => {
+  setHomeSelectedInstanceId(id);
+  setActiveGameLogInstanceId(id);
 }, { immediate: true });
 const selectedAccountId = useStorage<string>('selectedAccountId', '');
 
@@ -222,8 +221,8 @@ useTaskStatusReload(async () => {
 });
 
 onMounted(async () => {
-  window.addEventListener('task-added', handleTaskAdded);
-  window.addEventListener('instance-renamed', handleInstanceRenamed);
+  globalThis.addEventListener('task-added', handleTaskAdded);
+  globalThis.addEventListener('instance-renamed', handleInstanceRenamed);
 
   await loadInstances();
   await loadAccounts();
@@ -424,8 +423,8 @@ onUnmounted(() => {
     clearTimeout(taskAddedDebounceTimer);
     taskAddedDebounceTimer = null;
   }
-  window.removeEventListener('task-added', handleTaskAdded);
-  window.removeEventListener('instance-renamed', handleInstanceRenamed);
+  globalThis.removeEventListener('task-added', handleTaskAdded);
+  globalThis.removeEventListener('instance-renamed', handleInstanceRenamed);
 });
 
 // Patch icons cached in the background without rescanning all instances
@@ -512,7 +511,7 @@ watch(() => route.query.auto_launch, async (isAutoLaunch) => {
         versionId: selectedInstanceId.value,
         accountUuid: selectedAccountId.value,
         serverIp: (route.query.server_ip as string) || undefined,
-        serverPort: parseInt(route.query.server_port as string) || undefined
+        serverPort: Number.parseInt(route.query.server_port as string) || undefined
       });
       trackEvent("Game Launched", { accountType: selectedAccount.value?.accountType || "unknown", auto: true, instanceName: selectedInstanceId.value });
     } catch (e) {
@@ -866,7 +865,7 @@ function loaderBadgeClass(loaderType: string): string {
           <div v-else class="w-full bg-white/60 dark:bg-zinc-900/60 backdrop-blur-xl border border-white/20 dark:border-zinc-800/50 rounded-3xl p-6 shadow-2xl">
             <!-- Instance Selector -->
             <div class="flex items-center gap-3">
-              <label class="text-sm font-medium shrink-0 w-16">{{ $t('home.selectInstance') }}</label>
+              <span class="text-sm font-medium shrink-0 w-16">{{ $t('home.selectInstance') }}</span>
               <DropdownMenu class="flex-1 min-w-0">
                 <template #trigger>
                   <button class="w-full flex items-center justify-between px-3 py-2.5 bg-white/40 dark:bg-zinc-800/40 border border-white/20 rounded-xl hover:border-primary/50 transition-colors">
@@ -923,7 +922,7 @@ function loaderBadgeClass(loaderType: string): string {
 
             <!-- Account Selector -->
             <div class="flex items-center gap-3 mt-4">
-              <label class="text-sm font-medium shrink-0 w-16">{{ $t('home.selectAccount') }}</label>
+              <span class="text-sm font-medium shrink-0 w-16">{{ $t('home.selectAccount') }}</span>
               <DropdownMenu class="flex-1 min-w-0">
                 <template #trigger>
                   <button class="w-full flex items-center justify-between px-3 py-2.5 bg-white/40 dark:bg-zinc-800/40 border border-white/20 rounded-xl hover:border-primary/50 transition-colors overflow-hidden">

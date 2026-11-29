@@ -31,8 +31,10 @@ export function getErrorMessage(err: unknown): string {
     }
   } else if (typeof err === "string") {
     msg = err;
-  } else {
+  } else if (typeof err === "number" || typeof err === "boolean" || typeof err === "bigint") {
     msg = String(err);
+  } else if (typeof err === "symbol") {
+    msg = err.toString();
   }
 
   if (msg === "MICROSOFT_REAUTH_REQUIRED") {

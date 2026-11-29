@@ -114,11 +114,11 @@ async function handleSubmit() {
       newId: trimmed,
     });
 
-    if (typeof window !== 'undefined') {
+    if (typeof globalThis.window !== 'undefined') {
       if (localStorage.getItem('selectedInstanceId') === oldId) {
         localStorage.setItem('selectedInstanceId', trimmed);
       }
-      window.dispatchEvent(
+      globalThis.window.dispatchEvent(
         new CustomEvent('instance-renamed', {
           detail: { oldId, newId: trimmed },
         }),
@@ -156,10 +156,11 @@ async function handleSubmit() {
 
     <form ref="formRef" @submit.prevent="handleSubmit" class="mt-4 space-y-4">
       <div class="space-y-2">
-        <label class="text-xs font-medium text-neutral-700 dark:text-neutral-300">
+        <label for="instance-rename-input" class="block text-xs font-medium text-neutral-700 dark:text-neutral-300">
           {{ t('instances.renameDialog.label', 'Instance Name') }}
         </label>
         <DInput
+          id="instance-rename-input"
           :model-value="newName"
           @update:model-value="handleNameInput"
           :placeholder="t('instances.renameDialog.placeholder', 'Enter new instance name')"

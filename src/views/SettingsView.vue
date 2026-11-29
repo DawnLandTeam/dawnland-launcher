@@ -75,7 +75,7 @@ onMounted(async () => {
   trackEvent("Settings Viewed");
   await ensureAppVersionLoaded();
 
-  window.addEventListener('authlib-servers-updated', loadAuthlibServers);
+  globalThis.addEventListener('authlib-servers-updated', loadAuthlibServers);
 
   listen<any>('download-progress', (event) => {
     const { taskId, downloaded, total, speed, error } = event.payload;
@@ -85,28 +85,26 @@ onMounted(async () => {
     if (downloadingModels.value[mainId]) {
       if (error) {
         delete downloadingModels.value[mainId];
-      } else {
-        if (isSplit) {
-          const modelData = downloadingModels.value[mainId];
-          if (!modelData.parts) modelData.parts = {};
-          modelData.parts[taskId] = { downloaded, total, speed };
-          
-          let sumDownloaded = 0;
-          let sumTotal = 0;
-          let sumSpeed = 0;
-          
-          for (const key in modelData.parts) {
-            sumDownloaded += modelData.parts[key].downloaded;
-            sumTotal += modelData.parts[key].total;
-            sumSpeed += modelData.parts[key].speed;
-          }
-          
-          modelData.downloaded = sumDownloaded;
-          modelData.total = sumTotal;
-          modelData.speed = sumSpeed;
-        } else {
-          downloadingModels.value[mainId] = { downloaded, total, speed };
+      } else if (isSplit) {
+        const modelData = downloadingModels.value[mainId];
+        if (!modelData.parts) modelData.parts = {};
+        modelData.parts[taskId] = { downloaded, total, speed };
+        
+        let sumDownloaded = 0;
+        let sumTotal = 0;
+        let sumSpeed = 0;
+        
+        for (const key in modelData.parts) {
+          sumDownloaded += modelData.parts[key].downloaded;
+          sumTotal += modelData.parts[key].total;
+          sumSpeed += modelData.parts[key].speed;
         }
+        
+        modelData.downloaded = sumDownloaded;
+        modelData.total = sumTotal;
+        modelData.speed = sumSpeed;
+      } else {
+        downloadingModels.value[mainId] = { downloaded, total, speed };
       }
     }
   });
@@ -136,7 +134,7 @@ onUnmounted(() => {
     unlistenCacheGc();
     unlistenCacheGc = null;
   }
-  window.removeEventListener('authlib-servers-updated', loadAuthlibServers);
+  globalThis.removeEventListener('authlib-servers-updated', loadAuthlibServers);
 });
 
 onActivated(async () => {
@@ -1007,15 +1005,19 @@ const historicalLines = ref<string[]>([]);
 const isLoadingHistory = ref(false);
 const isExportingLogs = ref(false);
 
+function resolveAutoLevelName(configuredLevel: LogLevelSetting | null, effectiveLevel: LogLevelSetting): string {
+  if (configuredLevel === null) {
+    return effectiveLevel;
+  }
+  return import.meta.env.DEV ? 'debug' : 'info';
+}
+
 const runtimeLevelOptions = computed(() => [
   {
     label: t('settings.logs.levelAuto', {
-      level: (
-        logStore.logConfig.value.configuredLevel === null
-          ? logStore.logConfig.value.effectiveLevel
-          : import.meta.env.DEV
-            ? 'debug'
-            : 'info'
+      level: resolveAutoLevelName(
+        logStore.logConfig.value.configuredLevel,
+        logStore.logConfig.value.effectiveLevel,
       ).toUpperCase(),
     }),
     value: 'auto',
@@ -1046,7 +1048,7 @@ const runtimeLogLevelModel = computed<string>({
   get: () => logStore.logConfig.value.configuredLevel ?? 'auto',
   set: (val: string) => {
     const nextLevel = val === 'auto' ? null : (val as LogLevelSetting);
-    void logStore
+    logStore
       .setLogLevel(nextLevel)
       .then((updated) => {
         configuredLogLevel.value = updated.configuredLevel;
@@ -1163,11 +1165,11 @@ async function handleExportDiagnosticLogs(): Promise<void> {
 
 watch(activeTab, (tab) => {
   if (tab === 'logs') {
-    void logStore.loadLogConfig().catch((err) => {
+    logStore.loadLogConfig().catch((err) => {
       logger.warn('Failed to refresh log config:', err);
     });
     if (logViewMode.value === 'history') {
-      void refreshLogFiles();
+      refreshLogFiles();
     }
   }
 });
@@ -1234,6 +1236,7 @@ watch(selectedLogFile, (name) => {
           </h2>
         </div>
         <label class="relative inline-flex items-center cursor-pointer">
+          <span class="sr-only">{{ $t('settings.general.inheritanceTitle') }}</span>
           <input type="checkbox" v-model="enableInstanceInheritance" @change="saveLauncherSettings" class="sr-only peer">
           <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
         </label>
@@ -1258,6 +1261,7 @@ watch(selectedLogFile, (name) => {
             {{ $t('settings.general.editGlobalGameSettings') }}
           </DButton>
           <label class="relative inline-flex items-center cursor-pointer">
+            <span class="sr-only">{{ $t('settings.general.globalGameSettingsTitle') }}</span>
             <input type="checkbox" v-model="enableGlobalGameSettings" @change="saveLauncherSettings" class="sr-only peer">
             <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
           </label>
@@ -1291,6 +1295,7 @@ watch(selectedLogFile, (name) => {
               {{ $t('settings.general.cleanGlobalModCache') }}
             </DButton>
             <label class="relative inline-flex items-center cursor-pointer">
+              <span class="sr-only">{{ $t('settings.general.globalModCacheTitle') }}</span>
               <input type="checkbox" v-model="enableGlobalModCache" @change="saveLauncherSettings" class="sr-only peer">
               <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
             </label>
@@ -1311,6 +1316,7 @@ watch(selectedLogFile, (name) => {
               </DTooltip>
             </span>
             <label class="relative inline-flex items-center cursor-pointer shrink-0">
+              <span class="sr-only">{{ $t('settings.general.autoCleanCacheTitle') }}</span>
               <input type="checkbox" v-model="autoCleanCache" @change="saveLauncherSettings" class="sr-only peer">
               <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
             </label>
@@ -1339,6 +1345,7 @@ watch(selectedLogFile, (name) => {
               </DTooltip>
             </span>
             <label class="relative inline-flex items-center cursor-pointer shrink-0">
+              <span class="sr-only">{{ $t('settings.general.autoCleanSharedAssetsTitle') }}</span>
               <input type="checkbox" v-model="autoCleanSharedAssets" @change="saveLauncherSettings" class="sr-only peer">
               <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
             </label>
@@ -1375,6 +1382,7 @@ watch(selectedLogFile, (name) => {
           </h2>
         </div>
         <label class="relative inline-flex items-center cursor-pointer">
+          <span class="sr-only">{{ $t('settings.general.jvmTunerTitle') }}</span>
           <input type="checkbox" v-model="enableJvmTuner" @change="saveLauncherSettings" class="sr-only peer">
           <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
         </label>
@@ -1412,6 +1420,7 @@ watch(selectedLogFile, (name) => {
                 {{ enableOnlineTranslation ? $t('settings.resourceNaming.toggleEnabledLabel', '自动重命名已开启') : $t('settings.resourceNaming.toggleDisabledLabel', '已停用') }}
               </span>
               <label class="relative inline-flex items-center cursor-pointer" :title="$t('settings.resourceNaming.toggleTitle', '开启或关闭自动重命名与中文译名功能')">
+                <span class="sr-only">{{ $t('settings.resourceNaming.toggleTitle', '开启或关闭自动重命名与中文译名功能') }}</span>
                 <input type="checkbox" v-model="enableOnlineTranslation" @change="saveLauncherSettings" class="sr-only peer">
                 <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
               </label>
@@ -1444,9 +1453,9 @@ watch(selectedLogFile, (name) => {
         <!-- Filename Format Mode -->
         <div class="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
           <div class="space-y-1.5">
-            <label class="text-xs font-medium text-muted-foreground block">
+            <span class="text-xs font-medium text-muted-foreground block">
               {{ $t('settings.resourceNaming.formatModeLabel', '文件名重命名规则') }}
-            </label>
+            </span>
             <DSelect
               v-model="filenameMode"
               :options="filenameModeOptions"
@@ -1455,9 +1464,9 @@ watch(selectedLogFile, (name) => {
           </div>
 
           <div v-if="filenameMode === 'preset'" class="space-y-1.5">
-            <label class="text-xs font-medium text-muted-foreground block">
+            <span class="text-xs font-medium text-muted-foreground block">
               {{ $t('settings.resourceNaming.presetLabel', '预设文件名格式') }}
-            </label>
+            </span>
             <DSelect
               v-model="filenamePreset"
               :options="filenamePresetOptions"
@@ -1466,9 +1475,9 @@ watch(selectedLogFile, (name) => {
           </div>
 
           <div v-else-if="filenameMode === 'auto'" class="space-y-1.5">
-            <label class="text-xs font-medium text-muted-foreground block">
+            <span class="text-xs font-medium text-muted-foreground block">
               {{ $t('settings.resourceNaming.autoEffectiveLabel', '当前自动生效规则') }}
-            </label>
+            </span>
             <div class="h-10 px-3 rounded-md border border-neutral-200 dark:border-zinc-800 bg-neutral-50/70 dark:bg-zinc-900/70 flex items-center text-xs font-mono text-foreground">
               {{ effectivePreviewTemplate() }}
             </div>
@@ -1478,10 +1487,11 @@ watch(selectedLogFile, (name) => {
         <!-- Custom Template Editor + Placeholder Chips -->
         <div v-if="filenameMode === 'custom'" class="space-y-2.5">
           <div class="space-y-1">
-            <label class="text-xs font-medium text-muted-foreground block">
+            <label for="settings-custom-template" class="text-xs font-medium text-muted-foreground block">
               {{ $t('settings.resourceNaming.customTemplateLabel', '自定义占位符模板') }}
             </label>
             <DInput
+              id="settings-custom-template"
               v-model="customTemplate"
               @change="saveLauncherSettings"
               placeholder="[{zh}] {stem}{ext}"
@@ -1520,9 +1530,9 @@ watch(selectedLogFile, (name) => {
         <!-- Management Display Style & Scope -->
         <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div class="space-y-1.5">
-            <label class="text-xs font-medium text-muted-foreground block">
+            <span class="text-xs font-medium text-muted-foreground block">
               {{ $t('settings.resourceNaming.displayStyleLabel', '资源管理显示样式') }}
-            </label>
+            </span>
             <DSelect
               v-model="managementDisplayStyle"
               :options="managementDisplayOptions"
@@ -1531,9 +1541,9 @@ watch(selectedLogFile, (name) => {
           </div>
 
           <div class="space-y-1.5">
-            <label class="text-xs font-medium text-muted-foreground block">
+            <span class="text-xs font-medium text-muted-foreground block">
               {{ $t('settings.resourceNaming.targetsLabel', '自动重命名适用资源类型') }}
-            </label>
+            </span>
             <DMultiSelect
               v-model="renameTargets"
               :options="renameTargetOptions"
@@ -1612,6 +1622,7 @@ watch(selectedLogFile, (name) => {
           </h2>
         </div>
         <label class="relative inline-flex items-center cursor-pointer">
+          <span class="sr-only">{{ $t('settings.general.telemetryTitle') }}</span>
           <input type="checkbox" v-model="enableTelemetry" @change="saveLauncherSettings" class="sr-only peer">
           <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
         </label>
@@ -1695,9 +1706,10 @@ watch(selectedLogFile, (name) => {
 
       <!-- Custom Download Path -->
       <div class="mb-4 space-y-1">
-        <label class="text-sm font-medium">{{ $t('settings.java.customPath') }}</label>
+        <label for="settings-custom-java-path" class="block text-sm font-medium">{{ $t('settings.java.customPath') }}</label>
         <div class="flex gap-2">
           <DInput
+            id="settings-custom-java-path"
             v-model="customJavaDownloadPath"
             readonly
             :placeholder="$t('settings.java.defaultPath')"
@@ -1802,9 +1814,10 @@ watch(selectedLogFile, (name) => {
         
         <!-- Add Server -->
         <div class="mb-6 space-y-1">
-          <label class="text-sm font-medium">{{ $t('settings.authlib.addServer') }}</label>
+          <label for="settings-add-authlib-url" class="block text-sm font-medium">{{ $t('settings.authlib.addServer') }}</label>
           <div class="flex gap-2">
             <DInput
+              id="settings-add-authlib-url"
               v-model="newAuthlibUrl"
               :placeholder="$t('settings.authlib.addServerPlaceholder')"
               class="flex-1"
@@ -1860,7 +1873,7 @@ watch(selectedLogFile, (name) => {
         
         <div class="space-y-4">
           <div>
-            <label class="text-sm font-medium">{{ $t('settings.ai.provider') }}</label>
+            <span class="block text-sm font-medium">{{ $t('settings.ai.provider') }}</span>
             <DSelect
               v-model="aiProviderType"
               :options="[{ label: $t('settings.ai.embedded'), value: 'embeddedLlm' }, { label: $t('settings.ai.remote'), value: 'remoteApi' }]"
@@ -1871,7 +1884,7 @@ watch(selectedLogFile, (name) => {
           <template v-if="aiProviderType === 'embeddedLlm'">
             <div class="p-4 bg-muted/30 rounded-lg space-y-4">
               <div class="flex items-center justify-between mb-2">
-                <label class="text-sm font-medium">{{ $t('settings.ai.activeModel') }}</label>
+                <span class="text-sm font-medium">{{ $t('settings.ai.activeModel') }}</span>
                 <button
                   class="flex items-center gap-2 rounded-lg bg-secondary px-3 py-1.5 text-xs font-medium hover:bg-secondary/80 disabled:opacity-50"
                   :disabled="isFetchingModels"
@@ -1891,10 +1904,11 @@ watch(selectedLogFile, (name) => {
               
               <div class="space-y-2 mt-4">
                 <div class="flex items-center justify-between">
-                  <label class="text-sm font-medium">{{ $t('settings.ai.maxRam') }}</label>
+                  <label for="settings-ai-max-ram" class="text-sm font-medium">{{ $t('settings.ai.maxRam') }}</label>
                   <span class="text-sm font-mono text-primary">{{ aiMaxRamUsage }} MB</span>
                 </div>
                 <input
+                  id="settings-ai-max-ram"
                   v-model.number="aiMaxRamUsage"
                   type="range"
                   min="2048"
@@ -1920,6 +1934,7 @@ watch(selectedLogFile, (name) => {
                 </h3>
               </div>
               <label class="relative inline-flex items-center cursor-pointer">
+                <span class="sr-only">{{ $t('settings.ai.unlockContext') }}</span>
                 <input type="checkbox" v-model="aiUnlockContextSize" @change="saveLauncherSettings" class="sr-only peer">
                 <div class="w-11 h-6 bg-zinc-200 peer-focus:outline-none rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-zinc-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-zinc-600 peer-checked:bg-primary"></div>
               </label>
@@ -1994,12 +2009,12 @@ watch(selectedLogFile, (name) => {
           <template v-if="aiProviderType === 'remoteApi'">
             <div class="space-y-4 p-4 bg-muted/30 rounded-lg">
               <div>
-                <label class="text-sm font-medium">Base URL</label>
-                <DInput v-model="aiRemoteBaseUrl" placeholder="https://api.openai.com/v1" @blur="saveLauncherSettings" />
+                <label for="settings-ai-base-url" class="block text-sm font-medium">Base URL</label>
+                <DInput id="settings-ai-base-url" v-model="aiRemoteBaseUrl" placeholder="https://api.openai.com/v1" @blur="saveLauncherSettings" />
               </div>
               <div>
-                <label class="text-sm font-medium">API Key</label>
-                <DInput v-model="aiRemoteApiKey" type="password" placeholder="sk-..." @blur="saveLauncherSettings" />
+                <label for="settings-ai-api-key" class="block text-sm font-medium">API Key</label>
+                <DInput id="settings-ai-api-key" v-model="aiRemoteApiKey" type="password" placeholder="sk-..." @blur="saveLauncherSettings" />
               </div>
               
               <div class="pt-2">
@@ -2015,7 +2030,7 @@ watch(selectedLogFile, (name) => {
               </div>
               
               <div class="mt-4">
-                <label class="text-sm font-medium">{{ $t('settings.ai.selectModel') }}</label>
+                <span class="block text-sm font-medium">{{ $t('settings.ai.selectModel') }}</span>
                 <DCombobox
                   v-model="aiRemoteModel"
                   :options="availableRemoteModels.map(m => ({ label: m, value: m }))"

@@ -18,14 +18,12 @@ let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 async function executeScan(force = false): Promise<InstanceItem[]> {
   if (activeScanPromise) {
     if (force) {
-      if (!queuedScanPromise) {
-        queuedScanPromise = activeScanPromise
-          .catch(() => {})
-          .then(() => {
-            queuedScanPromise = null;
-            return executeScan(true);
-          });
-      }
+      queuedScanPromise ??= activeScanPromise
+        .catch(() => {})
+        .then(() => {
+          queuedScanPromise = null;
+          return executeScan(true);
+        });
       return queuedScanPromise;
     }
     return activeScanPromise;
@@ -48,8 +46,8 @@ async function executeScan(force = false): Promise<InstanceItem[]> {
   return activeScanPromise;
 }
 
-if (typeof window !== 'undefined') {
-  window.addEventListener('instances-changed', () => {
+if (typeof globalThis.window !== 'undefined') {
+  globalThis.window.addEventListener('instances-changed', () => {
     if (debounceTimer) {
       clearTimeout(debounceTimer);
     }

@@ -41,26 +41,26 @@ function handleSingleLog(
   }
 }
 
+async function init(onLine?: (payload: GameLogPayload) => void): Promise<void> {
+  if (isInitialized) return;
+  isInitialized = true;
+
+  await listen<GameLogPayload>('game-log', (event) => {
+    handleSingleLog(event.payload, onLine);
+  });
+
+  await listen<GameLogPayload[]>('game-logs-batch', (event) => {
+    for (const item of event.payload) {
+      handleSingleLog(item, onLine);
+    }
+  });
+}
+
+function setActiveInstanceId(instanceId: string): void {
+  activeInstanceId.value = instanceId;
+}
+
 export function useGameLogStore() {
-  async function init(onLine?: (payload: GameLogPayload) => void): Promise<void> {
-    if (isInitialized) return;
-    isInitialized = true;
-
-    await listen<GameLogPayload>('game-log', (event) => {
-      handleSingleLog(event.payload, onLine);
-    });
-
-    await listen<GameLogPayload[]>('game-logs-batch', (event) => {
-      for (const item of event.payload) {
-        handleSingleLog(item, onLine);
-      }
-    });
-  }
-
-  function setActiveInstanceId(instanceId: string): void {
-    activeInstanceId.value = instanceId;
-  }
-
   function clearActiveLogs(): void {
     gameLogs.value = [];
   }

@@ -96,6 +96,26 @@ vi.mock('../composables/useToast', () => ({
   },
 }));
 
+function mockBaseInvoke(handlers: Record<string, (args?: unknown) => unknown>) {
+  vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+    if (cmd in handlers) {
+      return handlers[cmd](args);
+    }
+    switch (cmd) {
+      case 'get_accounts':
+        return [{ id: 'acc-1', username: 'Tester', accountType: 'offline' }];
+      case 'fetch_launcher_announcement':
+        return { announcements: [] };
+      case 'get_instance_config':
+        return { showGameLog: false };
+      case 'launch_instance':
+        return undefined;
+      default:
+        return undefined;
+    }
+  });
+}
+
 describe("HomeView - Prelaunch Warning Don't Warn & Launch", () => {
   const wrappers: VueWrapper[] = [];
 
@@ -132,26 +152,6 @@ describe("HomeView - Prelaunch Warning Don't Warn & Launch", () => {
     });
     wrappers.push(wrapper);
     return wrapper;
-  }
-
-  function mockBaseInvoke(handlers: Record<string, (args?: unknown) => unknown>) {
-    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
-      if (cmd in handlers) {
-        return handlers[cmd](args);
-      }
-      switch (cmd) {
-        case 'get_accounts':
-          return [{ id: 'acc-1', username: 'Tester', accountType: 'offline' }];
-        case 'fetch_launcher_announcement':
-          return { announcements: [] };
-        case 'get_instance_config':
-          return { showGameLog: false };
-        case 'launch_instance':
-          return undefined;
-        default:
-          return undefined;
-      }
-    });
   }
 
   it('disables instance prelaunch check, closes modal, and launches when clicking dontWarnAndLaunch', async () => {

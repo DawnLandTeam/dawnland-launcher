@@ -30,7 +30,6 @@ if (import.meta.env.PROD) {
 
     if (e.altKey && e.shiftKey && e.key.toLowerCase() === "p") {
       e.preventDefault();
-      return;
     }
   });
 }
@@ -46,11 +45,11 @@ app.config.errorHandler = (err, _instance, info) => {
   logger.error(`Vue error (${info}):`, err);
 };
 
-window.addEventListener("error", (event) => {
+globalThis.addEventListener("error", (event) => {
   logger.error("Uncaught window error:", event.error ?? event.message);
 });
 
-window.addEventListener("unhandledrejection", (event) => {
+globalThis.addEventListener("unhandledrejection", (event) => {
   logger.error("Unhandled promise rejection:", event.reason);
 });
 

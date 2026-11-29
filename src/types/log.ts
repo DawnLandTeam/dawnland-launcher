@@ -7,7 +7,7 @@ export interface LogEntry {
   message: string;
   level: string;
   target: string;
-  source: LogSource | string;
+  source: LogSource | (string & {});
   task_id: string | null;
   instance_id?: string | null;
   timestamp: string;

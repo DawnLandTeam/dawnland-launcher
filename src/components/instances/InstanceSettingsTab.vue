@@ -143,8 +143,8 @@ function handleResolutionPresetChange(val: string | number) {
   selectedResolutionPreset.value = str;
   if (str === 'custom') return;
   const [wStr, hStr] = str.split('x');
-  const w = parseInt(wStr, 10);
-  const h = parseInt(hStr, 10);
+  const w = Number.parseInt(wStr, 10);
+  const h = Number.parseInt(hStr, 10);
   if (w > 0 && h > 0) {
     settingsConfig.value.windowWidth = w;
     settingsConfig.value.windowHeight = h;
@@ -169,10 +169,15 @@ function handleHeightInput(val: string) {
 
 const javaPathOptions = computed(() => [
   { label: t('instances.settingsDialog.defaultAuto'), value: '' },
-  ...installedJavas.value.map(java => ({
-    label: `Java ${java.majorVersion} (${java.vendor}) [${java.isOpenJ9 ? 'OpenJ9' : (java.isGraalvm ? 'GraalVM' : 'HotSpot')}] - ${java.versionString}`,
-    value: java.path
-  }))
+  ...installedJavas.value.map((java) => {
+    let runtimeKind = 'HotSpot';
+    if (java.isOpenJ9) runtimeKind = 'OpenJ9';
+    else if (java.isGraalvm) runtimeKind = 'GraalVM';
+    return {
+      label: `Java ${java.majorVersion} (${java.vendor}) [${runtimeKind}] - ${java.versionString}`,
+      value: java.path,
+    };
+  })
 ]);
 
 const jvmTunerModeOptions = computed(() => [
@@ -247,7 +252,7 @@ function formatJvmArgs(args: string[]): string {
   return args
     .map((arg) => {
       if (/[\s"']/.test(arg)) {
-        return `"${arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+        return `"${arg.replace(/\\/g, String.raw`\\`).replace(/"/g, String.raw`\"`)}"`;
       }
       return arg;
     })
@@ -533,6 +538,7 @@ async function openInstanceSubfolder(subfolder: string) {
                   <img
                     v-if="!isVanilla && (loaderType.toLowerCase() === 'fabric' || loaderType.toLowerCase() === 'forge' || loaderType.toLowerCase() === 'neoforge')"
                     :src="'/' + loaderType.toLowerCase() + '.png'"
+                    :alt="loaderType"
                     class="w-6 h-6 object-contain"
                   />
                   <Box v-else class="w-5 h-5 text-neutral-500" />
@@ -622,7 +628,7 @@ async function openInstanceSubfolder(subfolder: string) {
 
         <!-- Java Path -->
         <div class="space-y-2">
-          <label class="text-sm font-medium">{{ t('instances.settingsDialog.javaVersion') }}</label>
+          <span class="block text-sm font-medium">{{ t('instances.settingsDialog.javaVersion') }}</span>
           <DSelect
             v-model="settingsConfig.javaPath"
             :options="javaPathOptions"
@@ -636,7 +642,7 @@ async function openInstanceSubfolder(subfolder: string) {
         <!-- Max Memory -->
         <div class="space-y-2">
           <div class="flex items-center justify-between">
-            <label class="text-sm font-medium">{{ t('instances.settingsDialog.maxMemory') }}</label>
+            <label for="instance-max-memory" class="text-sm font-medium">{{ t('instances.settingsDialog.maxMemory') }}</label>
             <label class="relative inline-flex items-center cursor-pointer">
               <input type="checkbox" v-model="useGlobalMemory" class="sr-only peer">
               <div class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
@@ -648,6 +654,7 @@ async function openInstanceSubfolder(subfolder: string) {
               <span class="text-sm font-mono text-primary">{{ settingsConfig.maxMemory }} MB</span>
             </div>
             <input
+              id="instance-max-memory"
               v-model.number="settingsConfig.maxMemory"
               type="range"
               min="512"
@@ -671,8 +678,9 @@ async function openInstanceSubfolder(subfolder: string) {
 
         <!-- Extra JVM Args -->
         <div class="space-y-2">
-          <label class="text-sm font-medium">{{ t('instances.settingsDialog.jvmArgs') }}</label>
+          <label for="instance-jvm-args" class="block text-sm font-medium">{{ t('instances.settingsDialog.jvmArgs') }}</label>
           <textarea
+            id="instance-jvm-args"
             v-model="jvmArgsExtraText"
             placeholder="-XX:+UseG1GC&#10;-XX:+ParallelGCThreads=4"
             class="w-full px-3 py-2 bg-white dark:bg-zinc-800 border border-neutral-300 dark:border-zinc-700 rounded-md text-sm font-mono text-neutral-900 dark:text-white placeholder:text-neutral-400 dark:placeholder:text-neutral-500 h-24 resize-none"
@@ -681,7 +689,7 @@ async function openInstanceSubfolder(subfolder: string) {
 
         <!-- Smart JVM Tuning -->
         <div class="space-y-2">
-          <label class="text-sm font-medium">{{ t('instances.settingsDialog.jvmTuner') }}</label>
+          <span class="block text-sm font-medium">{{ t('instances.settingsDialog.jvmTuner') }}</span>
           <DSelect
             v-model="settingsConfig.jvmTunerMode"
             :options="jvmTunerModeOptions"
@@ -717,7 +725,7 @@ async function openInstanceSubfolder(subfolder: string) {
 
         <!-- Window Resolution -->
         <div class="space-y-2">
-          <label class="text-sm font-medium">{{ t('instances.settingsDialog.resolution') }}</label>
+          <span class="block text-sm font-medium">{{ t('instances.settingsDialog.resolution') }}</span>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <DSelect
               :model-value="selectedResolutionPreset"
@@ -754,7 +762,7 @@ async function openInstanceSubfolder(subfolder: string) {
 
         <!-- Window Behavior -->
         <div class="space-y-2">
-          <label class="text-sm font-medium">{{ t('instances.settingsDialog.windowBehavior') }}</label>
+          <span class="block text-sm font-medium">{{ t('instances.settingsDialog.windowBehavior') }}</span>
           <DSelect
             v-model="settingsConfig.windowBehavior"
             :options="windowBehaviorOptions"
@@ -793,6 +801,7 @@ async function openInstanceSubfolder(subfolder: string) {
             </p>
           </label>
           <label class="relative inline-flex items-center cursor-pointer shrink-0">
+            <span class="sr-only">{{ t('instances.settingsDialog.enablePrelaunchCheck') }}</span>
             <input
               type="checkbox"
               id="enablePrelaunchCheck"

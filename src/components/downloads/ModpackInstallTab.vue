@@ -98,10 +98,17 @@ const onlineUrl = ref("");
 const selectedVersionName = ref<string | null>(null);
 const selectedVersionId = ref<string | null>(null);
 const showDowngradeConfirmModal = ref(false);
-const pendingDowngradeVersion = ref<ModpackVersionTarget | string | null>(null);
+type DowngradeTarget = ModpackVersionTarget | string;
+
+const pendingDowngradeVersion = ref<DowngradeTarget | null>(null);
 const isDowngradeConfirmed = ref(false);
 const confirmedDowngradeVersionId = ref<string | null>(null);
 const localArchiveVersion = ref<string | null>(null);
+
+function extractVersionNumber(s: string): string {
+  const match = /(?<!\d)\d+(?:\.\d+)+/.exec(s);
+  return match ? match[0] : '';
+}
 
 const getVersionKey = (target: ModpackVersionTarget | string | null | undefined): string => {
   if (!target) return "";
@@ -196,12 +203,8 @@ const isDowngradeTarget = (targetVersion?: ModpackVersionTarget | string | null)
       if (vName === cv || vId === cv || (vName && vName.toLowerCase().includes(cvLower))) {
         return true;
       }
-      const extractVer = (s: string) => {
-        const match = s.match(/\d+(?:\.\d+)+/);
-        return match ? match[0] : "";
-      };
-      const cvVer = extractVer(cv);
-      const vNameVer = extractVer(vName);
+      const cvVer = extractVersionNumber(cv);
+      const vNameVer = extractVersionNumber(vName);
       return cvVer && vNameVer && cvVer === vNameVer;
     });
 
@@ -216,9 +219,15 @@ const isDowngradeTarget = (targetVersion?: ModpackVersionTarget | string | null)
     }
   }
 
-  const targetVerStr = targetVersion
-    ? (typeof targetVersion === 'string' ? targetVersion : (targetVersion.name || (targetVersion.id ? String(targetVersion.id) : '') || targetVersion.version || ""))
-    : (localArchiveVersion.value || "");
+  let targetVerStr = localArchiveVersion.value || "";
+  if (targetVersion) {
+    if (typeof targetVersion === 'string') {
+      targetVerStr = targetVersion;
+    } else {
+      const targetId = targetVersion.id ? String(targetVersion.id) : '';
+      targetVerStr = targetVersion.name || targetId || targetVersion.version || "";
+    }
+  }
   
   if (targetVerStr) {
     return compareSemver(String(targetVerStr), cv) < 0;
@@ -665,11 +674,6 @@ onDeactivated(() => {
   }
 });
 
-/* const progressPercent = computed(() => {
-  if (totalMods.value === 0) return 0;
-  return Math.floor((completedMods.value.size / totalMods.value) * 100);
-}); */
-
 // --- Actions ---
 
 const searchModpacks = async () => {
@@ -740,13 +744,8 @@ const getVersionUpgradeStatus = (index: number) => {
       return true;
     }
     
-    const extractVer = (s: string) => {
-      const match = s.match(/\d+(?:\.\d+)+/);
-      return match ? match[0] : "";
-    };
-    
-    const cvVer = extractVer(cv);
-    const vNameVer = extractVer(vName);
+    const cvVer = extractVersionNumber(cv);
+    const vNameVer = extractVersionNumber(vName);
     
     if (cvVer && vNameVer && cvVer === vNameVer) {
       return true;
@@ -807,7 +806,13 @@ const handleSelectVersion = (version: ModpackVersionTarget, index: number) => {
       onlineUrl.value = version.download_url || '';
       installMode.value = 'online';
       selectedVersionName.value = version.name ?? null;
-      selectedVersionId.value = version.id ? String(version.id) : (version.version_id ? String(version.version_id) : null);
+      let resolvedId: string | null = null;
+      if (version.id) {
+        resolvedId = String(version.id);
+      } else if (version.version_id) {
+        resolvedId = String(version.version_id);
+      }
+      selectedVersionId.value = resolvedId;
       pendingDowngradeVersion.value = version;
       showDowngradeConfirmModal.value = true;
       return;
@@ -841,7 +846,7 @@ const loadLocalArchiveInfo = async (path: string) => {
         instanceName.value = String(manifestName).replace(/[<>:"/\\|?*]/g, "").trim();
       }
     } catch {
-      const match = path.match(/[\\\/]([^\\\/]+)\.(zip|mrpack)$/i);
+      const match = path.match(/[\\/]([^\\/]+)\.(zip|mrpack)$/i);
       if (match && !isInstanceNameDirty.value && !isUpdate.value) {
         instanceName.value = match[1];
       }
@@ -877,13 +882,11 @@ const checkDowngrade = async (targetVersion?: ModpackVersionTarget | string | nu
           id: selectedVersionId.value,
         };
       }
-    } else {
-      if (localArchiveVersion.value) {
-        effectiveTarget = {
-          name: localArchiveVersion.value,
-          id: localArchiveVersion.value,
-        };
-      }
+    } else if (localArchiveVersion.value) {
+      effectiveTarget = {
+        name: localArchiveVersion.value,
+        id: localArchiveVersion.value,
+      };
     }
   }
 
@@ -950,7 +953,13 @@ const selectOnlineVersion = async (version: ModpackVersionTarget | string) => {
   onlineUrl.value = resolvedDownloadUrl;
   installMode.value = 'online';
   selectedVersionName.value = vObj.name ?? null;
-  selectedVersionId.value = vObj.id ? String(vObj.id) : (vObj.version_id ? String(vObj.version_id) : null);
+  let nextVersionId: string | null = null;
+  if (vObj.id) {
+    nextVersionId = String(vObj.id);
+  } else if (vObj.version_id) {
+    nextVersionId = String(vObj.version_id);
+  }
+  selectedVersionId.value = nextVersionId;
   
   if (!await checkDowngrade(version)) {
     return;
@@ -1069,10 +1078,10 @@ const installModpack = async () => {
   if (!isSafeDirectoryName(finalInstanceName)) {
     const errorMsg = t('dropInstall.invalidInstanceName', 'Instance name contains invalid characters or path separators');
     if (installMode.value === 'online') {
-      if (!showVersionsModal.value) {
-        toast.error(t('common.error', 'Error'), errorMsg);
-      } else {
+      if (showVersionsModal.value) {
         onlineNameError.value = errorMsg;
+      } else {
+        toast.error(t('common.error', 'Error'), errorMsg);
       }
     } else {
       localNameError.value = errorMsg;
@@ -1108,12 +1117,10 @@ const installModpack = async () => {
       toast.error(t('common.error', 'Error'), t('install.missingOnlineUrl', 'Missing online modpack download URL'));
       return;
     }
-  } else {
-    if (!targetZipPath) {
-      isInstalling.value = false;
-      toast.error(t('common.error', 'Error'), t('install.missingZipPath', 'Missing modpack archive file'));
-      return;
-    }
+  } else if (!targetZipPath) {
+    isInstalling.value = false;
+    toast.error(t('common.error', 'Error'), t('install.missingZipPath', 'Missing modpack archive file'));
+    return;
   }
 
   if (scanError.value) {
@@ -1140,10 +1147,10 @@ const installModpack = async () => {
       if (exists) {
         isInstalling.value = false;
         if (targetMode === 'online') {
-          if (!showVersionsModal.value) {
-            toast.error(t('common.error', 'Error'), t("install.instanceAlreadyExists", "Instance with this name already exists. Please choose a different name."));
-          } else {
+          if (showVersionsModal.value) {
             onlineNameError.value = t("install.instanceAlreadyExists", "Instance with this name already exists. Please choose a different name.");
+          } else {
+            toast.error(t('common.error', 'Error'), t("install.instanceAlreadyExists", "Instance with this name already exists. Please choose a different name."));
           }
         } else {
           localNameError.value = t("install.instanceAlreadyExists", "Instance with this name already exists. Please choose a different name.");
@@ -1179,9 +1186,12 @@ const installModpack = async () => {
     const effectiveServerId = route.query.server_id ? String(route.query.server_id) : (existingInst?.serverId || null);
     // Explicitly selected version ID takes priority over route query
     const effectivePackVersionId = selectedVersionId.value || (route.query.version_id ? String(route.query.version_id) : null);
-    const effectivePackFileName = route.query.pack_file_name
-      ? String(route.query.pack_file_name)
-      : (targetMode === 'local' && targetZipPath ? targetZipPath.replace(/\\/g, '/').split('/').pop() || null : null);
+    let effectivePackFileName: string | null = null;
+    if (route.query.pack_file_name) {
+      effectivePackFileName = String(route.query.pack_file_name);
+    } else if (targetMode === 'local' && targetZipPath) {
+      effectivePackFileName = targetZipPath.replace(/\\/g, '/').split('/').pop() || null;
+    }
 
     if (targetMode === 'online') {
       logger.debug("Invoking download_and_install_online_modpack...");
@@ -1509,10 +1519,11 @@ const formatDate = (dateString: string) => {
         <!-- Form -->
         <div class="space-y-6">
           <div>
-            <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+            <label for="modpack-local-instance-name" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
               {{ t('install.instanceName', 'Instance Name') }}
             </label>
             <DInput 
+              id="modpack-local-instance-name"
               v-model="instanceName"
               @update:model-value="onLocalNameInput"
               :class="{ '!border-red-500 !ring-red-500 focus:!ring-red-500': localNameError }"
@@ -1562,7 +1573,7 @@ const formatDate = (dateString: string) => {
     >
         <div class="flex flex-col space-y-1.5 text-center sm:text-left shrink-0">
           <DialogTitle class="text-2xl flex items-center gap-3">
-            <img v-if="selectedModpack?.icon_url" :src="selectedModpack.icon_url" class="h-8 w-8 rounded-md" />
+            <img v-if="selectedModpack?.icon_url" :src="selectedModpack.icon_url" :alt="selectedModpack.title" class="h-8 w-8 rounded-md" />
             {{ selectedModpack?.title }}
           </DialogTitle>
           <DialogDescription class="mt-2 line-clamp-2 text-muted-foreground text-sm">
@@ -1573,10 +1584,11 @@ const formatDate = (dateString: string) => {
         <div class="flex flex-col gap-4 py-4 overflow-hidden">
           <div class="flex items-center gap-4 bg-secondary/30 p-4 rounded-xl border border-white/5">
             <div class="flex-1">
-              <label class="text-xs font-medium text-muted-foreground uppercase tracking-wider mb-1.5 block">
+              <label for="modpack-online-instance-name" class="text-xs font-medium text-muted-foreground uppercase tracking-wider mb-1.5 block">
                 {{ t('modpacks.instanceNamePrefix') }}
               </label>
               <DInput 
+                id="modpack-online-instance-name"
                 v-model="instanceNameInput" 
                 @update:model-value="onlineNameError = null"
                 :class="{ '!border-red-500 !ring-red-500 focus:!ring-red-500': onlineNameError }"

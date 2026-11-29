@@ -88,10 +88,11 @@ async function handleSave() {
       </div>
 
       <div class="space-y-2">
-        <label class="text-xs font-medium text-foreground block">
+        <label for="translation-edit-zh-input" class="text-xs font-medium text-foreground block">
           {{ $t('instances.resourceNaming.customZhLabel', '中文译名 / 别名') }}
         </label>
         <DInput
+          id="translation-edit-zh-input"
           v-model="zhInput"
           :placeholder="$t('instances.resourceNaming.customZhPlaceholder', '例如：机械动力 (Create)')"
           @keydown.enter="handleSave"

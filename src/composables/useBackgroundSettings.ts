@@ -302,11 +302,11 @@ export async function pickCustomBackground(
 export function previewBackgroundStyle(partial: Partial<UpdateBackgroundStylePayload>): void {
   backgroundState.value = {
     ...backgroundState.value,
-    blurPx: partial.blurPx !== undefined ? clampBlur(partial.blurPx) : backgroundState.value.blurPx,
+    blurPx: partial.blurPx === undefined ? backgroundState.value.blurPx : clampBlur(partial.blurPx),
     overlayOpacity:
-      partial.overlayOpacity !== undefined
-        ? clampOverlay(partial.overlayOpacity)
-        : backgroundState.value.overlayOpacity,
+      partial.overlayOpacity === undefined
+        ? backgroundState.value.overlayOpacity
+        : clampOverlay(partial.overlayOpacity),
     fit: partial.fit !== undefined && isValidFit(partial.fit) ? partial.fit : backgroundState.value.fit,
   };
 }

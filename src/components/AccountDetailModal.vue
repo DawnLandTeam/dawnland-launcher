@@ -69,7 +69,9 @@ async function initViewer() {
     let capeUrl = props.account.textures.capeUrl;
     try {
       capeUrl = await getProxiedImageBase64(invoke, capeUrl);
-    } catch(e) {}
+    } catch (e) {
+      logger.debug("Failed to proxy initial cape URL, falling back to raw URL:", e);
+    }
     viewer.loadCape(capeUrl).catch(e => logger.warn("Failed to load cape:", e));
   }
   
@@ -94,7 +96,9 @@ async function fetchTextures() {
       if (textures.skinUrl) {
         try {
           skinUrl = await getProxiedImageBase64(invoke, skinUrl, true);
-        } catch(e) {}
+        } catch (e) {
+          logger.debug("Failed to proxy updated skin URL, falling back to raw URL:", e);
+        }
       }
 
       viewer.loadSkin(skinUrl).catch(e => {
@@ -108,7 +112,9 @@ async function fetchTextures() {
         let capeUrl = textures.capeUrl;
         try {
           capeUrl = await getProxiedImageBase64(invoke, capeUrl, true);
-        } catch(e) {}
+        } catch (e) {
+          logger.debug("Failed to proxy updated cape URL, falling back to raw URL:", e);
+        }
         viewer.loadCape(capeUrl).catch(e => logger.warn("Failed to load updated cape:", e));
       } else {
         viewer.resetCape();
@@ -184,6 +190,7 @@ async function uploadSkin() {
           openSafe(props.account.authlibUrl);
         }
       } catch (e) {
+        logger.debug("Failed to resolve authlib metadata homepage, using server URL:", e);
         openSafe(props.account.authlibUrl);
       }
     }
@@ -195,11 +202,9 @@ watch(() => props.show, (newVal) => {
     nextTick(() => {
       initViewer();
     });
-  } else {
-    if (viewer) {
-      viewer.dispose();
-      viewer = null;
-    }
+  } else if (viewer) {
+    viewer.dispose();
+    viewer = null;
   }
 });
 </script>

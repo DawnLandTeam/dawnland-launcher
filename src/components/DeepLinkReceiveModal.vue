@@ -46,9 +46,10 @@ const title = computed(() => {
 const description = computed(() => {
   if (!props.data) return '';
   switch (props.data.type) {
-    case 'modpack': 
+    case 'modpack': {
       const mpName = props.data.payload.name || t('deepLink.modpack', '整合包');
       return t('deepLink.modpackDesc', { name: mpName }, `是否要安装分享的整合包：${mpName}？`);
+    }
     case 'server': 
       return t('deepLink.serverDesc', '是否要查看该分享的服务器详情？');
     case 'authlib': 

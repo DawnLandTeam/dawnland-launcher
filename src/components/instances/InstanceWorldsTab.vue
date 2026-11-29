@@ -179,7 +179,7 @@ function handleAssetsUpdated(event: Event) {
 }
 
 onMounted(() => {
-  window.addEventListener(INSTANCE_ASSETS_UPDATED_EVENT, handleAssetsUpdated);
+  globalThis.addEventListener(INSTANCE_ASSETS_UPDATED_EVENT, handleAssetsUpdated);
 });
 
 onActivated(() => {
@@ -187,7 +187,7 @@ onActivated(() => {
 });
 
 onUnmounted(() => {
-  window.removeEventListener(INSTANCE_ASSETS_UPDATED_EVENT, handleAssetsUpdated);
+  globalThis.removeEventListener(INSTANCE_ASSETS_UPDATED_EVENT, handleAssetsUpdated);
 });
 
 function confirmDelete(asset: LocalAssetItem) {
@@ -223,7 +223,7 @@ function formatSize(bytes: number) {
   const k = 1024;
   const sizes = ['B', 'KB', 'MB', 'GB'];
   const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+  return Number.parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
 }
 </script>
 

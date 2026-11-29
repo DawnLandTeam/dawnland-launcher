@@ -55,30 +55,30 @@ vi.mock('../../composables/useToast', () => ({
   },
 }));
 
+function mountModal(open = true, instanceId = 'PackA') {
+  return mount(InstanceRenameModal, {
+    props: {
+      open,
+      instanceId,
+      instanceName: instanceId,
+    },
+    global: {
+      stubs: {
+        Teleport: true,
+      },
+      mocks: {
+        $t: (key: string, defaultOrParams?: string | Record<string, unknown>) =>
+          typeof defaultOrParams === 'string' ? defaultOrParams : key,
+      },
+    },
+  });
+}
+
 describe('InstanceRenameModal', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
   });
-
-  function mountModal(open = true, instanceId = 'PackA') {
-    return mount(InstanceRenameModal, {
-      props: {
-        open,
-        instanceId,
-        instanceName: instanceId,
-      },
-      global: {
-        stubs: {
-          Teleport: true,
-        },
-        mocks: {
-          $t: (key: string, defaultOrParams?: string | Record<string, unknown>) =>
-            typeof defaultOrParams === 'string' ? defaultOrParams : key,
-        },
-      },
-    });
-  }
 
   it('validates invalid characters and duplicate names (case-insensitive)', async () => {
     const wrapper = mountModal(true, 'PackA');
@@ -105,7 +105,7 @@ describe('InstanceRenameModal', () => {
   it('invokes rename_instance, updates selectedInstanceId, dispatches event, and emits renamed', async () => {
     localStorage.setItem('selectedInstanceId', 'PackA');
     const eventSpy = vi.fn();
-    window.addEventListener('instance-renamed', eventSpy);
+    globalThis.addEventListener('instance-renamed', eventSpy);
 
     vi.mocked(invoke).mockResolvedValueOnce(undefined);
 
@@ -128,7 +128,7 @@ describe('InstanceRenameModal', () => {
     expect(wrapper.emitted('renamed')).toEqual([[{ oldId: 'PackA', newId: 'PackRenamed' }]]);
     expect(wrapper.emitted('update:open')).toEqual([[false]]);
 
-    window.removeEventListener('instance-renamed', eventSpy);
+    globalThis.removeEventListener('instance-renamed', eventSpy);
   });
 
   it('allows case-only rename of the same instance', async () => {

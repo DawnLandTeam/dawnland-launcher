@@ -76,6 +76,7 @@
             <img
               v-if="mod.iconUrl && !mod.iconError"
               :src="convertFileSrc(mod.iconUrl)"
+              :alt="getModDisplay(mod).primaryTitle"
               class="w-full h-full object-cover"
               @error="mod.iconError = true"
             />
@@ -343,8 +344,8 @@ function handleNamingSettingsUpdated() {
 let unlistenTranslationUpdate: UnlistenFn | null = null;
 
 onMounted(async () => {
-  window.addEventListener(INSTANCE_ASSETS_UPDATED_EVENT, handleAssetsUpdated);
-  window.addEventListener(RESOURCE_NAMING_UPDATED_EVENT, handleNamingSettingsUpdated);
+  globalThis.addEventListener(INSTANCE_ASSETS_UPDATED_EVENT, handleAssetsUpdated);
+  globalThis.addEventListener(RESOURCE_NAMING_UPDATED_EVENT, handleNamingSettingsUpdated);
   try {
     unlistenTranslationUpdate = await listen<{ instanceId: string }>('instance-translations-updated', (ev) => {
       if (ev.payload?.instanceId === props.instanceId) {
@@ -362,8 +363,8 @@ onActivated(() => {
 });
 
 onUnmounted(() => {
-  window.removeEventListener(INSTANCE_ASSETS_UPDATED_EVENT, handleAssetsUpdated);
-  window.removeEventListener(RESOURCE_NAMING_UPDATED_EVENT, handleNamingSettingsUpdated);
+  globalThis.removeEventListener(INSTANCE_ASSETS_UPDATED_EVENT, handleAssetsUpdated);
+  globalThis.removeEventListener(RESOURCE_NAMING_UPDATED_EVENT, handleNamingSettingsUpdated);
   if (unlistenTranslationUpdate) {
     unlistenTranslationUpdate();
     unlistenTranslationUpdate = null;

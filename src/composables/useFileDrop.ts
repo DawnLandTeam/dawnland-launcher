@@ -24,8 +24,8 @@ export interface InstanceAssetsUpdatedDetail {
 }
 
 export function emitInstanceAssetsUpdated(instanceId: string, kinds: DetectedFileKind[]): void {
-  if (typeof window === 'undefined') return;
-  window.dispatchEvent(
+  if (typeof globalThis.window === 'undefined') return;
+  globalThis.window.dispatchEvent(
     new CustomEvent<InstanceAssetsUpdatedDetail>(INSTANCE_ASSETS_UPDATED_EVENT, {
       detail: { instanceId, kinds },
     }),
@@ -37,7 +37,7 @@ export function emitInstanceAssetsUpdated(instanceId: string, kinds: DetectedFil
  */
 export function physicalToLogicalPosition(
   pos: { x: number; y: number },
-  dpr: number = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+  dpr: number = typeof globalThis.window === 'undefined' ? 1 : globalThis.window.devicePixelRatio || 1,
 ): { x: number; y: number } {
   const safeDpr = dpr > 0 && Number.isFinite(dpr) ? dpr : 1;
   return {
@@ -57,7 +57,7 @@ export function findHoveredInstanceIdAtPoint(logicalX: number, logicalY: number)
   if (!el) return null;
   const card = el.closest('[data-drop-instance-id]');
   if (!card) return null;
-  const id = card.getAttribute('data-drop-instance-id');
+  const id = card instanceof HTMLElement ? card.dataset.dropInstanceId : card.getAttribute('data-drop-instance-id');
   return id && id.trim().length > 0 ? id.trim() : null;
 }
 
@@ -112,6 +112,32 @@ export type DropHandlerCallback = (
 ) => Promise<void>;
 
 let onFilesDroppedCallback: DropHandlerCallback | null = null;
+
+async function importFilesToInstance(
+  instanceId: string,
+  files: InspectedDropFile[],
+  targetWorld?: string,
+  overwrite = false,
+): Promise<DropImportReport> {
+  const items: DropImportItem[] = files.map((f) => ({
+    path: f.path,
+    kindOverride: f.kind === 'Unknown' ? null : f.kind,
+  }));
+
+  const report = await invoke<DropImportReport>('import_dropped_files_to_instance', {
+    instanceId,
+    items,
+    targetWorld: targetWorld || null,
+    overwrite,
+  });
+
+  if (report.succeeded.length > 0) {
+    const kinds = Array.from(new Set(report.succeeded.map((s) => s.kind)));
+    emitInstanceAssetsUpdated(instanceId, kinds);
+  }
+
+  return report;
+}
 
 export function useFileDrop() {
   async function inspectPaths(paths: string[]): Promise<InspectedDropFile[]> {
@@ -197,10 +223,10 @@ export function useFileDrop() {
       const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
         void handleDragDropPayload(event.payload);
       });
-      if (seq !== listenerSeq) {
-        unlisten();
-      } else {
+      if (seq === listenerSeq) {
         unlistenDragDrop = unlisten;
+      } else {
+        unlisten();
       }
     } catch (err) {
       logger.warn('Failed to register webview drag-drop listener:', err);
@@ -218,32 +244,6 @@ export function useFileDrop() {
     hoveredInstanceId.value = null;
     draggedFiles.value = [];
     void setWindowTopmostForDrag(false, false);
-  }
-
-  async function importFilesToInstance(
-    instanceId: string,
-    files: InspectedDropFile[],
-    targetWorld?: string,
-    overwrite = false,
-  ): Promise<DropImportReport> {
-    const items: DropImportItem[] = files.map((f) => ({
-      path: f.path,
-      kindOverride: f.kind !== 'Unknown' ? f.kind : null,
-    }));
-
-    const report = await invoke<DropImportReport>('import_dropped_files_to_instance', {
-      instanceId,
-      items,
-      targetWorld: targetWorld || null,
-      overwrite,
-    });
-
-    if (report.succeeded.length > 0) {
-      const kinds = Array.from(new Set(report.succeeded.map((s) => s.kind)));
-      emitInstanceAssetsUpdated(instanceId, kinds);
-    }
-
-    return report;
   }
 
   function setActiveDatapackWorld(worldName: string | null): void {
