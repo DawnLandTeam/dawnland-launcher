@@ -97,11 +97,12 @@ function normalizeBackgroundState(raw: unknown): LauncherBackgroundState | null 
 }
 
 function readCachedBackgroundState(): LauncherBackgroundState {
-  if (typeof localStorage === 'undefined') {
-    return createDefaultBackgroundState();
-  }
   try {
-    const raw = localStorage.getItem(BACKGROUND_CACHE_KEY);
+    const storage = globalThis.localStorage;
+    if (typeof storage?.getItem !== 'function') {
+      return createDefaultBackgroundState();
+    }
+    const raw = storage.getItem(BACKGROUND_CACHE_KEY);
     if (!raw) {
       return createDefaultBackgroundState();
     }
@@ -123,11 +124,12 @@ function readCachedBackgroundState(): LauncherBackgroundState {
 }
 
 function writeCachedBackgroundState(state: LauncherBackgroundState): void {
-  if (typeof localStorage === 'undefined') {
-    return;
-  }
   try {
-    localStorage.setItem(BACKGROUND_CACHE_KEY, JSON.stringify(state));
+    const storage = globalThis.localStorage;
+    if (typeof storage?.setItem !== 'function') {
+      return;
+    }
+    storage.setItem(BACKGROUND_CACHE_KEY, JSON.stringify(state));
   } catch (err) {
     logger.warn('Failed to persist background state cache:', err);
   }
