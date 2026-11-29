@@ -57,10 +57,9 @@ function serializeArg(arg: unknown): string {
       return Object.prototype.toString.call(arg);
     }
   }
-  if (typeof arg === 'function') {
-    return arg.name ? `[Function: ${arg.name}]` : '[Function]';
-  }
-  return '';
+  // Remaining JS typeof category is 'function'
+  const fn = arg as { name?: string };
+  return fn.name ? `[Function: ${fn.name}]` : '[Function]';
 }
 
 function formatMessage(args: unknown[]): string {
