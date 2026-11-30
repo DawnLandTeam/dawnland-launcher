@@ -33,8 +33,8 @@ const calculatePosition = () => {
   const offset = 8;
   const viewportPadding = 8;
 
-  const winWidth = typeof globalThis.window === 'undefined' ? 1024 : (globalThis.window.innerWidth || 1024);
-  const winHeight = typeof globalThis.window === 'undefined' ? 768 : (globalThis.window.innerHeight || 768);
+  const winWidth = globalThis.window === undefined ? 1024 : (globalThis.window.innerWidth || 1024);
+  const winHeight = globalThis.window === undefined ? 768 : (globalThis.window.innerHeight || 768);
 
   let top = 0;
   let left = 0;

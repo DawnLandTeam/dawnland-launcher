@@ -46,7 +46,7 @@ async function executeScan(force = false): Promise<InstanceItem[]> {
   return activeScanPromise;
 }
 
-if (typeof globalThis.window !== 'undefined') {
+if (globalThis.window !== undefined) {
   globalThis.window.addEventListener('instances-changed', () => {
     if (debounceTimer) {
       clearTimeout(debounceTimer);

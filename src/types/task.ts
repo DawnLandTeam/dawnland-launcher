@@ -159,52 +159,87 @@ function getModpackTargetRoute(taskType: TaskType): TaskTargetRoute | null {
   };
 }
 
+type TaskDetailSummary = Pick<TaskState, 'id' | 'status' | 'task_type'>;
+
+function isActiveOrTracked(status: TaskStatus, isTracked: boolean): boolean {
+  return isTaskActive(status) || (isTaskTerminal(status) && isTracked);
+}
+
+function resolveModpackDetailRoute(
+  task: TaskDetailSummary,
+  context: TaskDetailRouteContext,
+): TaskTargetRoute | null {
+  const { task_type: taskType, status, id } = task;
+  if (context.isModpackTaskDismissed?.(id)) {
+    return null;
+  }
+  const instanceName = getModpackTaskInstanceName(taskType);
+  if (!instanceName) return null;
+
+  const isTracked = isModpackUpdateTask(taskType)
+    ? Boolean(context.isTrackedInstanceUpdateTask?.(instanceName, id))
+    : Boolean(context.isTrackedDownloadsModpackTask?.(id));
+
+  return isActiveOrTracked(status, isTracked) ? getModpackTargetRoute(taskType) : null;
+}
+
+function resolveInstanceInstallDetailRoute(
+  task: TaskDetailSummary,
+  context: TaskDetailRouteContext,
+): TaskTargetRoute | null {
+  const { task_type: taskType, status, id } = task;
+  if (isDependencyInstanceInstallTask(taskType) || context.isInstanceTaskDismissed?.(id)) {
+    return null;
+  }
+  const isTracked = Boolean(context.isTrackedInstanceInstallTask?.(id));
+  if (!isActiveOrTracked(status, isTracked)) {
+    return null;
+  }
+  return {
+    path: '/downloads',
+    query: { tab: 'instance', task_id: id },
+  };
+}
+
 /**
  * Resolves the target route only for tasks that have an in-app task detail view
  * and are currently active or still restorable (not dismissed).
  */
 export function getTaskDetailRoute(
-  task: Pick<TaskState, 'id' | 'status' | 'task_type'>,
-  context: TaskDetailRouteContext = {}
+  task: TaskDetailSummary,
+  context: TaskDetailRouteContext = {},
 ): TaskTargetRoute | null {
-  const { task_type: taskType, status, id } = task;
-
-  if (isModpackTask(taskType)) {
-    if (context.isModpackTaskDismissed?.(id)) {
-      return null;
-    }
-    const instanceName = getModpackTaskInstanceName(taskType);
-    if (!instanceName) return null;
-
-    const isUpdate = isModpackUpdateTask(taskType);
-    const isTracked = isUpdate
-      ? Boolean(context.isTrackedInstanceUpdateTask?.(instanceName, id))
-      : Boolean(context.isTrackedDownloadsModpackTask?.(id));
-
-    if (!isTaskActive(status) && !(isTaskTerminal(status) && isTracked)) {
-      return null;
-    }
-    return getModpackTargetRoute(taskType);
+  if (isModpackTask(task.task_type)) {
+    return resolveModpackDetailRoute(task, context);
   }
-
-  if (isInstanceInstallTask(taskType)) {
-    if (isDependencyInstanceInstallTask(taskType)) {
-      return null;
-    }
-    if (context.isInstanceTaskDismissed?.(id)) {
-      return null;
-    }
-    const isTracked = Boolean(context.isTrackedInstanceInstallTask?.(id));
-    if (!isTaskActive(status) && !(isTaskTerminal(status) && isTracked)) {
-      return null;
-    }
-    return {
-      path: '/downloads',
-      query: { tab: 'instance', task_id: id }
-    };
+  if (isInstanceInstallTask(task.task_type)) {
+    return resolveInstanceInstallDetailRoute(task, context);
   }
-
   return null;
+}
+
+function buildInstanceTabRoute(instanceId: string, tab: string): TaskTargetRoute {
+  return {
+    path: `/instances/${encodeURIComponent(instanceId)}`,
+    query: { tab },
+  };
+}
+
+function resolveInstanceScopedTaskRoute(taskType: TaskType): TaskTargetRoute | null {
+  if ('InstallMod' in taskType) {
+    return buildInstanceTabRoute(taskType.InstallMod.instance_id, 'mods');
+  }
+  const assetRoutes: Array<{ active: boolean; instanceId?: string | null; tab: string }> = [
+    { active: 'InstallResourcepack' in taskType, instanceId: 'InstallResourcepack' in taskType ? taskType.InstallResourcepack.instance_id : null, tab: 'resourcepacks' },
+    { active: 'InstallShaderpack' in taskType, instanceId: 'InstallShaderpack' in taskType ? taskType.InstallShaderpack.instance_id : null, tab: 'shaders' },
+    { active: 'InstallDatapack' in taskType, instanceId: 'InstallDatapack' in taskType ? taskType.InstallDatapack.instance_id : null, tab: 'datapacks' },
+    { active: 'InstallWorld' in taskType, instanceId: 'InstallWorld' in taskType ? taskType.InstallWorld.instance_id : null, tab: 'worlds' },
+    { active: 'InstallLoaderToInstance' in taskType, instanceId: 'InstallLoaderToInstance' in taskType ? taskType.InstallLoaderToInstance.instance_id : null, tab: 'settings' },
+    { active: 'SwitchInstanceLoaderVersion' in taskType, instanceId: 'SwitchInstanceLoaderVersion' in taskType ? taskType.SwitchInstanceLoaderVersion.instance_id : null, tab: 'settings' },
+    { active: 'UninstallInstanceLoader' in taskType, instanceId: 'UninstallInstanceLoader' in taskType ? taskType.UninstallInstanceLoader.instance_id : null, tab: 'settings' },
+  ];
+  const matched = assetRoutes.find((entry) => entry.active && entry.instanceId);
+  return matched?.instanceId ? buildInstanceTabRoute(matched.instanceId, matched.tab) : null;
 }
 
 export function getTaskTargetRoute(taskType: TaskType): TaskTargetRoute | null {
@@ -214,70 +249,22 @@ export function getTaskTargetRoute(taskType: TaskType): TaskTargetRoute | null {
   if ('InstallVanilla' in taskType) {
     return {
       path: '/downloads',
-      query: { tab: 'instance', install_version: taskType.InstallVanilla.version_id }
+      query: { tab: 'instance', install_version: taskType.InstallVanilla.version_id },
     };
   }
   if ('InstallForge' in taskType) {
     return {
       path: '/downloads',
-      query: { tab: 'instance', install_version: taskType.InstallForge.mc_version, install_loader: 'forge' }
+      query: { tab: 'instance', install_version: taskType.InstallForge.mc_version, install_loader: 'forge' },
     };
   }
   if ('InstallFabric' in taskType) {
     return {
       path: '/downloads',
-      query: { tab: 'instance', install_version: taskType.InstallFabric.mc_version, install_loader: 'fabric' }
+      query: { tab: 'instance', install_version: taskType.InstallFabric.mc_version, install_loader: 'fabric' },
     };
   }
-  if ('InstallMod' in taskType) {
-    return {
-      path: `/instances/${encodeURIComponent(taskType.InstallMod.instance_id)}`,
-      query: { tab: 'mods' }
-    };
-  }
-  if ('InstallResourcepack' in taskType && taskType.InstallResourcepack.instance_id) {
-    return {
-      path: `/instances/${encodeURIComponent(taskType.InstallResourcepack.instance_id)}`,
-      query: { tab: 'resourcepacks' }
-    };
-  }
-  if ('InstallShaderpack' in taskType && taskType.InstallShaderpack.instance_id) {
-    return {
-      path: `/instances/${encodeURIComponent(taskType.InstallShaderpack.instance_id)}`,
-      query: { tab: 'shaders' }
-    };
-  }
-  if ('InstallDatapack' in taskType && taskType.InstallDatapack.instance_id) {
-    return {
-      path: `/instances/${encodeURIComponent(taskType.InstallDatapack.instance_id)}`,
-      query: { tab: 'datapacks' }
-    };
-  }
-  if ('InstallWorld' in taskType && taskType.InstallWorld.instance_id) {
-    return {
-      path: `/instances/${encodeURIComponent(taskType.InstallWorld.instance_id)}`,
-      query: { tab: 'worlds' }
-    };
-  }
-  if ('InstallLoaderToInstance' in taskType) {
-    return {
-      path: `/instances/${encodeURIComponent(taskType.InstallLoaderToInstance.instance_id)}`,
-      query: { tab: 'settings' }
-    };
-  }
-  if ('SwitchInstanceLoaderVersion' in taskType) {
-    return {
-      path: `/instances/${encodeURIComponent(taskType.SwitchInstanceLoaderVersion.instance_id)}`,
-      query: { tab: 'settings' }
-    };
-  }
-  if ('UninstallInstanceLoader' in taskType) {
-    return {
-      path: `/instances/${encodeURIComponent(taskType.UninstallInstanceLoader.instance_id)}`,
-      query: { tab: 'settings' }
-    };
-  }
-  return null;
+  return resolveInstanceScopedTaskRoute(taskType);
 }
 
 export function formatTaskErrorMessage(

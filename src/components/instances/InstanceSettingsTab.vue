@@ -252,7 +252,8 @@ function formatJvmArgs(args: string[]): string {
   return args
     .map((arg) => {
       if (/[\s"']/.test(arg)) {
-        return `"${arg.replace(/\\/g, String.raw`\\`).replace(/"/g, String.raw`\"`)}"`;
+        const escaped = arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+        return `"${escaped}"`;
       }
       return arg;
     })

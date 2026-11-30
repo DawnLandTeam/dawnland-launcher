@@ -43,18 +43,11 @@ describe('parseDeepLinkUrl', () => {
     });
   });
 
-  it('should return null for non-dlml protocols', () => {
-    const url = 'https://example.com/modpack/install?id=123';
-    expect(parseDeepLinkUrl(url)).toBeNull();
-  });
-
-  it('should return null for invalid URL string', () => {
-    const url = 'not-a-url';
-    expect(parseDeepLinkUrl(url)).toBeNull();
-  });
-
-  it('should return null for missing required query parameters in modpack', () => {
-    const url = 'dlml://modpack/install?id=123&source=curseforge'; // missing version_id
+  it.each([
+    ['non-dlml protocols', 'https://example.com/modpack/install?id=123'],
+    ['invalid URL string', 'not-a-url'],
+    ['missing required query parameters in modpack', 'dlml://modpack/install?id=123&source=curseforge'],
+  ])('should return null for %s', (_label, url) => {
     expect(parseDeepLinkUrl(url)).toBeNull();
   });
 });

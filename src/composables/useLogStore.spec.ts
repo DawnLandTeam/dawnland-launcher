@@ -181,4 +181,22 @@ describe('useLogStore composable', () => {
       instanceId: '1.20.1',
     });
   });
+
+  it('evicts oldest task logs beyond the task window', () => {
+    const store = useLogStore();
+    for (let i = 1; i <= 21; i++) {
+      store.__appendForTest({
+        seq: 100 + i,
+        timestamp: '2026-11-16 10:10:00',
+        level: 'INFO',
+        target: 'app',
+        source: 'rust',
+        task_id: `task-${i}`,
+        message: `Task log ${i}`,
+      });
+    }
+
+    expect(store.taskLogs.value['task-1']).toBeUndefined();
+    expect(store.taskLogs.value['task-21']).toHaveLength(1);
+  });
 });

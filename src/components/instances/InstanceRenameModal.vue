@@ -114,7 +114,7 @@ async function handleSubmit() {
       newId: trimmed,
     });
 
-    if (typeof globalThis.window !== 'undefined') {
+    if (globalThis.window !== undefined) {
       if (localStorage.getItem('selectedInstanceId') === oldId) {
         localStorage.setItem('selectedInstanceId', trimmed);
       }

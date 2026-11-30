@@ -53,14 +53,14 @@ export function notifyResourceNamingUpdated(next?: ResourceNamingSettings): void
   if (next) {
     sharedNamingSettings.value = { ...DEFAULT_RESOURCE_NAMING_SETTINGS, ...next };
   }
-  if (typeof globalThis.window !== 'undefined') {
+  if (globalThis.window !== undefined) {
     globalThis.window.dispatchEvent(new CustomEvent(RESOURCE_NAMING_UPDATED_EVENT));
   }
 }
 
 export function useResourceNaming() {
   if (!initialized) {
-    refreshResourceNamingSettings();
+    void refreshResourceNamingSettings();
   }
   return {
     resourceNamingSettings: sharedNamingSettings,

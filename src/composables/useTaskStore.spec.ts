@@ -217,7 +217,7 @@ describe('useTaskStore composable', () => {
     
     store.closeTaskDetail();
     expect(store.isTaskDetailOpen.value).toBe(false);
-    expect(store.selectedTaskId.value).toBe(null);
+    expect(store.selectedTaskId.value).toBeNull();
   });
 
   it('handles toggleTaskCenter', async () => {

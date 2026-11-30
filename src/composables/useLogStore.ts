@@ -33,44 +33,52 @@ function normalizeLogEntry(raw: LogEntry): LogEntry {
   };
 }
 
-function appendLog(rawLog: LogEntry): void {
-  const log = normalizeLogEntry(rawLog);
-  if (typeof log.seq === 'number') {
-    if (seenSeqs.has(log.seq)) {
-      return;
+function recordLogSeq(seq: number): boolean {
+  if (seenSeqs.has(seq)) {
+    return false;
+  }
+  seenSeqs.add(seq);
+  if (seenSeqs.size > 4000) {
+    const oldest = seenSeqs.values().next().value;
+    if (typeof oldest === 'number') {
+      seenSeqs.delete(oldest);
     }
-    seenSeqs.add(log.seq);
-    if (seenSeqs.size > 4000) {
-      const oldest = seenSeqs.values().next().value;
-      if (typeof oldest === 'number') {
-        seenSeqs.delete(oldest);
+  }
+  return true;
+}
+
+function appendTaskLog(taskId: string, log: LogEntry): void {
+  let taskEntries = taskLogs.value[taskId];
+  if (!taskEntries) {
+    taskEntries = [];
+    taskLogs.value[taskId] = taskEntries;
+    taskOrder.push(taskId);
+    // Keep only the logs for the last 20 tasks
+    if (taskOrder.length > MAX_TASK_LOGS) {
+      const oldTaskId = taskOrder.shift();
+      if (oldTaskId) {
+        delete taskLogs.value[oldTaskId];
       }
     }
+  }
+  taskEntries.push(log);
+
+  // Limit logs per task efficiently
+  if (taskEntries.length > MAX_LINES_PER_TASK) {
+    taskEntries.splice(0, taskEntries.length - MAX_LINES_PER_TASK);
+  }
+}
+
+function appendLog(rawLog: LogEntry): void {
+  const log = normalizeLogEntry(rawLog);
+  if (typeof log.seq === 'number' && !recordLogSeq(log.seq)) {
+    return;
   }
 
   globalLogs.value.push(log);
 
   if (log.task_id) {
-    if (!taskLogs.value[log.task_id]) {
-      taskLogs.value[log.task_id] = [];
-      taskOrder.push(log.task_id);
-      // Keep only the logs for the last 20 tasks
-      if (taskOrder.length > MAX_TASK_LOGS) {
-        const oldTaskId = taskOrder.shift();
-        if (oldTaskId) {
-          delete taskLogs.value[oldTaskId];
-        }
-      }
-    }
-    taskLogs.value[log.task_id].push(log);
-
-    // Limit logs per task efficiently
-    if (taskLogs.value[log.task_id].length > MAX_LINES_PER_TASK) {
-      taskLogs.value[log.task_id].splice(
-        0,
-        taskLogs.value[log.task_id].length - MAX_LINES_PER_TASK,
-      );
-    }
+    appendTaskLog(log.task_id, log);
   }
 }
 
@@ -86,11 +94,11 @@ registerLogUiSink((entry) => {
   trimGlobalLogs();
 });
 
-async function listLogFiles(): Promise<LogFileInfo[]> {
+function listLogFiles(): Promise<LogFileInfo[]> {
   return invoke<LogFileInfo[]>('list_log_files');
 }
 
-async function readLogFile(filename: string, tailLines = 500): Promise<string[]> {
+function readLogFile(filename: string, tailLines = 500): Promise<string[]> {
   return invoke<string[]>('read_log_file', { filename, tailLines });
 }
 
@@ -98,7 +106,7 @@ async function openLogDirectory(): Promise<void> {
   await invoke('open_log_directory');
 }
 
-async function exportDiagnosticLogs(
+function exportDiagnosticLogs(
   destPath: string,
   includeGameLogs = false,
   instanceId?: string,
