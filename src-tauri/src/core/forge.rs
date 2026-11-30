@@ -462,6 +462,14 @@ async fn extract_zip_entry(
 }
 
 fn should_download_library_json(lib: &serde_json::Value) -> bool {
+    should_download_library_json_for_target(lib, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn should_download_library_json_for_target(
+    lib: &serde_json::Value,
+    target_os: &str,
+    target_arch: &str,
+) -> bool {
     // Skip server-only libraries
     if let Some(clientreq) = lib.get("clientreq").and_then(|c| c.as_bool()) {
         if !clientreq {
@@ -476,45 +484,63 @@ fn should_download_library_json(lib: &serde_json::Value) -> bool {
         None => return true,
     };
 
-    let mut should_allow = true;
+    // Start allowed only when the first rule is a disallow rule; otherwise default-deny
+    // so allow-lists for specific OS/arch combinations exclude non-matching platforms.
+    let mut should_allow = rules
+        .first()
+        .and_then(|first| first.get("action"))
+        .and_then(|a| a.as_str())
+        == Some("disallow");
 
     for rule in rules {
-        let action = rule.get("action").and_then(|a| a.as_str());
+        let action = rule
+            .get("action")
+            .and_then(|a| a.as_str())
+            .unwrap_or("allow");
+        let mut applies = true;
 
-        match action {
-            Some("allow") => {
-                if let Some(os) = rule.get("os") {
-                    if let Some(os_name) = os.get("name").and_then(|n| n.as_str()) {
-                        if matches_current_os(os_name) {
-                            should_allow = true;
-                        }
-                    }
-                } else {
-                    should_allow = true;
+        if let Some(os) = rule.get("os") {
+            if let Some(os_name) = os.get("name").and_then(|n| n.as_str()) {
+                if !matches_target_os(os_name, target_os) {
+                    applies = false;
                 }
             }
-            Some("disallow") => {
-                if let Some(os) = rule.get("os") {
-                    if let Some(os_name) = os.get("name").and_then(|n| n.as_str()) {
-                        if matches_current_os(os_name) {
-                            should_allow = false;
-                        }
+            if applies {
+                if let Some(os_arch) = os.get("arch").and_then(|a| a.as_str()) {
+                    if !matches_target_arch(os_arch, target_arch) {
+                        applies = false;
                     }
                 }
             }
-            _ => {}
+        }
+
+        if applies {
+            if action == "allow" {
+                should_allow = true;
+            } else if action == "disallow" {
+                should_allow = false;
+            }
         }
     }
 
     should_allow
 }
 
-fn matches_current_os(rule_os: &str) -> bool {
-    let current_os = std::env::consts::OS;
+fn matches_target_os(rule_os: &str, target_os: &str) -> bool {
     match rule_os {
-        "windows" => current_os == "windows",
-        "osx" | "macos" => current_os == "macos",
-        "linux" => current_os == "linux",
+        "windows" => target_os == "windows",
+        "osx" | "macos" => target_os == "macos",
+        "linux" => target_os == "linux",
+        _ => false,
+    }
+}
+
+fn matches_target_arch(rule_arch: &str, target_arch: &str) -> bool {
+    match rule_arch {
+        "x86" => target_arch == "x86",
+        "x64" | "amd64" => target_arch == "x86_64",
+        "arm64" | "aarch64" => target_arch == "aarch64",
+        "arm" => target_arch == "arm",
         _ => false,
     }
 }
@@ -1627,6 +1653,21 @@ mod tests {
         let lib_allow_win: serde_json::Value = serde_json::from_str(json_allow_windows).unwrap();
         let is_windows = std::env::consts::OS == "windows";
         assert_eq!(should_download_library_json(&lib_allow_win), is_windows);
+        assert!(should_download_library_json_for_target(
+            &lib_allow_win,
+            "windows",
+            "x86_64"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &lib_allow_win,
+            "linux",
+            "x86_64"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &lib_allow_win,
+            "macos",
+            "aarch64"
+        ));
 
         let json_disallow_osx = r#"{
             "name": "test:lib:2.0",
@@ -1644,12 +1685,76 @@ mod tests {
         let lib_disallow_osx: serde_json::Value = serde_json::from_str(json_disallow_osx).unwrap();
         let is_macos = std::env::consts::OS == "macos";
         assert_eq!(should_download_library_json(&lib_disallow_osx), !is_macos);
+        assert!(should_download_library_json_for_target(
+            &lib_disallow_osx,
+            "windows",
+            "x86_64"
+        ));
+        assert!(should_download_library_json_for_target(
+            &lib_disallow_osx,
+            "linux",
+            "x86_64"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &lib_disallow_osx,
+            "macos",
+            "aarch64"
+        ));
 
         let json_no_rules = r#"{
             "name": "test:lib:3.0"
         }"#;
         let lib_no_rules: serde_json::Value = serde_json::from_str(json_no_rules).unwrap();
         assert!(should_download_library_json(&lib_no_rules));
+
+        let json_clientreq_false = r#"{
+            "name": "test:lib:4.0",
+            "clientreq": false
+        }"#;
+        let lib_clientreq_false: serde_json::Value =
+            serde_json::from_str(json_clientreq_false).unwrap();
+        assert!(!should_download_library_json_for_target(
+            &lib_clientreq_false,
+            "linux",
+            "x86_64"
+        ));
+
+        let json_allow_linux_arm64 = r#"{
+            "name": "test:lib:5.0",
+            "rules": [
+                {
+                    "action": "allow",
+                    "os": { "name": "linux", "arch": "arm64" }
+                }
+            ]
+        }"#;
+        let lib_allow_linux_arm64: serde_json::Value =
+            serde_json::from_str(json_allow_linux_arm64).unwrap();
+        assert!(should_download_library_json_for_target(
+            &lib_allow_linux_arm64,
+            "linux",
+            "aarch64"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &lib_allow_linux_arm64,
+            "linux",
+            "x86_64"
+        ));
+
+        let json_unconditional_disallow = r#"{
+            "name": "test:lib:6.0",
+            "rules": [
+                { "action": "allow" },
+                { "action": "disallow" }
+            ]
+        }"#;
+        let lib_unconditional_disallow: serde_json::Value =
+            serde_json::from_str(json_unconditional_disallow).unwrap();
+        assert!(!should_download_library_json_for_target(
+            &lib_unconditional_disallow,
+            "windows",
+            "x86_64"
+        ));
     }
 
     #[test]

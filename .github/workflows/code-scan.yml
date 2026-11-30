@@ -3,9 +3,16 @@ name: "SonarQube Code Analysis"
 on:
   push:
     branches: [ "main", "dev" ]
+  pull_request:
+    branches: [ "main", "dev" ]
+
+concurrency:
+  group: sonarqube-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   analyze:
+    name: SonarQube Quality Gate
     runs-on: [ 'self-hosted', 'Linux' ]
     environment: SonarQube
     steps:
@@ -57,11 +64,31 @@ jobs:
       - name: SonarQube Scan (Node.js Version)
         run: |
           set -euo pipefail
-          if [ "${GITHUB_REF_NAME}" = "main" ]; then
+          if [ -z "${SONAR_HOST_URL:-}" ] || [ -z "${SONAR_TOKEN:-}" ]; then
+            echo "::error::Missing SONAR_HOST_URL or SONAR_TOKEN secret. For public repositories, external fork PRs cannot access secrets; open the PR from a branch inside DawnLandTeam/dawnland-launcher."
+            exit 1
+          fi
+
+          scan_log=$(mktemp)
+          trap 'rm -f "${scan_log}"' EXIT
+
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            if ! pnpm dlx sonarqube-scanner \
+              -Dsonar.ws.timeout=600 \
+              -Dsonar.qualitygate.wait=true \
+              -Dsonar.qualitygate.timeout=300 \
+              -Dsonar.pullrequest.key="${PR_NUMBER}" \
+              -Dsonar.pullrequest.branch="${GITHUB_HEAD_REF}" \
+              -Dsonar.pullrequest.base="${GITHUB_BASE_REF}" \
+              -Dsonar.scm.revision="${PR_HEAD_SHA}" 2>&1 | tee "${scan_log}"; then
+              if grep -Eqi "To use the property [\"']?sonar\.pullrequest\.[^\"' ]+[\"']? and analyze pull requests" "${scan_log}"; then
+                echo "::error::SonarQube PR analysis requires sonarqube-community-branch-plugin or Developer Edition+. Skipping default-branch fallback to avoid overwriting main/dev."
+              fi
+              exit 1
+            fi
+          elif [ "${GITHUB_REF_NAME}" = "main" ]; then
             pnpm dlx sonarqube-scanner -Dsonar.ws.timeout=600
           else
-            scan_log=$(mktemp)
-            trap 'rm -f "${scan_log}"' EXIT
             if ! pnpm dlx sonarqube-scanner -Dsonar.ws.timeout=600 -Dsonar.branch.name="${GITHUB_REF_NAME}" 2>&1 | tee "${scan_log}"; then
               if grep -Eqi "To use the property [\"']?sonar\.branch\.name[\"']? and analyze branches" "${scan_log}"; then
                 echo "Branch analysis not supported on this SonarQube edition; falling back to default project scan..."
@@ -75,3 +102,5 @@ jobs:
         env:
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
