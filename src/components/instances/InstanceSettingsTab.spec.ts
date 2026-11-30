@@ -173,3 +173,58 @@ describe('InstanceSettingsTab - Prelaunch Mod Dependency Check Switch', () => {
     expect(wrapper.find('#enablePrelaunchCheck').exists()).toBe(false);
   });
 });
+
+describe('InstanceSettingsTab - Extra JVM Args Formatting', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    i18n.global.locale.value = 'en';
+  });
+
+  it('escapes backslashes and double quotes when formatting and preserves them on save', async () => {
+    const rawArgs = ['-XX:+UseG1GC', String.raw`-Dpath=C:\My Games\"pack"`];
+    mockBackendConfig({ jvmArgsExtra: rawArgs });
+
+    const wrapper = mount(InstanceSettingsTab, {
+      props: {
+        instanceId: 'Vanilla_1_21',
+        instance: {
+          id: 'Vanilla_1_21',
+          name: 'Vanilla_1_21',
+          mcVersion: '1.21.1',
+          loaderType: 'Vanilla',
+          status: 'ready',
+        },
+      },
+      global: {
+        plugins: [i18n],
+        stubs: {
+          ModLoaderInstallDialog: true,
+          ModLoaderUninstallDialog: true,
+        },
+      },
+    });
+
+    await flushPromises();
+
+    const textarea = wrapper.find('#instance-jvm-args');
+    expect(textarea.exists()).toBe(true);
+    expect((textarea.element as HTMLTextAreaElement).value).toBe(
+      ['-XX:+UseG1GC', String.raw`"-Dpath=C:\\My Games\\\"pack\""`].join('\n'),
+    );
+
+    const saveButton = wrapper.findAll('button').find((b) => b.text().includes('Save'));
+    expect(saveButton).toBeDefined();
+    await saveButton!.trigger('click');
+    await flushPromises();
+
+    expect(invoke).toHaveBeenCalledWith(
+      'save_instance_config',
+      expect.objectContaining({
+        versionId: 'Vanilla_1_21',
+        config: expect.objectContaining({
+          jvmArgsExtra: rawArgs,
+        }),
+      }),
+    );
+  });
+});
