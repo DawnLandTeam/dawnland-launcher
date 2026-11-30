@@ -97,7 +97,12 @@ pub struct Rule {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuleOs {
+    #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -536,9 +541,11 @@ fn matches_target_os(rule_os: &str, target_os: &str) -> bool {
 }
 
 fn matches_target_arch(rule_arch: &str, target_arch: &str) -> bool {
-    match rule_arch {
+    match rule_arch.to_ascii_lowercase().as_str() {
         "x86" => target_arch == "x86",
-        "x64" | "amd64" => target_arch == "x86_64",
+        "32" => matches!(target_arch, "x86" | "arm"),
+        "x64" | "amd64" | "x86_64" => target_arch == "x86_64",
+        "64" => matches!(target_arch, "x86_64" | "aarch64"),
         "arm64" | "aarch64" => target_arch == "aarch64",
         "arm" => target_arch == "arm",
         _ => false,
@@ -1131,8 +1138,14 @@ impl InstallForgeTask {
             all_libraries.extend(libraries.clone());
         }
 
-        // Add libraries from install_profile.json (required by installer processors like neoform)
-        if let Ok(profile_libs_val) = serde_json::to_value(&install_profile.libraries) {
+        // Add libraries from install_profile.json (required by installer processors like neoform),
+        // preferring the original JSON array so rule fields such as os.arch are preserved verbatim.
+        if let Some(profile_libs) = install_profile_value
+            .get("libraries")
+            .and_then(|l| l.as_array())
+        {
+            all_libraries.extend(profile_libs.clone());
+        } else if let Ok(profile_libs_val) = serde_json::to_value(&install_profile.libraries) {
             if let Some(profile_libs) = profile_libs_val.as_array() {
                 all_libraries.extend(profile_libs.clone());
             }
@@ -1754,6 +1767,119 @@ mod tests {
             &lib_unconditional_disallow,
             "windows",
             "x86_64"
+        ));
+
+        let json_arch_aliases = r#"{
+            "name": "test:lib:7.0",
+            "rules": [
+                {
+                    "action": "allow",
+                    "os": { "name": "linux", "arch": "x86_64" }
+                }
+            ]
+        }"#;
+        let lib_arch_x86_64: serde_json::Value = serde_json::from_str(json_arch_aliases).unwrap();
+        assert!(should_download_library_json_for_target(
+            &lib_arch_x86_64,
+            "linux",
+            "x86_64"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &lib_arch_x86_64,
+            "linux",
+            "aarch64"
+        ));
+
+        let json_arch_64 = r#"{
+            "name": "test:lib:8.0",
+            "rules": [
+                {
+                    "action": "allow",
+                    "os": { "arch": "64" }
+                }
+            ]
+        }"#;
+        let lib_arch_64: serde_json::Value = serde_json::from_str(json_arch_64).unwrap();
+        assert!(should_download_library_json_for_target(
+            &lib_arch_64,
+            "windows",
+            "x86_64"
+        ));
+        assert!(should_download_library_json_for_target(
+            &lib_arch_64,
+            "linux",
+            "aarch64"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &lib_arch_64,
+            "windows",
+            "x86"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &lib_arch_64,
+            "linux",
+            "arm"
+        ));
+
+        let json_arch_32 = r#"{
+            "name": "test:lib:9.0",
+            "rules": [
+                {
+                    "action": "allow",
+                    "os": { "arch": "32" }
+                }
+            ]
+        }"#;
+        let lib_arch_32: serde_json::Value = serde_json::from_str(json_arch_32).unwrap();
+        assert!(should_download_library_json_for_target(
+            &lib_arch_32,
+            "windows",
+            "x86"
+        ));
+        assert!(should_download_library_json_for_target(
+            &lib_arch_32,
+            "linux",
+            "arm"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &lib_arch_32,
+            "windows",
+            "x86_64"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &lib_arch_32,
+            "linux",
+            "aarch64"
+        ));
+    }
+
+    #[test]
+    fn test_install_profile_deserialization_preserves_rule_arch() {
+        let profile_json = r#"{
+            "libraries": [
+                {
+                    "name": "test:native-linux:1.0",
+                    "rules": [
+                        {
+                            "action": "allow",
+                            "os": { "name": "linux", "arch": "x86_64" }
+                        }
+                    ]
+                }
+            ]
+        }"#;
+
+        let profile: ForgeInstallProfile = serde_json::from_str(profile_json).unwrap();
+        let serialized = serde_json::to_value(&profile.libraries[0]).unwrap();
+        assert!(should_download_library_json_for_target(
+            &serialized,
+            "linux",
+            "x86_64"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &serialized,
+            "linux",
+            "aarch64"
         ));
     }
 
