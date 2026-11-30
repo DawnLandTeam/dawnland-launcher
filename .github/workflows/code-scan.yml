@@ -38,12 +38,38 @@ jobs:
       - name: Ensure pnpm store dir
         run: pnpm config set store-dir ~/.pnpm-store
 
+      - name: Ensure Rustup on PATH
+        id: rust-env
+        run: |
+          set -euo pipefail
+          cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          if [ -x "${cargo_bin}/rustup" ]; then
+            echo "${cargo_bin}" >> "${GITHUB_PATH}"
+            export PATH="${cargo_bin}:${PATH}"
+          elif ! command -v rustup >/dev/null 2>&1; then
+            rustup_init=$(mktemp)
+            trap 'rm -f "${rustup_init}"' EXIT
+            curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 \
+              --retry 5 --retry-delay 2 --retry-all-errors \
+              --location --silent --show-error --fail \
+              -o "${rustup_init}" https://sh.rustup.rs
+            sh "${rustup_init}" -y --default-toolchain none
+            echo "${cargo_bin}" >> "${GITHUB_PATH}"
+            export PATH="${cargo_bin}:${PATH}"
+          fi
+          if command -v cargo-llvm-cov >/dev/null 2>&1; then
+            echo "has_llvm_cov=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "has_llvm_cov=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, llvm-tools-preview
 
       - name: Install cargo-llvm-cov
+        if: steps.rust-env.outputs.has_llvm_cov != 'true'
         uses: taiki-e/install-action@cargo-llvm-cov
 
       - name: Install Frontend Dependencies
