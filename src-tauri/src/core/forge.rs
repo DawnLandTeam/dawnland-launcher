@@ -476,18 +476,17 @@ fn should_download_library_json_for_target(
     target_arch: &str,
 ) -> bool {
     // Skip server-only libraries
-    if let Some(clientreq) = lib.get("clientreq").and_then(|c| c.as_bool()) {
-        if !clientreq {
-            return false;
-        }
+    if lib.get("clientreq").and_then(|c| c.as_bool()) == Some(false) {
+        return false;
     }
 
     // If no rules, always download.
-    let rules = match lib.get("rules").and_then(|r| r.as_array()) {
-        Some(r) if r.is_empty() => return true,
-        Some(r) => r,
-        None => return true,
+    let Some(rules) = lib.get("rules").and_then(|r| r.as_array()) else {
+        return true;
     };
+    if rules.is_empty() {
+        return true;
+    }
 
     // Start allowed only when the first rule is a disallow rule; otherwise default-deny
     // so allow-lists for specific OS/arch combinations exclude non-matching platforms.
@@ -498,37 +497,49 @@ fn should_download_library_json_for_target(
         == Some("disallow");
 
     for rule in rules {
-        let action = rule
-            .get("action")
-            .and_then(|a| a.as_str())
-            .unwrap_or("allow");
-        let mut applies = true;
-
-        if let Some(os) = rule.get("os") {
-            if let Some(os_name) = os.get("name").and_then(|n| n.as_str()) {
-                if !matches_target_os(os_name, target_os) {
-                    applies = false;
-                }
-            }
-            if applies {
-                if let Some(os_arch) = os.get("arch").and_then(|a| a.as_str()) {
-                    if !matches_target_arch(os_arch, target_arch) {
-                        applies = false;
-                    }
-                }
-            }
+        if !rule_applies_to_target(rule, target_os, target_arch) {
+            continue;
         }
-
-        if applies {
-            if action == "allow" {
-                should_allow = true;
-            } else if action == "disallow" {
-                should_allow = false;
-            }
+        match rule.get("action").and_then(|a| a.as_str()) {
+            Some("allow") => should_allow = true,
+            Some("disallow") => should_allow = false,
+            _ => {}
         }
     }
 
     should_allow
+}
+
+fn rule_applies_to_target(rule: &serde_json::Value, target_os: &str, target_arch: &str) -> bool {
+    let Some(os) = rule.get("os") else {
+        return true;
+    };
+    let os_matches = os
+        .get("name")
+        .and_then(|n| n.as_str())
+        .is_none_or(|name| matches_target_os(name, target_os));
+    let arch_matches = os
+        .get("arch")
+        .and_then(|a| a.as_str())
+        .is_none_or(|arch| matches_target_arch(arch, target_arch));
+    os_matches && arch_matches
+}
+
+fn collect_install_profile_libraries(
+    install_profile_value: &serde_json::Value,
+    install_profile: &ForgeInstallProfile,
+) -> Vec<serde_json::Value> {
+    if let Some(profile_libs) = install_profile_value
+        .get("libraries")
+        .and_then(|l| l.as_array())
+    {
+        return profile_libs.clone();
+    }
+
+    serde_json::to_value(&install_profile.libraries)
+        .ok()
+        .and_then(|val| val.as_array().cloned())
+        .unwrap_or_default()
 }
 
 fn matches_target_os(rule_os: &str, target_os: &str) -> bool {
@@ -1140,16 +1151,10 @@ impl InstallForgeTask {
 
         // Add libraries from install_profile.json (required by installer processors like neoform),
         // preferring the original JSON array so rule fields such as os.arch are preserved verbatim.
-        if let Some(profile_libs) = install_profile_value
-            .get("libraries")
-            .and_then(|l| l.as_array())
-        {
-            all_libraries.extend(profile_libs.clone());
-        } else if let Ok(profile_libs_val) = serde_json::to_value(&install_profile.libraries) {
-            if let Some(profile_libs) = profile_libs_val.as_array() {
-                all_libraries.extend(profile_libs.clone());
-            }
-        }
+        all_libraries.extend(collect_install_profile_libraries(
+            &install_profile_value,
+            &install_profile,
+        ));
 
         tracing::debug!(
             "Processing {} libraries from Forge version and install profile",
@@ -1881,6 +1886,24 @@ mod tests {
             "linux",
             "aarch64"
         ));
+
+        let raw_libs = collect_install_profile_libraries(
+            &serde_json::from_str::<serde_json::Value>(profile_json).unwrap(),
+            &profile,
+        );
+        assert_eq!(raw_libs.len(), 1);
+        assert_eq!(
+            raw_libs[0]["rules"][0]["os"]["arch"].as_str(),
+            Some("x86_64")
+        );
+
+        let fallback_libs =
+            collect_install_profile_libraries(&serde_json::json!({}), &profile);
+        assert_eq!(fallback_libs.len(), 1);
+        assert_eq!(
+            fallback_libs[0]["rules"][0]["os"]["arch"].as_str(),
+            Some("x86_64")
+        );
     }
 
     #[test]
