@@ -3,44 +3,53 @@ name: "SonarQube Code Analysis"
 on:
   push:
     branches: [ "main", "dev" ]
+  pull_request:
+    branches: [ "main", "dev" ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sonarqube-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  analyze:
-    runs-on: [ 'self-hosted', 'Linux' ]
-    environment: SonarQube
+  collect-reports:
+    name: Collect Coverage & Clippy Reports
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Ensure Linux Tauri Dependencies
+      - name: Install Linux Tauri Dependencies
         run: |
-          if ! dpkg -s libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libssl-dev >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libssl-dev
-          fi
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libssl-dev
 
-      - name: Setup Node.js & pnpm
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
       - uses: pnpm/action-setup@v3
         with:
           version: 11
 
-      - name: Ensure pnpm store dir
-        run: pnpm config set store-dir ~/.pnpm-store
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'pnpm'
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, llvm-tools-preview
 
+      - name: Cache Rust Dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
 
       - name: Install Frontend Dependencies
-        run: pnpm install
+        run: pnpm install --frozen-lockfile
 
       - name: Run Frontend Unit Tests with Coverage
         run: pnpm run test:coverage
@@ -54,24 +63,97 @@ jobs:
         working-directory: src-tauri
         run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
 
-      - name: SonarQube Scan (Node.js Version)
+      - name: Upload SonarQube Reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonar-reports
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            coverage/lcov.info
+            src-tauri/clippy-report.json
+            src-tauri/lcov.info
+
+  sonar-scan:
+    name: SonarQube Scan
+    needs: collect-reports
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment: SonarQube
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download SonarQube Reports
+        uses: actions/download-artifact@v4
+        with:
+          name: sonar-reports
+          path: .
+
+      - name: Verify Downloaded Reports
         run: |
           set -euo pipefail
-          if [ "${GITHUB_REF_NAME}" = "main" ]; then
-            pnpm dlx sonarqube-scanner -Dsonar.ws.timeout=600
-          else
-            scan_log=$(mktemp)
-            trap 'rm -f "${scan_log}"' EXIT
-            if ! pnpm dlx sonarqube-scanner -Dsonar.ws.timeout=600 -Dsonar.branch.name="${GITHUB_REF_NAME}" 2>&1 | tee "${scan_log}"; then
-              if grep -Eqi "To use the property [\"']?sonar\.branch\.name[\"']? and analyze branches" "${scan_log}"; then
-                echo "Branch analysis not supported on this SonarQube edition; falling back to default project scan..."
-                env -u GITHUB_ACTIONS -u GITHUB_REF -u GITHUB_REF_NAME -u GITHUB_HEAD_REF -u GITHUB_BASE_REF \
-                  pnpm dlx sonarqube-scanner -Dsonar.ws.timeout=600
-              else
-                exit 1
-              fi
-            fi
-          fi
+          ls -lh coverage/lcov.info src-tauri/clippy-report.json src-tauri/lcov.info
+
+      - name: Verify SonarQube Secrets
         env:
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SONAR_HOST_URL:-}" ] || [ -z "${SONAR_TOKEN:-}" ]; then
+            echo "::error::Missing SONAR_HOST_URL or SONAR_TOKEN secret in the SonarQube environment."
+            exit 1
+          fi
+
+      - name: SonarQube Scan (Pull Request)
+        if: github.event_name == 'pull_request'
+        uses: SonarSource/sonarqube-scan-action@v8
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        with:
+          args: >
+            -Dsonar.ws.timeout=600
+            -Dsonar.qualitygate.wait=true
+            -Dsonar.qualitygate.timeout=300
+            -Dsonar.scm.revision=${{ github.event.pull_request.head.sha }}
+
+      - name: SonarQube Scan (Branch)
+        if: github.event_name != 'pull_request'
+        uses: SonarSource/sonarqube-scan-action@v8
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        with:
+          args: >
+            -Dsonar.ws.timeout=600
+
+  quality-gate:
+    name: SonarQube Quality Gate
+    needs: [ collect-reports, sonar-scan ]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate Quality Gate Outcome
+        env:
+          COLLECT_RESULT: ${{ needs.collect-reports.result }}
+          SCAN_RESULT: ${{ needs.sonar-scan.result }}
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "${COLLECT_RESULT}" != "success" ]; then
+            echo "::error::Report collection failed or was cancelled (result: ${COLLECT_RESULT})."
+            exit 1
+          fi
+          if [ "${IS_FORK_PR}" = "true" ]; then
+            echo "::notice::SonarQube scan skipped for external fork PR (repository secrets unavailable); coverage and clippy checks passed."
+            exit 0
+          fi
+          if [ "${SCAN_RESULT}" != "success" ]; then
+            echo "::error::SonarQube scan or Quality Gate failed (result: ${SCAN_RESULT})."
+            exit 1
+          fi
+          echo "SonarQube Quality Gate passed."

@@ -97,7 +97,12 @@ pub struct Rule {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuleOs {
+    #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -462,46 +467,42 @@ async fn extract_zip_entry(
 }
 
 fn should_download_library_json(lib: &serde_json::Value) -> bool {
+    should_download_library_json_for_target(lib, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn should_download_library_json_for_target(
+    lib: &serde_json::Value,
+    target_os: &str,
+    target_arch: &str,
+) -> bool {
     // Skip server-only libraries
-    if let Some(clientreq) = lib.get("clientreq").and_then(|c| c.as_bool()) {
-        if !clientreq {
-            return false;
-        }
+    if lib.get("clientreq").and_then(|c| c.as_bool()) == Some(false) {
+        return false;
     }
 
     // If no rules, always download.
-    let rules = match lib.get("rules").and_then(|r| r.as_array()) {
-        Some(r) if r.is_empty() => return true,
-        Some(r) => r,
-        None => return true,
+    let Some(rules) = lib.get("rules").and_then(|r| r.as_array()) else {
+        return true;
     };
+    if rules.is_empty() {
+        return true;
+    }
 
-    let mut should_allow = true;
+    // Start allowed only when the first rule is a disallow rule; otherwise default-deny
+    // so allow-lists for specific OS/arch combinations exclude non-matching platforms.
+    let mut should_allow = rules
+        .first()
+        .and_then(|first| first.get("action"))
+        .and_then(|a| a.as_str())
+        == Some("disallow");
 
     for rule in rules {
-        let action = rule.get("action").and_then(|a| a.as_str());
-
-        match action {
-            Some("allow") => {
-                if let Some(os) = rule.get("os") {
-                    if let Some(os_name) = os.get("name").and_then(|n| n.as_str()) {
-                        if matches_current_os(os_name) {
-                            should_allow = true;
-                        }
-                    }
-                } else {
-                    should_allow = true;
-                }
-            }
-            Some("disallow") => {
-                if let Some(os) = rule.get("os") {
-                    if let Some(os_name) = os.get("name").and_then(|n| n.as_str()) {
-                        if matches_current_os(os_name) {
-                            should_allow = false;
-                        }
-                    }
-                }
-            }
+        if !rule_applies_to_target(rule, target_os, target_arch) {
+            continue;
+        }
+        match rule.get("action").and_then(|a| a.as_str()) {
+            Some("allow") => should_allow = true,
+            Some("disallow") => should_allow = false,
             _ => {}
         }
     }
@@ -509,12 +510,55 @@ fn should_download_library_json(lib: &serde_json::Value) -> bool {
     should_allow
 }
 
-fn matches_current_os(rule_os: &str) -> bool {
-    let current_os = std::env::consts::OS;
+fn rule_applies_to_target(rule: &serde_json::Value, target_os: &str, target_arch: &str) -> bool {
+    let Some(os) = rule.get("os") else {
+        return true;
+    };
+    let os_matches = os
+        .get("name")
+        .and_then(|n| n.as_str())
+        .is_none_or(|name| matches_target_os(name, target_os));
+    let arch_matches = os
+        .get("arch")
+        .and_then(|a| a.as_str())
+        .is_none_or(|arch| matches_target_arch(arch, target_arch));
+    os_matches && arch_matches
+}
+
+fn collect_install_profile_libraries(
+    install_profile_value: &serde_json::Value,
+    install_profile: &ForgeInstallProfile,
+) -> Vec<serde_json::Value> {
+    if let Some(profile_libs) = install_profile_value
+        .get("libraries")
+        .and_then(|l| l.as_array())
+    {
+        return profile_libs.clone();
+    }
+
+    serde_json::to_value(&install_profile.libraries)
+        .ok()
+        .and_then(|val| val.as_array().cloned())
+        .unwrap_or_default()
+}
+
+fn matches_target_os(rule_os: &str, target_os: &str) -> bool {
     match rule_os {
-        "windows" => current_os == "windows",
-        "osx" | "macos" => current_os == "macos",
-        "linux" => current_os == "linux",
+        "windows" => target_os == "windows",
+        "osx" | "macos" => target_os == "macos",
+        "linux" => target_os == "linux",
+        _ => false,
+    }
+}
+
+fn matches_target_arch(rule_arch: &str, target_arch: &str) -> bool {
+    match rule_arch.to_ascii_lowercase().as_str() {
+        "x86" => target_arch == "x86",
+        "32" => matches!(target_arch, "x86" | "arm"),
+        "x64" | "amd64" | "x86_64" => target_arch == "x86_64",
+        "64" => matches!(target_arch, "x86_64" | "aarch64"),
+        "arm64" | "aarch64" => target_arch == "aarch64",
+        "arm" => target_arch == "arm",
         _ => false,
     }
 }
@@ -1105,12 +1149,12 @@ impl InstallForgeTask {
             all_libraries.extend(libraries.clone());
         }
 
-        // Add libraries from install_profile.json (required by installer processors like neoform)
-        if let Ok(profile_libs_val) = serde_json::to_value(&install_profile.libraries) {
-            if let Some(profile_libs) = profile_libs_val.as_array() {
-                all_libraries.extend(profile_libs.clone());
-            }
-        }
+        // Add libraries from install_profile.json (required by installer processors like neoform),
+        // preferring the original JSON array so rule fields such as os.arch are preserved verbatim.
+        all_libraries.extend(collect_install_profile_libraries(
+            &install_profile_value,
+            &install_profile,
+        ));
 
         tracing::debug!(
             "Processing {} libraries from Forge version and install profile",
@@ -1627,6 +1671,21 @@ mod tests {
         let lib_allow_win: serde_json::Value = serde_json::from_str(json_allow_windows).unwrap();
         let is_windows = std::env::consts::OS == "windows";
         assert_eq!(should_download_library_json(&lib_allow_win), is_windows);
+        assert!(should_download_library_json_for_target(
+            &lib_allow_win,
+            "windows",
+            "x86_64"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &lib_allow_win,
+            "linux",
+            "x86_64"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &lib_allow_win,
+            "macos",
+            "aarch64"
+        ));
 
         let json_disallow_osx = r#"{
             "name": "test:lib:2.0",
@@ -1644,12 +1703,207 @@ mod tests {
         let lib_disallow_osx: serde_json::Value = serde_json::from_str(json_disallow_osx).unwrap();
         let is_macos = std::env::consts::OS == "macos";
         assert_eq!(should_download_library_json(&lib_disallow_osx), !is_macos);
+        assert!(should_download_library_json_for_target(
+            &lib_disallow_osx,
+            "windows",
+            "x86_64"
+        ));
+        assert!(should_download_library_json_for_target(
+            &lib_disallow_osx,
+            "linux",
+            "x86_64"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &lib_disallow_osx,
+            "macos",
+            "aarch64"
+        ));
 
         let json_no_rules = r#"{
             "name": "test:lib:3.0"
         }"#;
         let lib_no_rules: serde_json::Value = serde_json::from_str(json_no_rules).unwrap();
         assert!(should_download_library_json(&lib_no_rules));
+
+        let json_clientreq_false = r#"{
+            "name": "test:lib:4.0",
+            "clientreq": false
+        }"#;
+        let lib_clientreq_false: serde_json::Value =
+            serde_json::from_str(json_clientreq_false).unwrap();
+        assert!(!should_download_library_json_for_target(
+            &lib_clientreq_false,
+            "linux",
+            "x86_64"
+        ));
+
+        let json_allow_linux_arm64 = r#"{
+            "name": "test:lib:5.0",
+            "rules": [
+                {
+                    "action": "allow",
+                    "os": { "name": "linux", "arch": "arm64" }
+                }
+            ]
+        }"#;
+        let lib_allow_linux_arm64: serde_json::Value =
+            serde_json::from_str(json_allow_linux_arm64).unwrap();
+        assert!(should_download_library_json_for_target(
+            &lib_allow_linux_arm64,
+            "linux",
+            "aarch64"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &lib_allow_linux_arm64,
+            "linux",
+            "x86_64"
+        ));
+
+        let json_unconditional_disallow = r#"{
+            "name": "test:lib:6.0",
+            "rules": [
+                { "action": "allow" },
+                { "action": "disallow" }
+            ]
+        }"#;
+        let lib_unconditional_disallow: serde_json::Value =
+            serde_json::from_str(json_unconditional_disallow).unwrap();
+        assert!(!should_download_library_json_for_target(
+            &lib_unconditional_disallow,
+            "windows",
+            "x86_64"
+        ));
+
+        let json_arch_aliases = r#"{
+            "name": "test:lib:7.0",
+            "rules": [
+                {
+                    "action": "allow",
+                    "os": { "name": "linux", "arch": "x86_64" }
+                }
+            ]
+        }"#;
+        let lib_arch_x86_64: serde_json::Value = serde_json::from_str(json_arch_aliases).unwrap();
+        assert!(should_download_library_json_for_target(
+            &lib_arch_x86_64,
+            "linux",
+            "x86_64"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &lib_arch_x86_64,
+            "linux",
+            "aarch64"
+        ));
+
+        let json_arch_64 = r#"{
+            "name": "test:lib:8.0",
+            "rules": [
+                {
+                    "action": "allow",
+                    "os": { "arch": "64" }
+                }
+            ]
+        }"#;
+        let lib_arch_64: serde_json::Value = serde_json::from_str(json_arch_64).unwrap();
+        assert!(should_download_library_json_for_target(
+            &lib_arch_64,
+            "windows",
+            "x86_64"
+        ));
+        assert!(should_download_library_json_for_target(
+            &lib_arch_64,
+            "linux",
+            "aarch64"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &lib_arch_64,
+            "windows",
+            "x86"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &lib_arch_64,
+            "linux",
+            "arm"
+        ));
+
+        let json_arch_32 = r#"{
+            "name": "test:lib:9.0",
+            "rules": [
+                {
+                    "action": "allow",
+                    "os": { "arch": "32" }
+                }
+            ]
+        }"#;
+        let lib_arch_32: serde_json::Value = serde_json::from_str(json_arch_32).unwrap();
+        assert!(should_download_library_json_for_target(
+            &lib_arch_32,
+            "windows",
+            "x86"
+        ));
+        assert!(should_download_library_json_for_target(
+            &lib_arch_32,
+            "linux",
+            "arm"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &lib_arch_32,
+            "windows",
+            "x86_64"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &lib_arch_32,
+            "linux",
+            "aarch64"
+        ));
+    }
+
+    #[test]
+    fn test_install_profile_deserialization_preserves_rule_arch() {
+        let profile_json = r#"{
+            "libraries": [
+                {
+                    "name": "test:native-linux:1.0",
+                    "rules": [
+                        {
+                            "action": "allow",
+                            "os": { "name": "linux", "arch": "x86_64" }
+                        }
+                    ]
+                }
+            ]
+        }"#;
+
+        let profile: ForgeInstallProfile = serde_json::from_str(profile_json).unwrap();
+        let serialized = serde_json::to_value(&profile.libraries[0]).unwrap();
+        assert!(should_download_library_json_for_target(
+            &serialized,
+            "linux",
+            "x86_64"
+        ));
+        assert!(!should_download_library_json_for_target(
+            &serialized,
+            "linux",
+            "aarch64"
+        ));
+
+        let raw_libs = collect_install_profile_libraries(
+            &serde_json::from_str::<serde_json::Value>(profile_json).unwrap(),
+            &profile,
+        );
+        assert_eq!(raw_libs.len(), 1);
+        assert_eq!(
+            raw_libs[0]["rules"][0]["os"]["arch"].as_str(),
+            Some("x86_64")
+        );
+
+        let fallback_libs =
+            collect_install_profile_libraries(&serde_json::json!({}), &profile);
+        assert_eq!(fallback_libs.len(), 1);
+        assert_eq!(
+            fallback_libs[0]["rules"][0]["os"]["arch"].as_str(),
+            Some("x86_64")
+        );
     }
 
     #[test]
