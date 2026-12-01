@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 #![allow(unused_imports)]
 #![allow(unused_variables)]
-use crate::auth::{get_accounts, save_accounts, Account, AccountType};
+use crate::auth::{get_accounts, modify_accounts, Account, AccountType};
 use crate::error::{AppError, DawnlandError};
 use serde::{Deserialize, Serialize};
 
@@ -446,8 +446,34 @@ async fn get_xsts_token(xbl_token: &str) -> Result<(String, String), AppError> {
     Ok((token, uhs))
 }
 
-/// Exchange XSTS token for Minecraft access token.
-async fn get_minecraft_token(xsts_token: &str, uhs: &str) -> Result<String, AppError> {
+fn current_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+/// Extract the `exp` claim (Unix seconds) from a 3-part JWT without external JWT dependencies.
+pub fn extract_jwt_exp(token: &str) -> Option<i64> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    let mut parts = token.split('.');
+    let header = parts.next()?;
+    let payload = parts.next()?;
+    let sig = parts.next()?;
+    if parts.next().is_some() || header.is_empty() || payload.is_empty() || sig.is_empty() {
+        return None;
+    }
+
+    let decoded = URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    let json: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    json.get("exp").and_then(|v| v.as_i64())
+}
+
+/// Exchange XSTS token for Minecraft access token and expiration timestamp.
+async fn get_minecraft_token(xsts_token: &str, uhs: &str) -> Result<(String, Option<i64>), AppError> {
     let client = http_client();
 
     #[derive(Serialize)]
@@ -489,6 +515,8 @@ async fn get_minecraft_token(xsts_token: &str, uhs: &str) -> Result<String, AppE
     struct MCAuthResponse {
         #[serde(rename = "access_token")]
         access_token: Option<String>,
+        #[serde(rename = "expires_in")]
+        expires_in: Option<i64>,
         #[serde(rename = "error")]
         error: Option<String>,
         #[serde(rename = "errorMessage")]
@@ -514,9 +542,11 @@ async fn get_minecraft_token(xsts_token: &str, uhs: &str) -> Result<String, AppE
     let token = mc_resp
         .access_token
         .ok_or_else(|| "No Minecraft access token in response".to_string())?;
+    let expires_at = extract_jwt_exp(&token)
+        .or_else(|| mc_resp.expires_in.filter(|&s| s > 0).map(|s| current_unix_secs() + s));
 
     tracing::debug!("Received Minecraft access token");
-    Ok(token)
+    Ok((token, expires_at))
 }
 
 /// Get Minecraft profile (UUID, username, and textures).
@@ -629,7 +659,7 @@ pub async fn poll_microsoft_token(device_code: &str) -> Result<Account, AppError
     tracing::debug!("Received XSTS token");
 
     // Step 4: Get Minecraft access token.
-    let mc_token = get_minecraft_token(&xsts_token, &uhs).await?;
+    let (mc_token, expires_at) = get_minecraft_token(&xsts_token, &uhs).await?;
     tracing::debug!("Received Minecraft access token");
 
     // Step 5: Get Minecraft profile.
@@ -648,58 +678,101 @@ pub async fn poll_microsoft_token(device_code: &str) -> Result<Account, AppError
         authlib_server_name: None,
         client_token: None,
         authlib_email: None,
+        expires_at,
+        ms_auth_flow: Some("device_code".to_string()),
+        authlib_profile_bound: None,
     };
 
-    let _lock = crate::auth::ACCOUNTS_LOCK.lock().await;
-    // Load existing accounts and add new one.
-    let mut accounts = get_accounts().await?;
+    let account_to_save = account.clone();
+    modify_accounts(|accounts| {
+        // Remove existing Microsoft account with same UUID if exists (ignore case and hyphens just in case).
+        accounts.retain(|a| {
+            let same_type = a.account_type == AccountType::Microsoft;
+            let same_id =
+                a.id.replace('-', "")
+                    .eq_ignore_ascii_case(&account_to_save.id.replace('-', ""));
+            !(same_type && same_id)
+        });
 
-    // Remove existing Microsoft account with same UUID if exists (ignore case and hyphens just in case).
-    accounts.retain(|a| {
-        let same_type = a.account_type == AccountType::Microsoft;
-        let same_id =
-            a.id.replace("-", "")
-                .eq_ignore_ascii_case(&account.id.replace("-", ""));
-        !(same_type && same_id)
-    });
-
-    accounts.push(account.clone());
-    super::save_accounts(&accounts).await?;
+        accounts.push(account_to_save);
+        Ok(())
+    })
+    .await?;
 
     Ok(account)
 }
 
-/// Refresh Microsoft token for a given account.
-/// Returns updated account if successful, Err if refresh fails.
-pub async fn refresh_microsoft_token(account_id: &str) -> Result<Account, AppError> {
-    tracing::info!("Refreshing Microsoft token for account: {}", account_id);
+#[derive(Deserialize)]
+struct OAuthRefreshResponse {
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
 
-    let _lock = crate::auth::ACCOUNTS_LOCK.lock().await;
-    // Load all accounts to find the Microsoft account
-    let mut accounts = get_accounts().await?;
+fn sanitize_ms_log_text(raw: &str) -> String {
+    let redacted = crate::logger::redact::redact_sensitive(raw);
+    crate::logger::redact::truncate_for_log(&redacted, 256)
+}
 
-    // Find the account
-    let account_pos = accounts
-        .iter()
-        .position(|a| a.id == account_id)
-        .ok_or_else(|| DawnlandError::Unknown("Account not found".to_string()))?;
+fn parse_oauth_refresh_response(
+    raw_text: &str,
+    fallback_refresh_token: &str,
+) -> Result<(String, String), AppError> {
+    let refresh_resp: OAuthRefreshResponse = serde_json::from_str(raw_text).map_err(|e| {
+        format!(
+            "Failed to parse refresh response: {e}. Raw: {}",
+            sanitize_ms_log_text(raw_text)
+        )
+    })?;
 
-    let account = &mut accounts[account_pos];
+    if let Some(error) = &refresh_resp.error {
+        let error_desc = refresh_resp.error_description.clone().unwrap_or_default();
 
-    // Must be a Microsoft account with refresh token
-    if account.account_type != AccountType::Microsoft {
-        return Err(
-            DawnlandError::Unknown("Account is not a Microsoft account".to_string()).into(),
+        // Only treat specific OAuth error codes as requiring re-authentication.
+        // Other errors (like transient server errors) should not invalidate the session.
+        let is_auth_error = error == "invalid_grant"
+            || error == "invalid_client"
+            || error == "invalid_request"
+            || error == "unauthorized_client"
+            || error == "refresh_token_expired";
+
+        if is_auth_error {
+            tracing::info!(
+                target: "dawnland_launcher_lib::auth",
+                "Microsoft token has expired or is invalid ({}): {}. User needs to re-authenticate.",
+                error,
+                error_desc
+            );
+            return Err(DawnlandError::MicrosoftReauthRequired.into());
+        }
+
+        tracing::error!(
+            target: "dawnland_launcher_lib::auth",
+            "Token refresh failed: {} - {}",
+            error,
+            error_desc
         );
+        return Err(DawnlandError::Unknown(format!(
+            "Token refresh error: {} - {}",
+            error, error_desc
+        ))
+        .into());
     }
 
-    let refresh_token = account
-        .refresh_token
-        .as_ref()
-        .filter(|t| !t.is_empty())
-        .ok_or_else(|| DawnlandError::MicrosoftReauthRequired)?;
+    let new_ms_token = refresh_resp
+        .access_token
+        .ok_or_else(|| "No access token in refresh response".to_string())?;
 
-    // Step 1: Refresh Microsoft access token directly
+    let new_refresh_token = refresh_resp
+        .refresh_token
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| fallback_refresh_token.to_string());
+
+    Ok((new_ms_token, new_refresh_token))
+}
+
+async fn refresh_ms_oauth_pkce(refresh_token: &str) -> Result<(String, String), AppError> {
     let client = http_client();
     let client_id = "780ab3ca-a1a0-4830-ac98-92a595e85a13";
     let token_url = get_oauth_token_url();
@@ -716,59 +789,115 @@ pub async fn refresh_microsoft_token(account_id: &str) -> Result<Account, AppErr
         .form(&params)
         .send()
         .await
-        .map_err(|e| format!("Token refresh request failed: {:?}", e))?;
+        .map_err(DawnlandError::Network)?;
 
     let raw_text = response
         .text()
         .await
         .map_err(|e| format!("Failed to read refresh response: {e}"))?;
 
-    #[derive(Deserialize)]
-    struct RefreshResponse {
-        access_token: Option<String>,
-        refresh_token: Option<String>,
-        error: Option<String>,
-        error_description: Option<String>,
+    parse_oauth_refresh_response(&raw_text, refresh_token)
+}
+
+async fn refresh_ms_oauth_device_code(refresh_token: &str) -> Result<(String, String), AppError> {
+    #[derive(Serialize)]
+    struct BackendRefreshPayload<'a> {
+        refresh_token: &'a str,
     }
 
-    let refresh_resp: RefreshResponse = serde_json::from_str(&raw_text)
-        .map_err(|e| format!("Failed to parse refresh response: {e}. Raw: {}", raw_text))?;
+    let client = http_client();
+    let url = format!("{}/api/microsoft/refresh", get_web_backend_url());
+    let body_str = serde_json::to_string(&BackendRefreshPayload { refresh_token }).unwrap_or_default();
 
-    if let Some(error) = &refresh_resp.error {
-        let error_desc = refresh_resp.error_description.clone().unwrap_or_default();
+    let response = crate::core::security::secure_request(&client, reqwest::Method::POST, &url, &body_str)
+        .header("Content-Type", "application/json")
+        .body(body_str)
+        .send()
+        .await
+        .map_err(DawnlandError::Network)?;
 
-        // Only treat specific OAuth error codes as requiring re-authentication.
-        // Other errors (like transient server errors) should not invalidate the session.
-        let is_auth_error = error == "invalid_grant"
-            || error == "invalid_client"
-            || error == "invalid_request"
-            || error == "unauthorized_client"
-            || error == "refresh_token_expired";
+    let raw_text = response
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read device-code refresh response: {e}"))?;
 
-        if is_auth_error {
-            tracing::info!(
-                "Microsoft token has expired or is invalid ({}): {}. User needs to re-authenticate.",
-                error,
-                error_desc
-            );
-            return Err(DawnlandError::MicrosoftReauthRequired.into());
+    parse_oauth_refresh_response(&raw_text, refresh_token)
+}
+
+async fn exchange_microsoft_refresh_token(
+    refresh_token: &str,
+    stored_flow: Option<&str>,
+) -> Result<(String, String, &'static str), AppError> {
+    match stored_flow {
+        Some("device_code") => match refresh_ms_oauth_device_code(refresh_token).await {
+            Ok((ms, rt)) => Ok((ms, rt, "device_code")),
+            Err(e) if e.code == "MICROSOFT_REAUTH_REQUIRED" => {
+                match refresh_ms_oauth_pkce(refresh_token).await {
+                    Ok((ms, rt)) => Ok((ms, rt, "pkce")),
+                    Err(_) => Err(DawnlandError::MicrosoftReauthRequired.into()),
+                }
+            }
+            Err(e) => Err(e),
+        },
+        Some("pkce") => {
+            let (ms, rt) = refresh_ms_oauth_pkce(refresh_token).await?;
+            Ok((ms, rt, "pkce"))
         }
+        _ => match refresh_ms_oauth_pkce(refresh_token).await {
+            Ok((ms, rt)) => Ok((ms, rt, "pkce")),
+            Err(e) if e.code == "MICROSOFT_REAUTH_REQUIRED" => {
+                match refresh_ms_oauth_device_code(refresh_token).await {
+                    Ok((ms, rt)) => Ok((ms, rt, "device_code")),
+                    Err(_) => Err(DawnlandError::MicrosoftReauthRequired.into()),
+                }
+            }
+            Err(e) => Err(e),
+        },
+    }
+}
 
-        tracing::error!("Token refresh failed: {} - {}", error, error_desc);
-        return Err(DawnlandError::Unknown(format!(
-            "Token refresh error: {} - {}",
-            error, error_desc
-        ))
-        .into());
+async fn refresh_microsoft_token_inner(account_id: &str) -> Result<Account, AppError> {
+    tracing::info!(
+        target: "dawnland_launcher_lib::auth",
+        "Refreshing Microsoft token for account: {}",
+        account_id
+    );
+
+    let accounts = get_accounts().await?;
+    let account = accounts
+        .into_iter()
+        .find(|a| a.id == account_id)
+        .ok_or_else(|| DawnlandError::Unknown("Account not found".to_string()))?;
+
+    if account.account_type != AccountType::Microsoft {
+        return Err(
+            DawnlandError::Unknown("Account is not a Microsoft account".to_string()).into(),
+        );
     }
 
-    let new_ms_token = refresh_resp
-        .access_token
-        .ok_or_else(|| "No access token in refresh response".to_string())?;
-
-    let new_refresh_token = refresh_resp
+    let refresh_token = account
         .refresh_token
-        .unwrap_or_else(|| refresh_token.to_string()); // Use old one if not returned
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .ok_or(DawnlandError::MicrosoftReauthRequired)?
+        .to_string();
+
+    // Step 1: Refresh Microsoft OAuth token via matching flow (with legacy fallback).
+    let (new_ms_token, new_refresh_token, effective_flow) =
+        exchange_microsoft_refresh_token(&refresh_token, account.ms_auth_flow.as_deref()).await?;
+
+    // CRITICAL: Persist rotated refresh_token immediately before downstream Xbox/MC steps,
+    // so a transient 429/network failure in Steps 2-5 never loses the newly rotated refresh token.
+    let early_refresh_token = new_refresh_token.clone();
+    let early_flow = effective_flow.to_string();
+    modify_accounts(|all_accounts| {
+        if let Some(a) = all_accounts.iter_mut().find(|a| a.id == account_id) {
+            a.refresh_token = Some(early_refresh_token);
+            a.ms_auth_flow = Some(early_flow);
+        }
+        Ok(())
+    })
+    .await?;
 
     tracing::debug!("Microsoft token refreshed successfully");
 
@@ -781,27 +910,139 @@ pub async fn refresh_microsoft_token(account_id: &str) -> Result<Account, AppErr
     tracing::debug!("XSTS token refreshed");
 
     // Step 4: Get new Minecraft access token
-    let mc_token = get_minecraft_token(&xsts_token, &uhs).await?;
+    let (mc_token, expires_at) = get_minecraft_token(&xsts_token, &uhs).await?;
     tracing::debug!("Minecraft access token refreshed");
 
-    // Step 5: Fetch profile to get updated textures and username
-    let (_, new_username, textures) = get_minecraft_profile(&mc_token).await?;
-
-    // Update account with new tokens and collect the updated account
-    let updated_account = {
-        let account = &mut accounts[account_pos];
-        account.access_token = Some(mc_token.clone());
-        account.refresh_token = Some(new_refresh_token.clone());
-        account.username = new_username;
-        account.textures = textures;
-        account.clone()
+    // Step 5: Fetch profile to get updated textures and username (non-fatal if transient error/429)
+    let (new_username, textures) = match get_minecraft_profile(&mc_token).await {
+        Ok((_, uname, tex)) => (uname, tex),
+        Err(e) => {
+            tracing::warn!(
+                target: "dawnland_launcher_lib::auth",
+                "Profile fetch failed after MC token refresh ({}): {}. Retaining existing profile metadata.",
+                e.code,
+                sanitize_ms_log_text(&e.message)
+            );
+            (account.username.clone(), account.textures.clone())
+        }
     };
 
-    // Save updated accounts
-    save_accounts(&accounts).await?;
+    let flow_owned = effective_flow.to_string();
+    let updated_account = modify_accounts(|all_accounts| {
+        let target = all_accounts
+            .iter_mut()
+            .find(|a| a.id == account_id)
+            .ok_or_else(|| DawnlandError::Unknown("Account not found".to_string()))?;
 
-    tracing::info!(target: "dawnland_launcher_lib::auth", "Account token refreshed for: {}", account_id);
+        target.access_token = Some(mc_token);
+        target.refresh_token = Some(new_refresh_token);
+        target.expires_at = expires_at;
+        target.ms_auth_flow = Some(flow_owned);
+        target.username = new_username;
+        target.textures = textures;
+        Ok(target.clone())
+    })
+    .await?;
+
+    tracing::info!(
+        target: "dawnland_launcher_lib::auth",
+        "Account token refreshed for: {}",
+        account_id
+    );
     Ok(updated_account)
+}
+
+/// Refresh Microsoft token for a given account (serialized per account).
+/// Returns updated account if successful, Err if refresh fails.
+pub async fn refresh_microsoft_token(account_id: &str) -> Result<Account, AppError> {
+    let auth_lock = crate::auth::get_account_auth_lock(account_id);
+    let _auth_guard = auth_lock.lock().await;
+    refresh_microsoft_token_inner(account_id).await
+}
+
+async fn probe_and_cache_microsoft_profile(
+    account_id: &str,
+    mut account: Account,
+    token: &str,
+) -> Result<Account, AppError> {
+    match get_minecraft_profile(token).await {
+        Ok((_, new_username, textures)) => {
+            let cached_exp = current_unix_secs() + 900;
+            account.expires_at = Some(cached_exp);
+            account.username = new_username.clone();
+            account.textures = textures.clone();
+            let _ = modify_accounts(|all_accounts| {
+                if let Some(a) = all_accounts.iter_mut().find(|a| a.id == account_id) {
+                    a.expires_at = Some(cached_exp);
+                    a.username = new_username;
+                    a.textures = textures;
+                }
+                Ok(())
+            })
+            .await;
+            Ok(account)
+        }
+        Err(e) if e.code == "NETWORK_ERROR" => {
+            tracing::warn!(
+                target: "dawnland_launcher_lib::auth",
+                "Offline mode detected while probing Microsoft token. Proceeding with existing token."
+            );
+            Ok(account)
+        }
+        Err(_) => refresh_microsoft_token_inner(account_id).await,
+    }
+}
+
+/// Ensure the Microsoft account's Minecraft access token is valid, reusing cached
+/// unexpired tokens across concurrent launches and only refreshing when needed.
+pub async fn ensure_microsoft_token_valid(account_id: &str) -> Result<Account, AppError> {
+    const MC_TOKEN_EXPIRY_MARGIN_SECS: i64 = 300;
+    let auth_lock = crate::auth::get_account_auth_lock(account_id);
+    let _auth_guard = auth_lock.lock().await;
+
+    let accounts = get_accounts().await?;
+    let mut account = accounts
+        .into_iter()
+        .find(|a| a.id == account_id)
+        .ok_or_else(|| DawnlandError::Unknown("Account not found".to_string()))?;
+
+    if account.account_type != AccountType::Microsoft {
+        return Ok(account);
+    }
+
+    let Some(token) = account
+        .access_token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+    else {
+        return refresh_microsoft_token_inner(account_id).await;
+    };
+
+    if let Some(exp) = account.expires_at.or_else(|| extract_jwt_exp(&token)) {
+        if exp - current_unix_secs() <= MC_TOKEN_EXPIRY_MARGIN_SECS {
+            return refresh_microsoft_token_inner(account_id).await;
+        }
+        if account.expires_at.is_none() {
+            account.expires_at = Some(exp);
+            let _ = modify_accounts(|all_accounts| {
+                if let Some(a) = all_accounts.iter_mut().find(|a| a.id == account_id) {
+                    a.expires_at = Some(exp);
+                }
+                Ok(())
+            })
+            .await;
+        }
+        tracing::debug!(
+            target: "dawnland_launcher_lib::auth",
+            "Reusing valid Microsoft MC token for {}",
+            account_id
+        );
+        return Ok(account);
+    }
+
+    // Legacy or non-JWT token without stored expiry: probe /minecraft/profile once.
+    probe_and_cache_microsoft_profile(account_id, account, &token).await
 }
 
 /// Start Microsoft OAuth 2.0 PKCE flow
@@ -964,7 +1205,7 @@ pub async fn login_microsoft_oauth() -> Result<Account, AppError> {
     // 8. Continue with standard flow
     let xbl_token = get_xbox_live_token(&ms_token).await?;
     let (xsts_token, uhs) = get_xsts_token(&xbl_token).await?;
-    let mc_token = get_minecraft_token(&xsts_token, &uhs).await?;
+    let (mc_token, expires_at) = get_minecraft_token(&xsts_token, &uhs).await?;
     let (uuid, username, textures) = get_minecraft_profile(&mc_token).await?;
     tracing::info!("Microsoft OAuth login completed: {} ({})", username, uuid);
 
@@ -980,20 +1221,25 @@ pub async fn login_microsoft_oauth() -> Result<Account, AppError> {
         authlib_server_name: None,
         client_token: None,
         authlib_email: None,
+        expires_at,
+        ms_auth_flow: Some("pkce".to_string()),
+        authlib_profile_bound: None,
     };
 
-    let _lock = super::ACCOUNTS_LOCK.lock().await;
-    let mut accounts = get_accounts().await?;
-    accounts.retain(|a| {
-        let same_type = a.account_type == AccountType::Microsoft;
-        let same_id =
-            a.id.replace("-", "")
-                .eq_ignore_ascii_case(&account.id.replace("-", ""));
-        !(same_type && same_id)
-    });
+    let account_to_save = account.clone();
+    modify_accounts(|accounts| {
+        accounts.retain(|a| {
+            let same_type = a.account_type == AccountType::Microsoft;
+            let same_id =
+                a.id.replace('-', "")
+                    .eq_ignore_ascii_case(&account_to_save.id.replace('-', ""));
+            !(same_type && same_id)
+        });
 
-    accounts.push(account.clone());
-    super::save_accounts(&accounts).await?;
+        accounts.push(account_to_save);
+        Ok(())
+    })
+    .await?;
 
     Ok(account)
 }
@@ -1165,6 +1411,9 @@ mod tests {
             authlib_server_name: None,
             client_token: None,
             authlib_email: None,
+            expires_at: None,
+            ms_auth_flow: None,
+            authlib_profile_bound: None,
         };
         crate::auth::save_accounts(&[account]).await.unwrap();
 
@@ -1231,5 +1480,110 @@ mod tests {
         mock_xbl.assert_async().await;
         mock_xsts.assert_async().await;
         mock_mc.assert_async().await;
+        mock_profile.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_ensure_microsoft_token_valid_reuses_unexpired_jwt() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+        let _guard = TEST_MUTEX.lock().await;
+        let server = Server::new_async().await;
+        {
+            let mut url = MOCK_SERVER_URL.write().unwrap();
+            *url = server.url();
+        }
+        clear_accounts().await;
+
+        let future_exp = current_unix_secs() + 3600;
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{}}}"#, future_exp).as_bytes());
+        let jwt = format!("{}.{}.sig", header, payload);
+
+        let account = Account {
+            id: "ms-jwt-uuid".to_string(),
+            username: "JwtPlayer".to_string(),
+            account_type: AccountType::Microsoft,
+            access_token: Some(jwt.clone()),
+            refresh_token: Some("ms_rt".to_string()),
+            textures: None,
+            authlib_url: None,
+            authlib_server_name: None,
+            client_token: None,
+            authlib_email: None,
+            expires_at: None,
+            ms_auth_flow: Some("pkce".to_string()),
+            authlib_profile_bound: None,
+        };
+        crate::auth::save_accounts(&[account]).await.unwrap();
+
+        let first = ensure_microsoft_token_valid("ms-jwt-uuid").await.unwrap();
+        let second = ensure_microsoft_token_valid("ms-jwt-uuid").await.unwrap();
+        assert_eq!(first.access_token.as_deref(), Some(jwt.as_str()));
+        assert_eq!(second.access_token.as_deref(), Some(jwt.as_str()));
+        assert_eq!(first.expires_at, Some(future_exp));
+
+        let stored = crate::auth::get_accounts().await.unwrap();
+        assert_eq!(stored[0].expires_at, Some(future_exp));
+    }
+
+    #[tokio::test]
+    async fn test_refresh_microsoft_token_saves_rotated_refresh_token_before_downstream_failure() {
+        let _guard = TEST_MUTEX.lock().await;
+        let mut server = Server::new_async().await;
+        {
+            let mut url = MOCK_SERVER_URL.write().unwrap();
+            *url = server.url();
+        }
+        clear_accounts().await;
+
+        let account = Account {
+            id: "ms-rotate-uuid".to_string(),
+            username: "RotatePlayer".to_string(),
+            account_type: AccountType::Microsoft,
+            access_token: Some("old_mc_token".to_string()),
+            refresh_token: Some("old_refresh_token".to_string()),
+            textures: None,
+            authlib_url: None,
+            authlib_server_name: None,
+            client_token: None,
+            authlib_email: None,
+            expires_at: Some(1),
+            ms_auth_flow: Some("pkce".to_string()),
+            authlib_profile_bound: None,
+        };
+        crate::auth::save_accounts(&[account]).await.unwrap();
+
+        let mock_token = server
+            .mock("POST", "/oauth20_token.srf")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{
+                "access_token": "new_ms_access_token",
+                "refresh_token": "rotated_refresh_token"
+            }"#,
+            )
+            .create_async()
+            .await;
+
+        let mock_xbl_429 = server
+            .mock("POST", "/user/authenticate")
+            .with_status(429)
+            .with_body("Too Many Requests")
+            .create_async()
+            .await;
+
+        let err = refresh_microsoft_token("ms-rotate-uuid").await.unwrap_err();
+        assert_ne!(err.code, "MICROSOFT_REAUTH_REQUIRED");
+
+        let stored = crate::auth::get_accounts().await.unwrap();
+        assert_eq!(
+            stored[0].refresh_token.as_deref(),
+            Some("rotated_refresh_token")
+        );
+
+        mock_token.assert_async().await;
+        mock_xbl_429.assert_async().await;
     }
 }

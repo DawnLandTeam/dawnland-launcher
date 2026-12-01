@@ -166,12 +166,15 @@ pub async fn fetch_account_textures(account_id: String) -> Result<auth::AccountT
             // Try fetching with current token first
             if let Ok((_, _, textures)) = auth::microsoft::get_minecraft_profile(token).await {
                 if let Some(t) = textures.clone() {
-                    let _lock = crate::auth::ACCOUNTS_LOCK.lock().await;
-                    let mut all_accounts = auth::get_accounts().await?;
-                    if let Some(a) = all_accounts.iter_mut().find(|a| a.id == account_id) {
-                        a.textures = textures.clone();
-                    }
-                    let _ = auth::save_accounts(&all_accounts).await;
+                    let textures_to_save = textures.clone();
+                    let target_id = account_id.clone();
+                    let _ = auth::modify_accounts(|all_accounts| {
+                        if let Some(a) = all_accounts.iter_mut().find(|a| a.id == target_id) {
+                            a.textures = textures_to_save;
+                        }
+                        Ok(())
+                    })
+                    .await;
                     return Ok(t);
                 }
             }
@@ -223,13 +226,15 @@ pub async fn fetch_account_textures(account_id: String) -> Result<auth::AccountT
                                     if let Some(cape) = tex.cape { textures.cape_url = Some(cape.url); }
                                 }
                                 account.textures = Some(textures.clone());
-                                // save it
-                                let _lock = crate::auth::ACCOUNTS_LOCK.lock().await;
-                                let mut all_accounts = auth::get_accounts().await?;
-                                if let Some(a) = all_accounts.iter_mut().find(|a| a.id == account_id) {
-                                    a.textures = account.textures.clone();
-                                }
-                                auth::save_accounts(&all_accounts).await?;
+                                let textures_to_save = account.textures.clone();
+                                let target_id = account_id.clone();
+                                auth::modify_accounts(|all_accounts| {
+                                    if let Some(a) = all_accounts.iter_mut().find(|a| a.id == target_id) {
+                                        a.textures = textures_to_save;
+                                    }
+                                    Ok(())
+                                })
+                                .await?;
                                 return Ok(textures);
                             }
                         }
@@ -262,8 +267,8 @@ pub async fn upload_microsoft_skin(account_id: String, skin_path: String, varian
         return Err(DawnlandError::Unknown("Only Microsoft accounts can upload skins directly via this API".to_string()).into());
     }
 
-    // Refresh token first to ensure valid access
-    let account = auth::refresh_microsoft_token(&account_id).await?;
+    // Reuse valid cached token when available; only force-refresh on 401.
+    let account = auth::ensure_microsoft_token_valid(&account_id).await?;
     let token = account
         .access_token
         .as_ref()
@@ -272,23 +277,39 @@ pub async fn upload_microsoft_skin(account_id: String, skin_path: String, varian
     let skin_data = tokio::fs::read(&skin_path).await.map_err(|e| DawnlandError::Unknown(format!("Failed to read skin file: {}", e)))?;
 
     let client = crate::core::utils::get_http_client();
-    
-    let file_part = reqwest::multipart::Part::bytes(skin_data)
-        .file_name("skin.png")
-        .mime_str("image/png")
-        .map_err(|e| DawnlandError::Unknown(e.to_string()))?;
 
-    let form = reqwest::multipart::Form::new()
-        .text("variant", variant)
-        .part("file", file_part);
+    let send_skin_upload = |bearer_token: &str| {
+        let file_part = reqwest::multipart::Part::bytes(skin_data.clone())
+            .file_name("skin.png")
+            .mime_str("image/png")
+            .map_err(|e| DawnlandError::Unknown(e.to_string()));
+        let variant_owned = variant.clone();
+        let bearer_owned = bearer_token.to_string();
+        let client_cloned = client.clone();
+        async move {
+            let part = file_part?;
+            let form = reqwest::multipart::Form::new()
+                .text("variant", variant_owned)
+                .part("file", part);
+            client_cloned
+                .post("https://api.minecraftservices.com/minecraft/profile/skins")
+                .header("Authorization", format!("Bearer {}", bearer_owned))
+                .multipart(form)
+                .send()
+                .await
+                .map_err(|e| DawnlandError::Unknown(format!("Skin upload failed: {}", e)))
+        }
+    };
 
-    let res = client
-        .post("https://api.minecraftservices.com/minecraft/profile/skins")
-        .header("Authorization", format!("Bearer {}", token))
-        .multipart(form)
-        .send()
-        .await
-        .map_err(|e| DawnlandError::Unknown(format!("Skin upload failed: {}", e)))?;
+    let mut res = send_skin_upload(token).await?;
+    if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+        let refreshed = auth::refresh_microsoft_token(&account_id).await?;
+        let refreshed_token = refreshed
+            .access_token
+            .as_deref()
+            .ok_or_else(|| DawnlandError::Unknown("Missing Microsoft access token".to_string()))?;
+        res = send_skin_upload(refreshed_token).await?;
+    }
 
     if !res.status().is_success() {
         let err_text = res.text().await.unwrap_or_default();

@@ -53,6 +53,9 @@ pub struct InstanceProcessHandle {
 
 pub struct RunningInstances(pub Arc<Mutex<HashMap<String, InstanceProcessHandle>>>);
 
+static AUTHLIB_INJECTOR_LOCK: std::sync::LazyLock<Mutex<()>> =
+    std::sync::LazyLock::new(|| Mutex::new(()));
+
 impl RunningInstances {
     /// Checks if an instance is running, and validates that the PID is actually still alive in the OS.
     /// If the process has already exited or crashed, it automatically purges the stale entry.
@@ -3072,26 +3075,26 @@ pub async fn launch_instance(
     }
 
     // Load account
-    let accounts = crate::auth::load_accounts().await?;
+    let accounts = crate::auth::get_accounts().await?;
     let mut account = accounts
         .iter()
         .find(|a| a.id == account_uuid)
         .ok_or_else(|| "Account not found".to_string())?
         .clone();
 
-    // Auto-refresh Microsoft token before launch
+    // Ensure Microsoft token is valid before launch (reusing unexpired tokens across instances)
     if account.account_type == crate::auth::AccountType::Microsoft {
-        tracing::debug!("Auto-refreshing Microsoft token before launch...");
-        match crate::auth::refresh_microsoft_token(&account.id).await {
+        tracing::debug!("Validating/refreshing Microsoft token before launch...");
+        match crate::auth::ensure_microsoft_token_valid(&account.id).await {
             Ok(updated_account) => {
                 account = updated_account;
-                tracing::debug!("Successfully refreshed Microsoft token");
+                tracing::debug!("Microsoft token ready for launch");
             }
             Err(e) => {
                 if e.code == "MICROSOFT_REAUTH_REQUIRED" {
                     return Err(e); // Let UI handle this specific error variant
                 }
-                tracing::warn!("Failed to refresh Microsoft token: {}. Will try launching with existing token.", e.message);
+                tracing::warn!("Failed to validate/refresh Microsoft token: {}. Will try launching with existing token.", e.message);
             }
         }
     }
@@ -3661,71 +3664,73 @@ pub async fn launch_instance(
     if account.account_type == crate::auth::AccountType::Authlib {
         let injector_path = base_dir.join("authlib-injector.jar");
         if !injector_path.exists() {
-            tracing::info!("Fetching latest authlib-injector...");
-            if let Ok(res) = crate::core::utils::get_http_client()
-                .get("https://authlib-injector.yushi.moe/artifact/latest.json")
-                .send()
-                .await
-            {
-                if let Ok(json) = res.json::<serde_json::Value>().await {
-                    if let Some(download_url) = json.get("download_url").and_then(|v| v.as_str()) {
-                        let expected_sha256 = json
-                            .get("checksums")
-                            .and_then(|c| c.get("sha256"))
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty());
-                        tracing::info!("Downloading authlib-injector from {}", download_url);
-                        let _ = app.emit(
-                            "instance-state-changed",
-                            serde_json::json!({
-                                "versionId": version_id,
-                                "status": "downloading_authlib_injector"
-                            }),
-                        );
-                        let mut missing = Vec::new();
-                        missing.push(crate::downloader::DownloadTask::new(
-                            download_url.to_string(),
-                            injector_path.to_string_lossy().to_string(),
-                            None,
-                            None,
-                        ));
-                        if let Err(e) = crate::downloader::run_batch_download(
-                            missing,
-                            app.clone(),
-                            crate::core::mojang::get_cancel_flag(),
-                        )
-                        .await
-                        {
-                            tracing::warn!("Failed to download authlib-injector: {}", e);
-                        } else if let Some(ref exp_sha256) = expected_sha256 {
-                            match crate::core::fs_utils::compute_sha256(&injector_path).await {
-                                Ok(actual) if actual.eq_ignore_ascii_case(exp_sha256) => {
-                                    tracing::info!("Verified authlib-injector SHA-256 successfully");
-                                }
-                                Ok(actual) => {
-                                    let _ = tokio::fs::remove_file(&injector_path).await;
-                                    return Err(DawnlandError::Unknown(format!(
-                                        "authlib-injector SHA-256 mismatch: expected {}, got {}",
-                                        exp_sha256, actual
-                                    ))
-                                    .into());
-                                }
-                                Err(e) => {
-                                    let _ = tokio::fs::remove_file(&injector_path).await;
-                                    return Err(DawnlandError::Unknown(format!(
-                                        "Failed to verify authlib-injector SHA-256: {}",
-                                        e
-                                    ))
-                                    .into());
-                                }
-                            }
-                        } else {
-                            let _ = tokio::fs::remove_file(&injector_path).await;
-                            return Err(DawnlandError::Unknown(
-                                "Missing checksums.sha256 for authlib-injector".to_string(),
+            let _injector_guard = AUTHLIB_INJECTOR_LOCK.lock().await;
+            if !injector_path.exists() {
+                tracing::info!("Fetching latest authlib-injector...");
+                if let Ok(res) = crate::core::utils::get_http_client()
+                    .get("https://authlib-injector.yushi.moe/artifact/latest.json")
+                    .send()
+                    .await
+                {
+                    if let Ok(json) = res.json::<serde_json::Value>().await {
+                        if let Some(download_url) = json.get("download_url").and_then(|v| v.as_str()) {
+                            let expected_sha256 = json
+                                .get("checksums")
+                                .and_then(|c| c.get("sha256"))
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            tracing::info!("Downloading authlib-injector from {}", download_url);
+                            let _ = app.emit(
+                                "instance-state-changed",
+                                serde_json::json!({
+                                    "versionId": version_id,
+                                    "status": "downloading_authlib_injector"
+                                }),
+                            );
+                            let missing = vec![crate::downloader::DownloadTask::new(
+                                download_url.to_string(),
+                                injector_path.to_string_lossy().to_string(),
+                                None,
+                                None,
+                            )];
+                            if let Err(e) = crate::downloader::run_batch_download(
+                                missing,
+                                app.clone(),
+                                crate::core::mojang::get_cancel_flag(),
                             )
-                            .into());
+                            .await
+                            {
+                                tracing::warn!("Failed to download authlib-injector: {}", e);
+                            } else if let Some(ref exp_sha256) = expected_sha256 {
+                                match crate::core::fs_utils::compute_sha256(&injector_path).await {
+                                    Ok(actual) if actual.eq_ignore_ascii_case(exp_sha256) => {
+                                        tracing::info!("Verified authlib-injector SHA-256 successfully");
+                                    }
+                                    Ok(actual) => {
+                                        let _ = tokio::fs::remove_file(&injector_path).await;
+                                        return Err(DawnlandError::Unknown(format!(
+                                            "authlib-injector SHA-256 mismatch: expected {}, got {}",
+                                            exp_sha256, actual
+                                        ))
+                                        .into());
+                                    }
+                                    Err(e) => {
+                                        let _ = tokio::fs::remove_file(&injector_path).await;
+                                        return Err(DawnlandError::Unknown(format!(
+                                            "Failed to verify authlib-injector SHA-256: {}",
+                                            e
+                                        ))
+                                        .into());
+                                    }
+                                }
+                            } else {
+                                let _ = tokio::fs::remove_file(&injector_path).await;
+                                return Err(DawnlandError::Unknown(
+                                    "Missing checksums.sha256 for authlib-injector".to_string(),
+                                )
+                                .into());
+                            }
                         }
                     }
                 }
@@ -4668,6 +4673,9 @@ mod tests {
                 authlib_email: None,
                 authlib_url: None,
                 authlib_server_name: None,
+                expires_at: None,
+                ms_auth_flow: None,
+                authlib_profile_bound: None,
             },
             game_directory: PathBuf::from("."),
             assets_directory: PathBuf::from("."),

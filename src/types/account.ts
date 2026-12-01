@@ -1,3 +1,8 @@
+export interface YggdrasilProfile {
+  id: string;
+  name: string;
+}
+
 export interface Account {
   id: string;
   username: string;
@@ -8,6 +13,9 @@ export interface Account {
   authlibUrl?: string;
   authlibServerName?: string;
   authlibEmail?: string;
+  expiresAt?: number;
+  msAuthFlow?: string;
+  authlibProfileBound?: boolean;
 }
 
 export interface AccountTextures {
@@ -19,7 +27,8 @@ export interface AccountTextures {
 export interface AuthlibAuthResult {
   accessToken: string;
   clientToken: string;
-  availableProfiles: any[] | null | undefined;
+  availableProfiles: YggdrasilProfile[];
+  selectedProfile?: YggdrasilProfile | null;
   authlibServerName?: string;
 }
 

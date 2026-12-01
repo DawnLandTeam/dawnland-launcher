@@ -20,7 +20,7 @@ import { createLogger } from "../utils/logger";
 
 const logger = createLogger("AccountsView");
 
-import { Account, LoginInitResponse } from "../types";
+import { Account, AuthlibAuthResult, LoginInitResponse, YggdrasilProfile } from "../types";
 
 interface YggdrasilMetaLinks {
   homepage?: string;
@@ -39,18 +39,6 @@ interface YggdrasilRootResponse {
 interface AuthlibServer {
   url: string;
   name: string;
-}
-
-interface YggdrasilProfile {
-  id: string;
-  name: string;
-}
-
-interface AuthlibAuthResult {
-  accessToken: string;
-  clientToken: string;
-  availableProfiles: YggdrasilProfile[];
-  authlibServerName?: string;
 }
 
 type AccountType = "offline" | "microsoft" | "authlib";
@@ -254,13 +242,15 @@ async function saveAuthlibAccounts(): Promise<void> {
   try {
     const profilesToSave = authlibProfiles.value.filter(p => selectedAuthlibProfiles.value.includes(p.id));
     
-    await invoke("save_authlib_accounts", { 
+    await invoke("save_authlib_accounts", {
       url: authlibUrl.value.trim(),
       selectedProfiles: profilesToSave,
       accessToken: tempAuthData.value.accessToken,
       clientToken: tempAuthData.value.clientToken,
       authlibServerName: tempAuthData.value.authlibServerName,
-      authlibEmail: authlibUsername.value.trim()
+      authlibEmail: authlibUsername.value.trim(),
+      initialSelectedProfile: tempAuthData.value.selectedProfile ?? null,
+      authlibPassword: authlibPassword.value,
     });
     
     authlibUsername.value = "";
