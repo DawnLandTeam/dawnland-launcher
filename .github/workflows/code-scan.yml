@@ -116,7 +116,8 @@ jobs:
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
         with:
           args: >
-            -Dsonar.ws.timeout=600
+            -Dsonar.scanner.connectTimeout=60
+            -Dsonar.scanner.socketTimeout=600
             -Dsonar.qualitygate.wait=true
             -Dsonar.qualitygate.timeout=300
             -Dsonar.scm.revision=${{ github.event.pull_request.head.sha }}
@@ -129,7 +130,8 @@ jobs:
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
         with:
           args: >
-            -Dsonar.ws.timeout=600
+            -Dsonar.scanner.connectTimeout=60
+            -Dsonar.scanner.socketTimeout=600
 
   quality-gate:
     name: SonarQube Quality Gate

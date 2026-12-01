@@ -24,7 +24,7 @@ export interface InstanceAssetsUpdatedDetail {
 }
 
 export function emitInstanceAssetsUpdated(instanceId: string, kinds: DetectedFileKind[]): void {
-  if (typeof globalThis.window === 'undefined') return;
+  if (globalThis.window === undefined) return;
   globalThis.window.dispatchEvent(
     new CustomEvent<InstanceAssetsUpdatedDetail>(INSTANCE_ASSETS_UPDATED_EVENT, {
       detail: { instanceId, kinds },
@@ -37,7 +37,7 @@ export function emitInstanceAssetsUpdated(instanceId: string, kinds: DetectedFil
  */
 export function physicalToLogicalPosition(
   pos: { x: number; y: number },
-  dpr: number = typeof globalThis.window === 'undefined' ? 1 : globalThis.window.devicePixelRatio || 1,
+  dpr: number = globalThis.window === undefined ? 1 : globalThis.window.devicePixelRatio || 1,
 ): { x: number; y: number } {
   const safeDpr = dpr > 0 && Number.isFinite(dpr) ? dpr : 1;
   return {
@@ -57,7 +57,7 @@ export function findHoveredInstanceIdAtPoint(logicalX: number, logicalY: number)
   if (!el) return null;
   const card = el.closest('[data-drop-instance-id]');
   if (!card) return null;
-  const id = card instanceof HTMLElement ? card.dataset.dropInstanceId : card.getAttribute('data-drop-instance-id');
+  const id = card instanceof HTMLElement || card instanceof SVGElement ? card.dataset.dropInstanceId : undefined;
   return id && id.trim().length > 0 ? id.trim() : null;
 }
 

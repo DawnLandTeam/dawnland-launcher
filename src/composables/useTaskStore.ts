@@ -334,13 +334,15 @@ export function useTaskStore() {
       closeTaskDetail();
       
       const tasksToClear = tasks.value.filter(t => t.auto_clear && t.status === 'Completed');
-      for (const t of tasksToClear) {
-        try {
-          await invoke('delete_task', { taskId: t.id });
-        } catch (e) {
-          logger.withTask(t.id).error('Failed to auto-clear task', e);
-        }
-      }
+      await Promise.all(
+        tasksToClear.map(async (t) => {
+          try {
+            await invoke('delete_task', { taskId: t.id });
+          } catch (e) {
+            logger.withTask(t.id).error('Failed to auto-clear task', e);
+          }
+        }),
+      );
     }
   }
 

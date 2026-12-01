@@ -63,8 +63,8 @@ const updatePosition = () => {
   if (!anchor) return;
 
   const rect = anchor.getBoundingClientRect();
-  const winWidth = typeof globalThis.window === 'undefined' ? 1024 : globalThis.window.innerWidth || 1024;
-  const winHeight = typeof globalThis.window === 'undefined' ? 768 : globalThis.window.innerHeight || 768;
+  const winWidth = globalThis.window === undefined ? 1024 : globalThis.window.innerWidth || 1024;
+  const winHeight = globalThis.window === undefined ? 768 : globalThis.window.innerHeight || 768;
 
   const spaceBelow = Math.max(0, winHeight - rect.bottom - DROPDOWN_OFFSET - VIEWPORT_PADDING);
   const spaceAbove = Math.max(0, rect.top - DROPDOWN_OFFSET - VIEWPORT_PADDING);
@@ -100,13 +100,13 @@ const handleWindowScroll = (event: Event) => {
 };
 
 const attachListeners = () => {
-  if (typeof globalThis.window === 'undefined') return;
+  if (globalThis.window === undefined) return;
   globalThis.window.addEventListener('resize', updatePosition, { passive: true });
   globalThis.window.addEventListener('scroll', handleWindowScroll, { capture: true, passive: true });
 };
 
 const detachListeners = () => {
-  if (typeof globalThis.window === 'undefined') return;
+  if (globalThis.window === undefined) return;
   globalThis.window.removeEventListener('resize', updatePosition);
   globalThis.window.removeEventListener('scroll', handleWindowScroll, true);
 };
@@ -233,13 +233,14 @@ const selectedLabels = computed(() => {
           ]"
         >
           <!-- Search Input -->
-          <div class="p-1 pb-2 border-b border-neutral-100 dark:border-zinc-800 shrink-0" @click.stop>
+          <div class="p-1 pb-2 border-b border-neutral-100 dark:border-zinc-800 shrink-0" @click.stop @keydown.stop>
             <div class="relative flex items-center">
               <Search class="absolute left-2.5 h-4 w-4 text-neutral-500 dark:text-zinc-400" />
               <input
                 ref="searchInputRef"
                 type="text"
                 v-model="searchQuery"
+                :aria-label="$t('common.searchPlaceholder')"
                 :placeholder="$t('common.searchPlaceholder')"
                 class="flex h-8 w-full rounded-md border border-neutral-300 dark:border-zinc-700 bg-transparent px-3 py-1 pl-9 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-emerald-500"
               />
@@ -256,6 +257,7 @@ const selectedLabels = computed(() => {
                 v-for="option in group.options"
                 :key="option.value"
                 @click="toggleOption(option)"
+                @keydown.enter.prevent="toggleOption(option)"
                 role="option"
                 :aria-selected="modelValue.includes(option.value)"
                 :aria-disabled="option.disabled ? 'true' : undefined"

@@ -70,8 +70,8 @@ const updatePosition = () => {
   if (!anchor) return;
 
   const rect = anchor.getBoundingClientRect();
-  const winWidth = typeof globalThis.window === 'undefined' ? 1024 : globalThis.window.innerWidth || 1024;
-  const winHeight = typeof globalThis.window === 'undefined' ? 768 : globalThis.window.innerHeight || 768;
+  const winWidth = globalThis.window === undefined ? 1024 : globalThis.window.innerWidth || 1024;
+  const winHeight = globalThis.window === undefined ? 768 : globalThis.window.innerHeight || 768;
 
   const spaceBelow = Math.max(0, winHeight - rect.bottom - DROPDOWN_OFFSET - VIEWPORT_PADDING);
   const spaceAbove = Math.max(0, rect.top - DROPDOWN_OFFSET - VIEWPORT_PADDING);
@@ -107,13 +107,13 @@ const handleWindowScroll = (event: Event) => {
 };
 
 const attachListeners = () => {
-  if (typeof globalThis.window === 'undefined') return;
+  if (globalThis.window === undefined) return;
   globalThis.window.addEventListener('resize', updatePosition, { passive: true });
   globalThis.window.addEventListener('scroll', handleWindowScroll, { capture: true, passive: true });
 };
 
 const detachListeners = () => {
-  if (typeof globalThis.window === 'undefined') return;
+  if (globalThis.window === undefined) return;
   globalThis.window.removeEventListener('resize', updatePosition);
   globalThis.window.removeEventListener('scroll', handleWindowScroll, true);
 };
@@ -270,12 +270,14 @@ const selectedIcon = computed(() => {
             v-if="searchable"
             class="flex items-center gap-2 px-2.5 py-1.5 mb-1 border-b border-neutral-100 dark:border-zinc-800/80"
             @click.stop
+            @keydown.stop
           >
             <Search class="h-3.5 w-3.5 text-neutral-400 dark:text-zinc-500 shrink-0" />
             <input
               ref="searchInputRef"
               v-model="searchQuery"
               type="text"
+              :aria-label="searchPlaceholder || 'Search...'"
               :placeholder="searchPlaceholder || 'Search...'"
               class="w-full bg-transparent text-xs text-neutral-900 dark:text-zinc-100 placeholder:text-neutral-400 dark:placeholder:text-zinc-500 focus:outline-none"
             />
@@ -297,6 +299,7 @@ const selectedIcon = computed(() => {
                 v-for="option in group.options"
                 :key="option.value"
                 @click="selectOption(option)"
+                @keydown.enter.prevent="selectOption(option)"
                 role="option"
                 :aria-selected="modelValue === option.value"
                 :aria-disabled="option.disabled ? 'true' : undefined"

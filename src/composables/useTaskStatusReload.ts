@@ -1,6 +1,9 @@
 import { onMounted, onUnmounted } from 'vue';
+import { createLogger } from '../utils/logger';
 
 export type TaskStatus = 'Completed' | 'Failed' | 'Cancelled' | (string & {});
+
+const logger = createLogger('useTaskStatusReload');
 
 export function useTaskStatusReload(reloadFn: () => void | Promise<void>) {
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -11,7 +14,11 @@ export function useTaskStatusReload(reloadFn: () => void | Promise<void>) {
     }
     debounceTimer = setTimeout(() => {
       debounceTimer = null;
-      reloadFn();
+      void Promise.resolve()
+        .then(() => reloadFn())
+        .catch((err: unknown) => {
+          logger.warn('Debounced reload failed:', err);
+        });
     }, 250);
   };
 

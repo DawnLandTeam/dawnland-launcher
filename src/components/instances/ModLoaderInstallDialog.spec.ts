@@ -91,7 +91,7 @@ describe('ModLoaderInstallDialog', () => {
 
     // Select newer version -> Upgrade badge appears
     const optionEls = dropdown?.querySelectorAll<HTMLElement>('[role="option"]') ?? [];
-    expect(optionEls.length).toBe(3);
+    expect(optionEls).toHaveLength(3);
     optionEls[0].click();
     await flushPromises();
     expect(dialog?.textContent).toContain('Upgrade');

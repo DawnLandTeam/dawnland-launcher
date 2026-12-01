@@ -58,7 +58,7 @@ describe('task route and helper functions', () => {
       },
     };
     expect(isModpackTask(task)).toBe(false);
-    expect(getModpackTaskInstanceName(task)).toBe(null);
+    expect(getModpackTaskInstanceName(task)).toBeNull();
     expect(getTaskTargetRoute(task)).toEqual({
       path: '/instances/inst-1',
       query: { tab: 'mods' },
@@ -125,7 +125,7 @@ describe('task route and helper functions', () => {
         name: 'Random job',
       },
     };
-    expect(getTaskTargetRoute(task)).toBe(null);
+    expect(getTaskTargetRoute(task)).toBeNull();
   });
 });
 
