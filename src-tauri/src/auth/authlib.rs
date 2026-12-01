@@ -277,8 +277,34 @@ pub async fn validate_authlib_token(url: &str, access_token: &str, client_token:
         client_token: client_token.to_string(),
     };
 
-    let res = client.post(&auth_url).json(&req_body).send().await?;
-    Ok(res.status().is_success())
+    let res = client
+        .post(&auth_url)
+        .json(&req_body)
+        .send()
+        .await
+        .map_err(DawnlandError::Network)?;
+
+    let status = res.status();
+    if status.is_success() {
+        return Ok(true);
+    }
+
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Ok(false);
+    }
+
+    if status == reqwest::StatusCode::BAD_REQUEST {
+        let err_body = res.text().await.unwrap_or_default();
+        if err_body.contains("ForbiddenOperationException") || err_body.contains("Invalid token") {
+            return Ok(false);
+        }
+    }
+
+    Err(DawnlandError::TransientRemoteError(format!(
+        "Authlib validate returned transient HTTP {}",
+        status
+    ))
+    .into())
 }
 
 pub async fn refresh_authlib_token(url: &str, access_token: &str, client_token: &str, selected_profile: Option<YggdrasilProfile>) -> Result<AuthenticateResponse, AppError> {
@@ -337,10 +363,11 @@ async fn try_reuse_bound_authlib_token(
             );
             Some(Ok(account.clone()))
         }
-        Err(e) if e.code == "NETWORK_ERROR" => {
+        Err(e) if crate::error::is_transient_remote_error(&e) => {
             tracing::warn!(
                 target: "dawnland_launcher_lib::auth",
-                "Offline mode detected during Authlib validate. Proceeding with existing token."
+                "Transient error or offline mode during Authlib validate ({}); preserving existing token.",
+                e.code
             );
             Some(Ok(account.clone()))
         }
@@ -364,6 +391,65 @@ async fn try_reuse_bound_authlib_token(
     }
 }
 
+fn ensure_response_matches_profile(
+    res: AuthenticateResponse,
+    expected_id: &str,
+) -> Result<AuthenticateResponse, AppError> {
+    if res
+        .selected_profile
+        .as_ref()
+        .is_some_and(|sp| same_uuid(&sp.id, expected_id))
+    {
+        Ok(res)
+    } else {
+        tracing::warn!(
+            target: "dawnland_launcher_lib::auth",
+            "Authlib refresh response did not match expected profile {}. Reauth required.",
+            expected_id
+        );
+        Err(DawnlandError::AuthlibReauthRequired.into())
+    }
+}
+
+async fn refresh_unbound_or_legacy_authlib_token(
+    account: &Account,
+    authlib_url: &str,
+    access_token: &str,
+    client_token: &str,
+    profile_to_bind: YggdrasilProfile,
+) -> Result<AuthenticateResponse, AppError> {
+    match refresh_authlib_token(authlib_url, access_token, client_token, None).await {
+        Ok(res) => {
+            if res
+                .selected_profile
+                .as_ref()
+                .is_some_and(|sp| same_uuid(&sp.id, &account.id))
+            {
+                return Ok(res);
+            }
+            let rebound = refresh_authlib_token(
+                authlib_url,
+                &res.access_token,
+                &res.client_token,
+                Some(profile_to_bind),
+            )
+            .await?;
+            ensure_response_matches_profile(rebound, &account.id)
+        }
+        Err(e) if crate::error::is_transient_remote_error(&e) => Err(e),
+        Err(_) => {
+            let rebound = refresh_authlib_token(
+                authlib_url,
+                access_token,
+                client_token,
+                Some(profile_to_bind),
+            )
+            .await?;
+            ensure_response_matches_profile(rebound, &account.id)
+        }
+    }
+}
+
 /// Refresh an Authlib token, verifying or completing character profile binding when needed.
 async fn refresh_and_bind_authlib_token(
     account: &Account,
@@ -382,7 +468,8 @@ async fn refresh_and_bind_authlib_token(
             "Refreshing expired bound Authlib token for profile {}",
             profile_to_bind.name
         );
-        return refresh_authlib_token(authlib_url, access_token, client_token, None).await;
+        let res = refresh_authlib_token(authlib_url, access_token, client_token, None).await?;
+        return ensure_response_matches_profile(res, &account.id);
     }
 
     tracing::info!(
@@ -390,68 +477,67 @@ async fn refresh_and_bind_authlib_token(
         "Refreshing Authlib token to verify/bind profile {}",
         profile_to_bind.name
     );
-    match refresh_authlib_token(authlib_url, access_token, client_token, None).await {
-        Ok(res) => match &res.selected_profile {
-            Some(sp) if same_uuid(&sp.id, &account.id) => Ok(res),
-            Some(_) => {
-                tracing::warn!(
-                    target: "dawnland_launcher_lib::auth",
-                    "Authlib token belongs to a different profile than {}. Reauth required.",
-                    account.username
-                );
-                Err(DawnlandError::AuthlibReauthRequired.into())
-            }
-            None => {
-                refresh_authlib_token(
-                    authlib_url,
-                    &res.access_token,
-                    &res.client_token,
-                    Some(profile_to_bind),
-                )
-                .await
-            }
-        },
-        Err(e) if e.code == "NETWORK_ERROR" => Err(e),
-        Err(_) => {
-            refresh_authlib_token(
-                authlib_url,
-                access_token,
-                client_token,
-                Some(profile_to_bind),
-            )
-            .await
-        }
-    }
+    refresh_unbound_or_legacy_authlib_token(
+        account,
+        authlib_url,
+        access_token,
+        client_token,
+        profile_to_bind,
+    )
+    .await
 }
 
-/// Apply a refreshed Authlib response to `account` and persist it atomically.
+/// Apply a refreshed Authlib response to `account` and persist it atomically with a CAS guard
+/// so a stale refresh never overwrites credentials replaced by a concurrent login/save.
 async fn persist_refreshed_authlib_account(
     account: &mut Account,
+    expected_access_token: &str,
+    expected_client_token: &str,
     refreshed: AuthenticateResponse,
-) -> Result<(), DawnlandError> {
-    account.access_token = Some(refreshed.access_token);
-    account.client_token = Some(refreshed.client_token);
-    account.authlib_profile_bound = Some(true);
-    if let Some(sp) = refreshed.selected_profile {
-        if same_uuid(&sp.id, &account.id) && !sp.name.is_empty() {
-            account.username = sp.name;
-        }
-    }
+) -> Result<(), AppError> {
+    let refreshed = ensure_response_matches_profile(refreshed, &account.id)?;
+    let new_username = refreshed
+        .selected_profile
+        .as_ref()
+        .filter(|sp| same_uuid(&sp.id, &account.id) && !sp.name.is_empty())
+        .map(|sp| sp.name.clone())
+        .unwrap_or_else(|| account.username.clone());
 
     let account_id = account.id.clone();
-    let new_access = account.access_token.clone();
-    let new_client = account.client_token.clone();
-    let new_username = account.username.clone();
-    modify_accounts(|all_accounts| {
-        if let Some(a) = all_accounts.iter_mut().find(|a| a.id == account_id) {
-            a.access_token = new_access;
-            a.client_token = new_client;
-            a.authlib_profile_bound = Some(true);
-            a.username = new_username;
+    let new_access = refreshed.access_token;
+    let new_client = refreshed.client_token;
+    let expected_access = expected_access_token.to_string();
+    let expected_client = expected_client_token.to_string();
+
+    let stored = modify_accounts(|all_accounts| {
+        if let Some(a) = all_accounts
+            .iter_mut()
+            .find(|a| same_uuid(&a.id, &account_id) && a.account_type == AccountType::Authlib)
+        {
+            let unchanged = a.access_token.as_deref() == Some(expected_access.as_str())
+                && a.client_token.as_deref() == Some(expected_client.as_str());
+            if unchanged {
+                a.access_token = Some(new_access);
+                a.client_token = Some(new_client);
+                a.authlib_profile_bound = Some(true);
+                a.username = new_username;
+            } else {
+                tracing::info!(
+                    target: "dawnland_launcher_lib::auth",
+                    "Authlib account {} changed while refresh was in flight; keeping newer credentials",
+                    account_id
+                );
+            }
+            return Ok(Some(a.clone()));
         }
-        Ok(())
+        Ok(None)
     })
-    .await
+    .await?;
+
+    if let Some(updated) = stored {
+        *account = updated;
+    }
+    Ok(())
 }
 
 pub async fn ensure_authlib_token_valid(account_id: &str) -> Result<Account, AppError> {
@@ -489,13 +575,14 @@ pub async fn ensure_authlib_token_valid(account_id: &str) -> Result<Account, App
     match refresh_and_bind_authlib_token(&account, &authlib_url, &access_token, &client_token).await
     {
         Ok(refreshed) => {
-            persist_refreshed_authlib_account(&mut account, refreshed).await?;
+            persist_refreshed_authlib_account(&mut account, &access_token, &client_token, refreshed)
+                .await?;
             Ok(account)
         }
-        Err(e) if e.code == "NETWORK_ERROR" => {
+        Err(e) if crate::error::is_transient_remote_error(&e) => {
             tracing::warn!(
                 target: "dawnland_launcher_lib::auth",
-                "Offline mode detected. Proceeding with existing Authlib token."
+                "Offline or transient error detected. Proceeding with existing Authlib token."
             );
             Ok(account)
         }
@@ -519,6 +606,24 @@ struct ProfileTokenContext<'a> {
     initial_selected_profile: Option<&'a YggdrasilProfile>,
     authlib_email: Option<&'a str>,
     authlib_password: Option<&'a str>,
+}
+
+fn verify_profile_bound_response(
+    bound: AuthenticateResponse,
+    requested_profile_id: &str,
+) -> Result<(String, String, Option<bool>), AppError> {
+    if bound
+        .selected_profile
+        .as_ref()
+        .is_some_and(|sp| same_uuid(&sp.id, requested_profile_id))
+    {
+        Ok((bound.access_token, bound.client_token, Some(true)))
+    } else {
+        Err(DawnlandError::Unknown(
+            "Authlib server did not bind the requested character profile".to_string(),
+        )
+        .into())
+    }
 }
 
 /// Resolve an independent, profile-bound `(access_token, client_token, bound_state)`
@@ -545,37 +650,25 @@ async fn resolve_profile_authlib_tokens(
             ));
         }
 
-        return match refresh_authlib_token(
+        let bound = refresh_authlib_token(
             ctx.url,
             ctx.access_token,
             ctx.client_token,
             Some(clean_profile),
         )
-        .await
-        {
-            Ok(bound) => Ok((bound.access_token, bound.client_token, Some(true))),
-            Err(e) => {
-                if ctx.authlib_password.is_some() {
-                    return Err(e);
-                }
-                Ok((
-                    ctx.access_token.to_string(),
-                    ctx.client_token.to_string(),
-                    Some(false),
-                ))
-            }
-        };
+        .await?;
+        return verify_profile_bound_response(bound, &profile.id);
     }
 
     let (Some(email), Some(password)) = (
-        ctx.authlib_email.filter(|s| !s.is_empty()),
+        ctx.authlib_email.filter(|s| !s.trim().is_empty()),
         ctx.authlib_password.filter(|s| !s.is_empty()),
     ) else {
-        return Ok((
-            ctx.access_token.to_string(),
-            ctx.client_token.to_string(),
-            Some(false),
-        ));
+        return Err(DawnlandError::Unknown(
+            "Authlib credentials are required to issue independent sessions for multiple profiles"
+                .to_string(),
+        )
+        .into());
     };
 
     let auth_i = authenticate_authlib_raw(ctx.url, email, password).await?;
@@ -594,7 +687,19 @@ async fn resolve_profile_authlib_tokens(
         Some(clean_profile),
     )
     .await?;
-    Ok((bound.access_token, bound.client_token, Some(true)))
+    verify_profile_bound_response(bound, &profile.id)
+}
+
+async fn upsert_single_authlib_account(account: Account) -> Result<(), DawnlandError> {
+    let auth_lock = crate::auth::get_account_auth_lock(&account.id);
+    let _auth_guard = auth_lock.lock().await;
+
+    modify_accounts(|accounts| {
+        accounts.retain(|a| !(a.account_type == AccountType::Authlib && same_uuid(&a.id, &account.id)));
+        accounts.push(account);
+        Ok(())
+    })
+    .await
 }
 
 fn normalize_uuid(uuid_str: &str) -> String {
@@ -628,11 +733,21 @@ pub async fn save_authlib_accounts(
         return Err(DawnlandError::Unknown("No profiles selected".to_string()).into());
     }
 
-    let mut prepared_accounts = Vec::with_capacity(selected_profiles.len());
-    let normalized_selected_profile_ids: std::collections::HashSet<String> = selected_profiles
-        .iter()
-        .map(|profile| normalize_uuid(&profile.id))
-        .collect();
+    let has_credentials = authlib_email
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        && authlib_password
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+    if selected_profiles.len() > 1 && !has_credentials {
+        return Err(DawnlandError::Unknown(
+            "Authlib credentials are required to issue independent sessions for multiple profiles"
+                .to_string(),
+        )
+        .into());
+    }
+
+    let mut added_accounts = Vec::with_capacity(selected_profiles.len());
 
     let token_ctx = ProfileTokenContext {
         url: &url,
@@ -643,13 +758,14 @@ pub async fn save_authlib_accounts(
         authlib_password: authlib_password.as_deref(),
     };
 
-    // Perform any per-profile token binding or independent authentication BEFORE acquiring ACCOUNTS_LOCK.
+    // Perform per-profile token binding/issuance and persist each profile immediately under its
+    // per-account lock so a later profile failure never discards an already-rotated server token.
     for (idx, profile) in selected_profiles.into_iter().enumerate() {
         let (tok, cli, bound_state) =
             resolve_profile_authlib_tokens(idx, &profile, &token_ctx).await?;
 
         let uuid_with_hyphens = normalize_uuid(&profile.id);
-        prepared_accounts.push(Account {
+        let account = Account {
             id: uuid_with_hyphens,
             username: profile.name,
             account_type: AccountType::Authlib,
@@ -663,23 +779,11 @@ pub async fn save_authlib_accounts(
             expires_at: None,
             ms_auth_flow: None,
             authlib_profile_bound: bound_state,
-        });
+        };
+
+        upsert_single_authlib_account(account.clone()).await?;
+        added_accounts.push(account);
     }
-
-    let added_accounts = prepared_accounts.clone();
-    modify_accounts(|accounts| {
-        // Remove existing Authlib accounts with same UUID if exists
-        accounts.retain(|a| {
-            let same_type = a.account_type == AccountType::Authlib;
-            let normalized_id = normalize_uuid(&a.id.replace('-', ""));
-            let same_id = normalized_selected_profile_ids.contains(&normalize_uuid(&a.id));
-            !(same_type && (same_id || normalized_selected_profile_ids.contains(&normalized_id)))
-        });
-
-        accounts.extend(prepared_accounts);
-        Ok(())
-    })
-    .await?;
 
     Ok(added_accounts)
 }
@@ -818,27 +922,107 @@ mod tests {
         assert_eq!(auth_res.available_profiles[0].name, "AuthlibPlayer1");
         assert_eq!(auth_res.authlib_server_name, Some("My Authlib".to_string()));
 
+        let missing_creds_err = save_authlib_accounts(
+            server.url(),
+            auth_res.available_profiles.clone(),
+            auth_res.access_token.clone(),
+            auth_res.client_token.clone(),
+            auth_res.authlib_server_name.clone(),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(missing_creds_err.is_err());
+
+        let mock_auth_second = server
+            .mock("POST", "/authserver/authenticate")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{
+                "accessToken": "mock_access_token_2",
+                "clientToken": "mock_client_token_2",
+                "availableProfiles": [
+                    {
+                        "id": "1234567890abcdef1234567890abcdef",
+                        "name": "AuthlibPlayer1"
+                    },
+                    {
+                        "id": "abcdef1234567890abcdef1234567890",
+                        "name": "AuthlibPlayer2"
+                    }
+                ]
+            }"#,
+            )
+            .expect(1)
+            .create_async()
+            .await;
+
+        let mock_refresh_one = server
+            .mock("POST", "/authserver/refresh")
+            .match_body(mockito::Matcher::Regex(r#""accessToken"\s*:\s*"mock_access_token""#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{
+                "accessToken": "bound_access_1",
+                "clientToken": "mock_client_token",
+                "selectedProfile": {
+                    "id": "1234567890abcdef1234567890abcdef",
+                    "name": "AuthlibPlayer1"
+                }
+            }"#,
+            )
+            .expect(1)
+            .create_async()
+            .await;
+
+        let mock_refresh_two = server
+            .mock("POST", "/authserver/refresh")
+            .match_body(mockito::Matcher::Regex(r#""accessToken"\s*:\s*"mock_access_token_2""#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{
+                "accessToken": "bound_access_2",
+                "clientToken": "mock_client_token_2",
+                "selectedProfile": {
+                    "id": "abcdef1234567890abcdef1234567890",
+                    "name": "AuthlibPlayer2"
+                }
+            }"#,
+            )
+            .expect(1)
+            .create_async()
+            .await;
+
         let save_result = save_authlib_accounts(
             server.url(),
             auth_res.available_profiles,
             auth_res.access_token,
             auth_res.client_token,
             auth_res.authlib_server_name,
+            Some("user".to_string()),
             None,
-            None,
-            None,
+            Some("pass".to_string()),
         )
         .await;
 
-        assert!(save_result.is_ok());
+        assert!(save_result.is_ok(), "Save failed: {:?}", save_result.err());
         let added_accounts = save_result.unwrap();
         assert_eq!(added_accounts.len(), 2);
         assert_eq!(added_accounts[0].username, "AuthlibPlayer1");
         assert_eq!(added_accounts[0].id, "12345678-90ab-cdef-1234-567890abcdef");
+        assert_eq!(added_accounts[0].access_token.as_deref(), Some("bound_access_1"));
         assert_eq!(added_accounts[1].username, "AuthlibPlayer2");
+        assert_eq!(added_accounts[1].access_token.as_deref(), Some("bound_access_2"));
 
         mock_meta.assert_async().await;
         mock_auth.assert_async().await;
+        mock_auth_second.assert_async().await;
+        mock_refresh_one.assert_async().await;
+        mock_refresh_two.assert_async().await;
     }
 
     #[tokio::test]
@@ -1084,5 +1268,251 @@ mod tests {
         mock_validate_expired.assert_async().await;
         mock_validate_fresh.assert_async().await;
         mock_refresh.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_authlib_transient_503_on_validate_preserves_existing_token() {
+        let _guard = TEST_MUTEX.lock().await;
+        clear_authlib_files().await;
+
+        let mut server = Server::new_async().await;
+        let mock_validate = server
+            .mock("POST", "/authserver/validate")
+            .with_status(503)
+            .with_body("Service Unavailable")
+            .expect(1)
+            .create_async()
+            .await;
+        let mock_refresh = server
+            .mock("POST", "/authserver/refresh")
+            .with_status(200)
+            .expect(0)
+            .create_async()
+            .await;
+
+        let account = Account {
+            id: "11111111-bbbb-2222-cccc-3333dddd4444".to_string(),
+            username: "TransientPlayer".to_string(),
+            account_type: AccountType::Authlib,
+            access_token: Some("still_valid_tok".to_string()),
+            refresh_token: None,
+            textures: None,
+            authlib_url: Some(server.url()),
+            authlib_server_name: None,
+            client_token: Some("client_tr".to_string()),
+            authlib_email: Some("tr@example.com".to_string()),
+            expires_at: None,
+            ms_auth_flow: None,
+            authlib_profile_bound: Some(true),
+        };
+        crate::auth::save_accounts(&[account]).await.unwrap();
+
+        let res = ensure_authlib_token_valid("11111111-bbbb-2222-cccc-3333dddd4444")
+            .await
+            .unwrap();
+        assert_eq!(res.access_token.as_deref(), Some("still_valid_tok"));
+
+        mock_validate.assert_async().await;
+        mock_refresh.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_authlib_bound_refresh_rejects_mismatched_selected_profile() {
+        let _guard = TEST_MUTEX.lock().await;
+        clear_authlib_files().await;
+
+        let mut server = Server::new_async().await;
+        let mock_validate = server
+            .mock("POST", "/authserver/validate")
+            .with_status(403)
+            .expect(1)
+            .create_async()
+            .await;
+        let mock_refresh = server
+            .mock("POST", "/authserver/refresh")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{
+                "accessToken": "wrong_profile_tok",
+                "clientToken": "client_wrong",
+                "selectedProfile": { "id": "99999999999999999999999999999999", "name": "OtherChar" }
+            }"#,
+            )
+            .expect(1)
+            .create_async()
+            .await;
+
+        let account = Account {
+            id: "11111111-1111-1111-1111-111111111111".to_string(),
+            username: "TargetChar".to_string(),
+            account_type: AccountType::Authlib,
+            access_token: Some("old_bound_tok".to_string()),
+            refresh_token: None,
+            textures: None,
+            authlib_url: Some(server.url()),
+            authlib_server_name: None,
+            client_token: Some("client_target".to_string()),
+            authlib_email: Some("target@example.com".to_string()),
+            expires_at: None,
+            ms_auth_flow: None,
+            authlib_profile_bound: Some(true),
+        };
+        crate::auth::save_accounts(&[account]).await.unwrap();
+
+        let err = ensure_authlib_token_valid("11111111-1111-1111-1111-111111111111")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "AUTHLIB_REAUTH_REQUIRED");
+
+        let stored = crate::auth::get_accounts().await.unwrap();
+        assert_eq!(stored[0].access_token.as_deref(), Some("old_bound_tok"));
+
+        mock_validate.assert_async().await;
+        mock_refresh.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_authlib_unbound_mismatched_profile_retries_with_requested_profile() {
+        let _guard = TEST_MUTEX.lock().await;
+        clear_authlib_files().await;
+
+        let mut server = Server::new_async().await;
+        let mock_refresh_step1 = server
+            .mock("POST", "/authserver/refresh")
+            .match_body(mockito::Matcher::Regex(r#""accessToken"\s*:\s*"legacy_tok""#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{
+                "accessToken": "token_step1",
+                "clientToken": "client_legacy",
+                "selectedProfile": { "id": "99999999999999999999999999999999", "name": "PrimaryChar" }
+            }"#,
+            )
+            .expect(1)
+            .create_async()
+            .await;
+
+        let mock_refresh_step2 = server
+            .mock("POST", "/authserver/refresh")
+            .match_body(mockito::Matcher::Regex(r#""accessToken"\s*:\s*"token_step1""#.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{
+                "accessToken": "token_step2",
+                "clientToken": "client_legacy",
+                "selectedProfile": { "id": "22222222222222222222222222222222", "name": "SecondaryChar" }
+            }"#,
+            )
+            .expect(1)
+            .create_async()
+            .await;
+
+        let account = Account {
+            id: "22222222-2222-2222-2222-222222222222".to_string(),
+            username: "SecondaryChar".to_string(),
+            account_type: AccountType::Authlib,
+            access_token: Some("legacy_tok".to_string()),
+            refresh_token: None,
+            textures: None,
+            authlib_url: Some(server.url()),
+            authlib_server_name: None,
+            client_token: Some("client_legacy".to_string()),
+            authlib_email: Some("legacy@example.com".to_string()),
+            expires_at: None,
+            ms_auth_flow: None,
+            authlib_profile_bound: None,
+        };
+        crate::auth::save_accounts(&[account]).await.unwrap();
+
+        let updated = ensure_authlib_token_valid("22222222-2222-2222-2222-222222222222")
+            .await
+            .unwrap();
+        assert_eq!(updated.access_token.as_deref(), Some("token_step2"));
+        assert_eq!(updated.authlib_profile_bound, Some(true));
+
+        mock_refresh_step1.assert_async().await;
+        mock_refresh_step2.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_save_authlib_persists_earlier_profile_when_later_profile_fails() {
+        let _guard = TEST_MUTEX.lock().await;
+        clear_authlib_files().await;
+
+        let pre_existing = Account {
+            id: "12345678-90ab-cdef-1234-567890abcdef".to_string(),
+            username: "CharOne".to_string(),
+            account_type: AccountType::Authlib,
+            access_token: Some("old_tok_1".to_string()),
+            refresh_token: None,
+            textures: None,
+            authlib_url: None,
+            authlib_server_name: None,
+            client_token: Some("cli_old".to_string()),
+            authlib_email: Some("user@example.com".to_string()),
+            expires_at: None,
+            ms_auth_flow: None,
+            authlib_profile_bound: Some(false),
+        };
+        crate::auth::save_accounts(&[pre_existing]).await.unwrap();
+
+        let mut server = Server::new_async().await;
+        let mock_refresh_one = server
+            .mock("POST", "/authserver/refresh")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{
+                "accessToken": "bound_tok_1",
+                "clientToken": "cli_tok_1",
+                "selectedProfile": { "id": "1234567890abcdef1234567890abcdef", "name": "CharOne" }
+            }"#,
+            )
+            .expect(1)
+            .create_async()
+            .await;
+
+        let mock_auth_two_fail = server
+            .mock("POST", "/authserver/authenticate")
+            .with_status(403)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"error":"ForbiddenOperationException","errorMessage":"Too many tokens"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let err = save_authlib_accounts(
+            server.url(),
+            vec![
+                YggdrasilProfile {
+                    id: "1234567890abcdef1234567890abcdef".to_string(),
+                    name: "CharOne".to_string(),
+                },
+                YggdrasilProfile {
+                    id: "abcdef1234567890abcdef1234567890".to_string(),
+                    name: "CharTwo".to_string(),
+                },
+            ],
+            "acc_tok_1".to_string(),
+            "cli_tok_1".to_string(),
+            None,
+            Some("user@example.com".to_string()),
+            None,
+            Some("secret_pw".to_string()),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("Too many tokens"));
+
+        let stored = crate::auth::get_accounts().await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].access_token.as_deref(), Some("bound_tok_1"));
+        assert_eq!(stored[0].authlib_profile_bound, Some(true));
+
+        mock_refresh_one.assert_async().await;
+        mock_auth_two_fail.assert_async().await;
     }
 }

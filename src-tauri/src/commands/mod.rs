@@ -168,9 +168,12 @@ pub async fn fetch_account_textures(account_id: String) -> Result<auth::AccountT
                 if let Some(t) = textures.clone() {
                     let textures_to_save = textures.clone();
                     let target_id = account_id.clone();
+                    let expected_token = token.clone();
                     let _ = auth::modify_accounts(|all_accounts| {
                         if let Some(a) = all_accounts.iter_mut().find(|a| a.id == target_id) {
-                            a.textures = textures_to_save;
+                            if a.access_token.as_deref() == Some(expected_token.as_str()) {
+                                a.textures = textures_to_save;
+                            }
                         }
                         Ok(())
                     })
@@ -179,8 +182,9 @@ pub async fn fetch_account_textures(account_id: String) -> Result<auth::AccountT
                 }
             }
 
-            // Token might be expired, fallback to refresh
-            let updated_account = auth::refresh_microsoft_token(&account_id).await?;
+            // Token might be expired, fallback to refresh only if not already rotated concurrently
+            let updated_account =
+                auth::refresh_microsoft_token_if_unchanged(&account_id, Some(token)).await?;
             if let Some(textures) = updated_account.textures {
                 return Ok(textures);
             }
@@ -303,7 +307,8 @@ pub async fn upload_microsoft_skin(account_id: String, skin_path: String, varian
 
     let mut res = send_skin_upload(token).await?;
     if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-        let refreshed = auth::refresh_microsoft_token(&account_id).await?;
+        let refreshed =
+            auth::refresh_microsoft_token_if_unchanged(&account_id, Some(token)).await?;
         let refreshed_token = refreshed
             .access_token
             .as_deref()

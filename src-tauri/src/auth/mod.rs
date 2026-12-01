@@ -14,11 +14,16 @@ pub use authlib::{
 };
 pub use microsoft::{
     ensure_microsoft_token_valid, login_microsoft_oauth, poll_microsoft_token,
-    refresh_microsoft_token, start_microsoft_login, LoginInitResponse,
+    refresh_microsoft_token, refresh_microsoft_token_if_unchanged, start_microsoft_login,
+    LoginInitResponse,
 };
 
 #[cfg(test)]
 pub(crate) static TEST_MUTEX: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+#[cfg(test)]
+pub(crate) static FORCE_SAVE_ACCOUNTS_ERROR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 pub static ACCOUNTS_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -130,6 +135,13 @@ async fn load_accounts_unlocked() -> Result<Vec<Account>, DawnlandError> {
 /// Save all accounts atomically without acquiring `ACCOUNTS_LOCK`.
 /// Callers must already hold `ACCOUNTS_LOCK`.
 async fn save_accounts_unlocked(accounts: &[Account]) -> Result<(), DawnlandError> {
+    #[cfg(test)]
+    if FORCE_SAVE_ACCOUNTS_ERROR.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(DawnlandError::Io(std::io::Error::other(
+            "simulated disk write failure",
+        )));
+    }
+
     let path = accounts_file_path()?;
 
     if let Some(parent) = path.parent() {
@@ -228,6 +240,9 @@ pub async fn get_accounts() -> Result<Vec<Account>, DawnlandError> {
 
 /// Remove an account by ID.
 pub async fn remove_account(id: &str) -> Result<(), DawnlandError> {
+    let auth_lock = get_account_auth_lock(id);
+    let _auth_guard = auth_lock.lock().await;
+
     let target_id = id.to_string();
     modify_accounts(|accounts| {
         let original_len = accounts.len();
@@ -239,11 +254,17 @@ pub async fn remove_account(id: &str) -> Result<(), DawnlandError> {
 
         Ok(())
     })
-    .await
+    .await?;
+
+    microsoft::clear_pending_rotated_refresh_token(id);
+    Ok(())
 }
 
 /// Update an existing account.
 pub async fn update_account(account: Account) -> Result<(), DawnlandError> {
+    let auth_lock = get_account_auth_lock(&account.id);
+    let _auth_guard = auth_lock.lock().await;
+
     modify_accounts(|accounts| {
         if let Some(existing) = accounts.iter_mut().find(|a| a.id == account.id) {
             *existing = account;
