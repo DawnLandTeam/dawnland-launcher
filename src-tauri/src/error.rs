@@ -25,6 +25,12 @@ pub enum DawnlandError {
     #[error("MICROSOFT_REAUTH_REQUIRED")]
     MicrosoftReauthRequired,
     #[error("{0}")]
+    TransientRemoteError(String),
+    #[error("{0}")]
+    MinecraftProfileRejected(String),
+    #[error("{0}")]
+    AccountPersistFailed(String),
+    #[error("{0}")]
     InvalidImageFormat(String),
     #[error("Image file exceeds maximum allowed size of {max_mb} MB")]
     ImageTooLarge { max_mb: u64 },
@@ -64,6 +70,9 @@ impl From<DawnlandError> for AppError {
             DawnlandError::UpdateVersionNotNewer { .. } => "UPDATE_VERSION_NOT_NEWER",
             DawnlandError::AuthlibReauthRequired => "AUTHLIB_REAUTH_REQUIRED",
             DawnlandError::MicrosoftReauthRequired => "MICROSOFT_REAUTH_REQUIRED",
+            DawnlandError::TransientRemoteError(_) => "TRANSIENT_REMOTE_ERROR",
+            DawnlandError::MinecraftProfileRejected(_) => "MINECRAFT_PROFILE_REJECTED",
+            DawnlandError::AccountPersistFailed(_) => "ACCOUNT_PERSIST_FAILED",
             DawnlandError::InvalidImageFormat(_) => "INVALID_IMAGE_FORMAT",
             DawnlandError::ImageTooLarge { .. } => "IMAGE_TOO_LARGE",
             DawnlandError::ImageDimensionsTooLarge(_) => "IMAGE_DIMENSIONS_TOO_LARGE",
@@ -100,4 +109,8 @@ impl From<String> for AppError {
     fn from(err: String) -> Self {
         DawnlandError::Unknown(err).into()
     }
+}
+
+pub fn is_transient_remote_error(err: &AppError) -> bool {
+    err.code == "NETWORK_ERROR" || err.code == "TRANSIENT_REMOTE_ERROR"
 }
