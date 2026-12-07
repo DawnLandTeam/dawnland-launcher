@@ -166,6 +166,12 @@ impl TranslationDb {
         Ok(db)
     }
 
+    /// Open a reusable single-connection lookup session with prepared statement caching.
+    pub fn open_lookup_session(&self) -> Result<TranslationLookupSession, String> {
+        let conn = self.connect()?;
+        Ok(TranslationLookupSession { conn })
+    }
+
     fn connect(&self) -> Result<Connection, String> {
         if let Some(parent) = self.db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -204,6 +210,7 @@ impl TranslationDb {
             CREATE INDEX IF NOT EXISTS idx_rt_mr_slug ON resource_translations (category, mr_slug);
             CREATE INDEX IF NOT EXISTS idx_rt_mr_slug_lower ON resource_translations (category, LOWER(mr_slug));
             CREATE INDEX IF NOT EXISTS idx_rt_raw_name ON resource_translations (category, raw_name);
+            CREATE INDEX IF NOT EXISTS idx_rt_raw_name_lower ON resource_translations (category, LOWER(raw_name));
 
             CREATE TABLE IF NOT EXISTS file_hash_map (
                 sha1 TEXT PRIMARY KEY,
@@ -218,22 +225,74 @@ impl TranslationDb {
             );
             CREATE INDEX IF NOT EXISTS idx_fhm_murmur ON file_hash_map (cf_murmur2);
 
+            CREATE TABLE IF NOT EXISTS resource_translation_mod_ids (
+                category TEXT NOT NULL,
+                mod_id TEXT NOT NULL,
+                translation_id INTEGER NOT NULL,
+                trust_level INTEGER NOT NULL,
+                PRIMARY KEY (category, mod_id, translation_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_rtmi_lookup
+                ON resource_translation_mod_ids (category, mod_id, trust_level DESC);
+
             CREATE TABLE IF NOT EXISTS translation_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );",
         )
         .map_err(|e| format!("Failed to initialize translations.db schema: {}", e))?;
+        backfill_mod_ids_index_once(&conn)?;
         Ok(())
     }
 
     fn init_and_seed_once(&self) -> Result<(), String> {
-        self.init_schema()?;
-        if SEED_INITIALIZED.get().is_none() {
+        if SEED_INITIALIZED.get().is_none() || !self.db_path.exists() {
+            self.init_schema()?;
+            self.cleanup_legacy_cfpa_info_once()?;
             self.seed_builtin_consensus()?;
             let _ = SEED_INITIALIZED.set(());
         }
         Ok(())
+    }
+
+    /// One-time idempotent removal of historical `cfpa_info` English-as-Chinese rows
+    /// (`trust_level = TRUST_AUTHOR_LANG`), leaving local JAR translations and user overrides intact.
+    pub fn cleanup_legacy_cfpa_info_once(&self) -> Result<usize, String> {
+        if self.get_meta("cleanup_cfpa_info_v1").as_deref() == Some("1") {
+            return Ok(0);
+        }
+        let deleted = self.cleanup_legacy_cfpa_info()?;
+        self.set_meta("cleanup_cfpa_info_v1", "1")?;
+        if deleted > 0 {
+            tracing::info!(
+                target: "dawnland_launcher_lib::translation",
+                deleted = deleted,
+                "Cleaned up legacy cfpa_info placeholder translation rows"
+            );
+        }
+        Ok(deleted)
+    }
+
+    /// Delete legacy `cfpa_info` placeholder rows (`trust_level = TRUST_AUTHOR_LANG`).
+    pub fn cleanup_legacy_cfpa_info(&self) -> Result<usize, String> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM resource_translation_mod_ids
+             WHERE translation_id IN (
+                 SELECT id FROM resource_translations WHERE source_tag = 'cfpa_info' AND trust_level = ?1
+             )",
+            params![TRUST_AUTHOR_LANG as i64],
+        )
+        .map_err(|e| format!("Failed to clean up legacy cfpa_info index rows: {}", e))?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM resource_translations WHERE source_tag = 'cfpa_info' AND trust_level = ?1",
+                params![TRUST_AUTHOR_LANG as i64],
+            )
+            .map_err(|e| format!("Failed to clean up legacy cfpa_info rows: {}", e))?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(deleted)
     }
 
     pub fn seed_builtin_consensus(&self) -> Result<(), String> {
@@ -276,24 +335,28 @@ impl TranslationDb {
                     if item.trust_level < existing_trust {
                         continue;
                     }
-                    tx.execute(
-                        "UPDATE resource_translations SET
-                            cf_project_id = COALESCE(?1, cf_project_id),
-                            cf_slug = COALESCE(?2, cf_slug),
-                            mr_project_id = COALESCE(?3, mr_project_id),
-                            mr_slug = COALESCE(?4, mr_slug),
-                            mod_ids = CASE WHEN ?5 != '' THEN ?5 ELSE mod_ids END,
-                            raw_name = CASE WHEN ?6 != '' THEN ?6 ELSE raw_name END,
-                            zh_name = ?7,
-                            zh_short_name = ?8,
-                            zh_aliases = CASE WHEN ?9 != '' THEN ?9 ELSE zh_aliases END,
-                            zh_summary = CASE WHEN ?10 != '' THEN ?10 ELSE zh_summary END,
-                            wiki_id = CASE WHEN ?11 > 0 THEN ?11 ELSE wiki_id END,
-                            trust_level = ?12,
-                            source_tag = ?13,
-                            updated_at = ?14
-                         WHERE id = ?15",
-                        params![
+                    let mut update_stmt = tx
+                        .prepare_cached(
+                            "UPDATE resource_translations SET
+                                cf_project_id = COALESCE(?1, cf_project_id),
+                                cf_slug = COALESCE(?2, cf_slug),
+                                mr_project_id = COALESCE(?3, mr_project_id),
+                                mr_slug = COALESCE(?4, mr_slug),
+                                mod_ids = CASE WHEN ?5 != '' THEN ?5 ELSE mod_ids END,
+                                raw_name = CASE WHEN ?6 != '' THEN ?6 ELSE raw_name END,
+                                zh_name = ?7,
+                                zh_short_name = ?8,
+                                zh_aliases = CASE WHEN ?9 != '' THEN ?9 ELSE zh_aliases END,
+                                zh_summary = CASE WHEN ?10 != '' THEN ?10 ELSE zh_summary END,
+                                wiki_id = CASE WHEN ?11 > 0 THEN ?11 ELSE wiki_id END,
+                                trust_level = ?12,
+                                source_tag = ?13,
+                                updated_at = ?14
+                             WHERE id = ?15",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    update_stmt
+                        .execute(params![
                             cf_pid,
                             cf_slug,
                             mr_pid,
@@ -309,18 +372,29 @@ impl TranslationDb {
                             item.source_tag.trim(),
                             updated_at,
                             row_id
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
+                        ])
+                        .map_err(|e| e.to_string())?;
+                    sync_mod_ids_index(
+                        &tx,
+                        row_id,
+                        &cat,
+                        item.mod_ids.trim(),
+                        item.trust_level,
+                        true,
+                    )?;
                 }
                 None => {
-                    tx.execute(
-                        "INSERT INTO resource_translations (
-                            category, cf_project_id, cf_slug, mr_project_id, mr_slug,
-                            mod_ids, raw_name, zh_name, zh_short_name, zh_aliases,
-                            zh_summary, wiki_id, trust_level, source_tag, updated_at
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-                        params![
+                    let mut insert_stmt = tx
+                        .prepare_cached(
+                            "INSERT INTO resource_translations (
+                                category, cf_project_id, cf_slug, mr_project_id, mr_slug,
+                                mod_ids, raw_name, zh_name, zh_short_name, zh_aliases,
+                                zh_summary, wiki_id, trust_level, source_tag, updated_at
+                            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    insert_stmt
+                        .execute(params![
                             cat,
                             cf_pid,
                             cf_slug,
@@ -336,9 +410,17 @@ impl TranslationDb {
                             item.trust_level as i64,
                             item.source_tag.trim(),
                             updated_at
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
+                        ])
+                        .map_err(|e| e.to_string())?;
+                    let new_id = tx.last_insert_rowid();
+                    sync_mod_ids_index(
+                        &tx,
+                        new_id,
+                        &cat,
+                        item.mod_ids.trim(),
+                        item.trust_level,
+                        false,
+                    )?;
                 }
             }
         }
@@ -356,70 +438,8 @@ impl TranslationDb {
         mod_id: Option<&str>,
         raw_name: Option<&str>,
     ) -> Option<TranslationLookupResult> {
-        let conn = self.connect().ok()?;
-        let cat = category_to_key(category);
-        let src_lower = source.unwrap_or("").trim().to_ascii_lowercase();
-        let pid = project_id.map(str::trim).filter(|s| !s.is_empty());
-        let sl = slug.map(str::trim).filter(|s| !s.is_empty());
-        let mid = mod_id.map(str::trim).filter(|s| !s.is_empty());
-        let rname = raw_name.map(str::trim).filter(|s| !s.is_empty());
-
-        // 1. Exact project_id match
-        if let Some(p) = pid {
-            let query = match src_lower.as_str() {
-                "curseforge" => "SELECT zh_name, zh_short_name, zh_summary, wiki_id, trust_level, source_tag FROM resource_translations WHERE category = ?1 AND cf_project_id = ?2 ORDER BY trust_level DESC LIMIT 1",
-                "modrinth" => "SELECT zh_name, zh_short_name, zh_summary, wiki_id, trust_level, source_tag FROM resource_translations WHERE category = ?1 AND mr_project_id = ?2 ORDER BY trust_level DESC LIMIT 1",
-                _ => "SELECT zh_name, zh_short_name, zh_summary, wiki_id, trust_level, source_tag FROM resource_translations WHERE category = ?1 AND (cf_project_id = ?2 OR mr_project_id = ?2) ORDER BY trust_level DESC LIMIT 1",
-            };
-            if let Some(res) = query_lookup_row(&conn, query, params![cat, p]) {
-                return Some(res);
-            }
-        }
-
-        // 2. Exact slug match (checks both platform slug columns because cross-platform mods share slugs)
-        if let Some(s) = sl {
-            if let Some(res) = query_lookup_row(
-                &conn,
-                "SELECT zh_name, zh_short_name, zh_summary, wiki_id, trust_level, source_tag
-                 FROM resource_translations
-                 WHERE category = ?1 AND (LOWER(cf_slug) = LOWER(?2) OR LOWER(mr_slug) = LOWER(?2))
-                 ORDER BY trust_level DESC LIMIT 1",
-                params![cat, s],
-            ) {
-                return Some(res);
-            }
-        }
-
-        // 3. Embedded mod_id match (e.g. ";create;")
-        if let Some(m) = mid {
-            let pattern = format!("%;{};%", m.to_ascii_lowercase());
-            if let Some(res) = query_lookup_row(
-                &conn,
-                "SELECT zh_name, zh_short_name, zh_summary, wiki_id, trust_level, source_tag
-                 FROM resource_translations
-                 WHERE category = ?1 AND (';' || LOWER(mod_ids) || ';') LIKE ?2
-                 ORDER BY trust_level DESC LIMIT 1",
-                params![cat, pattern],
-            ) {
-                return Some(res);
-            }
-        }
-
-        // 4. Case-insensitive raw_name match
-        if let Some(rn) = rname {
-            if let Some(res) = query_lookup_row(
-                &conn,
-                "SELECT zh_name, zh_short_name, zh_summary, wiki_id, trust_level, source_tag
-                 FROM resource_translations
-                 WHERE category = ?1 AND LOWER(raw_name) = LOWER(?2)
-                 ORDER BY trust_level DESC LIMIT 1",
-                params![cat, rn],
-            ) {
-                return Some(res);
-            }
-        }
-
-        None
+        let session = self.open_lookup_session().ok()?;
+        session.lookup(category, source, project_id, slug, mod_id, raw_name)
     }
 
     /// Look up verified cross-platform identity hints for a mod (`category = 'mod'`)
@@ -604,26 +624,8 @@ impl TranslationDb {
     }
 
     pub fn get_hash_mapping(&self, sha1: &str) -> Option<HashMappingEntry> {
-        let conn = self.connect().ok()?;
-        conn.query_row(
-            "SELECT sha1, cf_murmur2, source, project_id, slug, version_id, category, raw_name
-             FROM file_hash_map WHERE LOWER(sha1) = LOWER(?1) LIMIT 1",
-            params![sha1],
-            |row| {
-                let murmur_opt: Option<i64> = row.get(1)?;
-                Ok(HashMappingEntry {
-                    sha1: row.get(0)?,
-                    cf_murmur2: murmur_opt.map(|v| v as u32),
-                    source: row.get(2)?,
-                    project_id: row.get(3)?,
-                    slug: row.get(4)?,
-                    version_id: row.get(5)?,
-                    category: row.get(6)?,
-                    raw_name: row.get(7)?,
-                })
-            },
-        )
-        .ok()
+        let session = self.open_lookup_session().ok()?;
+        session.get_hash_mapping(sha1)
     }
 
     pub fn save_hash_mappings(&self, mappings: &[HashMappingEntry]) -> Result<(), String> {
@@ -732,14 +734,23 @@ impl TranslationDb {
         if polluted_pids.is_empty() {
             return Ok(0);
         }
-        let conn = self.connect()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
         let mut deleted = 0usize;
         for pid in polluted_pids {
             let trimmed = pid.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(n) = conn.execute(
+            let _ = tx.execute(
+                "DELETE FROM resource_translation_mod_ids
+                 WHERE translation_id IN (
+                     SELECT id FROM resource_translations
+                     WHERE trust_level = ?1 AND (cf_project_id = ?2 OR mr_project_id = ?2)
+                 )",
+                params![TRUST_USER as i64, trimmed],
+            );
+            if let Ok(n) = tx.execute(
                 "DELETE FROM resource_translations
                  WHERE trust_level = ?1 AND (cf_project_id = ?2 OR mr_project_id = ?2)",
                 params![TRUST_USER as i64, trimmed],
@@ -747,7 +758,218 @@ impl TranslationDb {
                 deleted += n;
             }
         }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(deleted)
+    }
+}
+
+/// Reusable single-connection lookup session backed by `prepare_cached` statements
+/// to eliminate connection churn during batch mod/asset enrichment.
+pub struct TranslationLookupSession {
+    conn: Connection,
+}
+
+impl TranslationLookupSession {
+    pub fn get_hash_mapping(&self, sha1: &str) -> Option<HashMappingEntry> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT sha1, cf_murmur2, source, project_id, slug, version_id, category, raw_name
+                 FROM file_hash_map WHERE LOWER(sha1) = LOWER(?1) LIMIT 1",
+            )
+            .ok()?;
+        stmt.query_row(params![sha1], |row| {
+            let murmur_opt: Option<i64> = row.get(1)?;
+            Ok(HashMappingEntry {
+                sha1: row.get(0)?,
+                cf_murmur2: murmur_opt.map(|v| v as u32),
+                source: row.get(2)?,
+                project_id: row.get(3)?,
+                slug: row.get(4)?,
+                version_id: row.get(5)?,
+                category: row.get(6)?,
+                raw_name: row.get(7)?,
+            })
+        })
+        .ok()
+    }
+
+    pub fn lookup(
+        &self,
+        category: &AssetCategory,
+        source: Option<&str>,
+        project_id: Option<&str>,
+        slug: Option<&str>,
+        mod_id: Option<&str>,
+        raw_name: Option<&str>,
+    ) -> Option<TranslationLookupResult> {
+        let cat = category_to_key(category);
+        let src_lower = source.unwrap_or("").trim().to_ascii_lowercase();
+        let pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+        let sl = slug.map(str::trim).filter(|s| !s.is_empty());
+        let mid = mod_id.map(str::trim).filter(|s| !s.is_empty());
+        let rname = raw_name.map(str::trim).filter(|s| !s.is_empty());
+
+        // 1. Exact project_id match
+        if let Some(p) = pid {
+            let query = match src_lower.as_str() {
+                "curseforge" => "SELECT zh_name, zh_short_name, zh_summary, wiki_id, trust_level, source_tag FROM resource_translations WHERE category = ?1 AND cf_project_id = ?2 ORDER BY trust_level DESC LIMIT 1",
+                "modrinth" => "SELECT zh_name, zh_short_name, zh_summary, wiki_id, trust_level, source_tag FROM resource_translations WHERE category = ?1 AND mr_project_id = ?2 ORDER BY trust_level DESC LIMIT 1",
+                _ => "SELECT zh_name, zh_short_name, zh_summary, wiki_id, trust_level, source_tag FROM resource_translations WHERE category = ?1 AND (cf_project_id = ?2 OR mr_project_id = ?2) ORDER BY trust_level DESC LIMIT 1",
+            };
+            if let Some(res) = query_lookup_row_cached(&self.conn, query, params![cat, p]) {
+                return Some(res);
+            }
+        }
+
+        // 2. Exact slug match (checks both platform slug columns because cross-platform mods share slugs)
+        if let Some(s) = sl {
+            if let Some(res) = query_lookup_row_cached(
+                &self.conn,
+                "SELECT zh_name, zh_short_name, zh_summary, wiki_id, trust_level, source_tag
+                 FROM resource_translations
+                 WHERE category = ?1 AND (LOWER(cf_slug) = LOWER(?2) OR LOWER(mr_slug) = LOWER(?2))
+                 ORDER BY trust_level DESC LIMIT 1",
+                params![cat, s],
+            ) {
+                return Some(res);
+            }
+        }
+
+        // 3. Indexed mod_id match via inverted index table
+        if let Some(m) = mid {
+            let mid_lower = m.to_ascii_lowercase();
+            if let Some(res) = query_lookup_row_cached(
+                &self.conn,
+                "SELECT t.zh_name, t.zh_short_name, t.zh_summary, t.wiki_id, t.trust_level, t.source_tag
+                 FROM resource_translation_mod_ids m
+                 INNER JOIN resource_translations t ON t.id = m.translation_id
+                 WHERE m.category = ?1 AND m.mod_id = ?2
+                 ORDER BY m.trust_level DESC LIMIT 1",
+                params![cat, mid_lower],
+            ) {
+                return Some(res);
+            }
+        }
+
+        // 4. Case-insensitive raw_name match
+        if let Some(rn) = rname {
+            if let Some(res) = query_lookup_row_cached(
+                &self.conn,
+                "SELECT zh_name, zh_short_name, zh_summary, wiki_id, trust_level, source_tag
+                 FROM resource_translations
+                 WHERE category = ?1 AND LOWER(raw_name) = LOWER(?2)
+                 ORDER BY trust_level DESC LIMIT 1",
+                params![cat, rn],
+            ) {
+                return Some(res);
+            }
+        }
+
+        None
+    }
+}
+
+fn sync_mod_ids_index(
+    conn: &Connection,
+    translation_id: i64,
+    category: &str,
+    mod_ids_raw: &str,
+    trust_level: u8,
+    replace_existing: bool,
+) -> Result<(), String> {
+    if replace_existing && mod_ids_raw.is_empty() {
+        let mut update_trust = conn
+            .prepare_cached(
+                "UPDATE resource_translation_mod_ids SET trust_level = ?1 WHERE translation_id = ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        update_trust
+            .execute(params![trust_level as i64, translation_id])
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    if replace_existing {
+        let mut delete_stmt = conn
+            .prepare_cached("DELETE FROM resource_translation_mod_ids WHERE translation_id = ?1")
+            .map_err(|e| e.to_string())?;
+        delete_stmt
+            .execute(params![translation_id])
+            .map_err(|e| e.to_string())?;
+    }
+
+    if mod_ids_raw.is_empty() {
+        return Ok(());
+    }
+
+    let mut insert_stmt = conn
+        .prepare_cached(
+            "INSERT OR REPLACE INTO resource_translation_mod_ids (category, mod_id, translation_id, trust_level)
+             VALUES (?1, ?2, ?3, ?4)",
+        )
+        .map_err(|e| e.to_string())?;
+    for token in mod_ids_raw.split(';') {
+        let clean = token.trim().to_ascii_lowercase();
+        if clean.is_empty() {
+            continue;
+        }
+        insert_stmt
+            .execute(params![category, clean, translation_id, trust_level as i64])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn backfill_mod_ids_index_once(conn: &Connection) -> Result<(), String> {
+    let already_done: bool = conn
+        .query_row(
+            "SELECT value FROM translation_meta WHERE key = 'mod_ids_index_v1'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    if already_done {
+        return Ok(());
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, category, mod_ids, trust_level FROM resource_translations WHERE mod_ids != ''",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<(i64, String, String, u8)> = stmt
+        .query_map([], |row| {
+            let trust: i64 = row.get(3)?;
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, trust as u8))
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+    drop(stmt);
+
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let res = (|| -> Result<(), String> {
+        for (id, cat, mod_ids, trust) in rows {
+            sync_mod_ids_index(conn, id, &cat, &mod_ids, trust, false)?;
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO translation_meta (key, value) VALUES ('mod_ids_index_v1', '1')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
     }
 }
 
@@ -761,59 +983,75 @@ fn find_existing_row(
     raw_name: &str,
 ) -> Result<Option<(i64, u8)>, String> {
     if let Some(p) = cf_pid {
-        if let Ok(row) = conn.query_row(
-            "SELECT id, trust_level FROM resource_translations WHERE category = ?1 AND cf_project_id = ?2 LIMIT 1",
-            params![category, p],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u8)),
-        ) {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, trust_level FROM resource_translations WHERE category = ?1 AND cf_project_id = ?2 LIMIT 1",
+            )
+            .map_err(|e| e.to_string())?;
+        if let Ok(row) = stmt.query_row(params![category, p], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u8))
+        }) {
             return Ok(Some(row));
         }
     }
     if let Some(p) = mr_pid {
-        if let Ok(row) = conn.query_row(
-            "SELECT id, trust_level FROM resource_translations WHERE category = ?1 AND mr_project_id = ?2 LIMIT 1",
-            params![category, p],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u8)),
-        ) {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, trust_level FROM resource_translations WHERE category = ?1 AND mr_project_id = ?2 LIMIT 1",
+            )
+            .map_err(|e| e.to_string())?;
+        if let Ok(row) = stmt.query_row(params![category, p], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u8))
+        }) {
             return Ok(Some(row));
         }
     }
     if let Some(s) = cf_slug {
-        if let Ok(row) = conn.query_row(
-            "SELECT id, trust_level FROM resource_translations WHERE category = ?1 AND LOWER(cf_slug) = LOWER(?2) LIMIT 1",
-            params![category, s],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u8)),
-        ) {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, trust_level FROM resource_translations WHERE category = ?1 AND LOWER(cf_slug) = LOWER(?2) LIMIT 1",
+            )
+            .map_err(|e| e.to_string())?;
+        if let Ok(row) = stmt.query_row(params![category, s], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u8))
+        }) {
             return Ok(Some(row));
         }
     }
     if let Some(s) = mr_slug {
-        if let Ok(row) = conn.query_row(
-            "SELECT id, trust_level FROM resource_translations WHERE category = ?1 AND LOWER(mr_slug) = LOWER(?2) LIMIT 1",
-            params![category, s],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u8)),
-        ) {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, trust_level FROM resource_translations WHERE category = ?1 AND LOWER(mr_slug) = LOWER(?2) LIMIT 1",
+            )
+            .map_err(|e| e.to_string())?;
+        if let Ok(row) = stmt.query_row(params![category, s], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u8))
+        }) {
             return Ok(Some(row));
         }
     }
     if !raw_name.is_empty() {
-        if let Ok(row) = conn.query_row(
-            "SELECT id, trust_level FROM resource_translations WHERE category = ?1 AND LOWER(raw_name) = LOWER(?2) LIMIT 1",
-            params![category, raw_name],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u8)),
-        ) {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, trust_level FROM resource_translations WHERE category = ?1 AND LOWER(raw_name) = LOWER(?2) LIMIT 1",
+            )
+            .map_err(|e| e.to_string())?;
+        if let Ok(row) = stmt.query_row(params![category, raw_name], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u8))
+        }) {
             return Ok(Some(row));
         }
     }
     Ok(None)
 }
 
-fn query_lookup_row<P: rusqlite::Params>(
+fn query_lookup_row_cached<P: rusqlite::Params>(
     conn: &Connection,
     sql: &str,
     params: P,
 ) -> Option<TranslationLookupResult> {
-    conn.query_row(sql, params, |row| {
+    let mut stmt = conn.prepare_cached(sql).ok()?;
+    stmt.query_row(params, |row| {
         let zh_name: String = row.get(0)?;
         let zh_short_name: String = row.get(1)?;
         let summary_raw: String = row.get(2).unwrap_or_default();
@@ -928,18 +1166,33 @@ pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<
         .await
         .map_err(|e| format!("Invalid translation meta JSON: {}", e))?;
 
-    let local_version = tokio::task::spawn_blocking(|| {
+    let (local_version, local_md5) = tokio::task::spawn_blocking(|| {
         let db = TranslationDb::open_default()?;
-        Ok::<_, String>(db.get_meta("snapshot_version").unwrap_or_default())
+        db.cleanup_legacy_cfpa_info_once()?;
+        Ok::<_, String>((
+            db.get_meta("snapshot_version").unwrap_or_default(),
+            db.get_meta("snapshot_md5").unwrap_or_default(),
+        ))
     })
     .await
     .map_err(|e| e.to_string())??;
 
     let target_version = meta.snapshot_version.unwrap_or_default();
+    let target_md5 = meta
+        .md5
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let force = force_full.unwrap_or(false);
 
-    // If not forced and local version matches target, skip redundant network download
-    if !force && !target_version.is_empty() && local_version == target_version {
+    // If not forced, skip download when MD5 matches (or version matches if MD5 is absent)
+    if !force
+        && ((!target_md5.is_empty() && !local_md5.is_empty() && local_md5 == target_md5)
+            || (target_md5.is_empty()
+                && !target_version.is_empty()
+                && local_version == target_version))
+    {
         return get_translation_db_stats().await;
     }
 
@@ -972,14 +1225,18 @@ pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<
     let mut last_error = String::new();
 
     for candidate_url in candidates {
-        tracing::info!("[Translations] Downloading consensus dictionary from: {}", candidate_url);
+        tracing::info!(
+            target: "dawnland_launcher_lib::translation",
+            url = %candidate_url,
+            "Downloading consensus dictionary"
+        );
         let req = if candidate_url.starts_with(&backend_url) {
             secure_request(client, reqwest::Method::GET, &candidate_url, "")
         } else {
             client.get(&candidate_url)
         };
 
-        match req.timeout(std::time::Duration::from_secs(30)).send().await {
+        match req.timeout(std::time::Duration::from_secs(60)).send().await {
             Ok(resp) if resp.status().is_success() => {
                 match resp.bytes().await {
                     Ok(b) => {
@@ -1003,10 +1260,19 @@ pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<
     let bytes = downloaded_bytes
         .ok_or_else(|| format!("Failed to download translation package from all candidate sources: {}", last_error))?;
 
-    let entries = tokio::task::spawn_blocking(move || decode_snapshot_bytes(&bytes))
-        .await
-        .map_err(|e| e.to_string())??;
+    let (entries, computed_md5) = tokio::task::spawn_blocking(move || {
+        let digest = format!("{:x}", md5::compute(&bytes));
+        let entries = decode_snapshot_bytes(&bytes)?;
+        Ok::<_, String>((entries, digest))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
+    let md5_to_save = if !target_md5.is_empty() {
+        target_md5
+    } else {
+        computed_md5
+    };
     let version_to_save = if !target_version.is_empty() && !target_version.starts_with("v-1794") && target_version != "latest" {
         target_version
     } else {
@@ -1018,6 +1284,7 @@ pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<
         let db = TranslationDb::open_default()?;
         db.upsert_entries_batch(&entries)?;
         db.set_meta("snapshot_version", &version_to_save)?;
+        db.set_meta("snapshot_md5", &md5_to_save)?;
         db.set_meta("last_sync_at", &updated_to_save.to_string())?;
         db.get_stats()
     })
@@ -1475,5 +1742,321 @@ mod tests {
             "expected idx_rt_mr_slug_lower in MR query plan: {:?}",
             mr_plan
         );
+    }
+
+    #[test]
+    fn test_compact_snapshot_deserialization() {
+        let compact_json = r#"[
+            {"category":"mod","zhName":"机械动力 (Create)","mrSlug":"create","modIds":"create","wikiId":2973},
+            {"category":"mod","zhName":"未覆盖模组 (Uncovered)","mrSlug":"uncovered-mod","trustLevel":1,"sourceTag":"ai_draft"},
+            {"category":"shaderpack","zhName":"光子光影 (Photon Shaders)","mrSlug":"photon-shader","mrProjectId":"lLqFfGNs"}
+        ]"#
+        .as_bytes();
+        let entries = decode_snapshot_bytes(compact_json).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].trust_level, TRUST_VERIFIED);
+        assert_eq!(entries[0].source_tag, "consensus");
+        assert_eq!(entries[1].trust_level, TRUST_AI_DRAFT);
+        assert_eq!(entries[1].source_tag, "ai_draft");
+        assert_eq!(entries[2].category, "shaderpack");
+        assert_eq!(entries[2].mr_project_id.as_deref(), Some("lLqFfGNs"));
+    }
+
+    #[test]
+    fn test_cleanup_legacy_cfpa_info_pollution() {
+        let dir = tempdir().unwrap();
+        let db = TranslationDb::open_at(dir.path().join("translations.db")).unwrap();
+
+        db.upsert_entries_batch(&[
+            TranslationEntry {
+                category: "mod".to_string(),
+                cf_project_id: Some("305840".to_string()),
+                cf_slug: Some("absent-by-design".to_string()),
+                mr_project_id: None,
+                mr_slug: None,
+                mod_ids: "absent_by_design".to_string(),
+                raw_name: "Absent by Design".to_string(),
+                zh_name: "Absent by Design".to_string(),
+                zh_short_name: "Absent by Design".to_string(),
+                zh_aliases: String::new(),
+                zh_summary: String::new(),
+                wiki_id: 0,
+                trust_level: TRUST_AUTHOR_LANG,
+                source_tag: "cfpa_info".to_string(),
+                updated_at: 100,
+            },
+            TranslationEntry {
+                category: "mod".to_string(),
+                cf_project_id: None,
+                cf_slug: Some("local-jar-mod".to_string()),
+                mr_project_id: None,
+                mr_slug: None,
+                mod_ids: "localjarmod".to_string(),
+                raw_name: "Local Jar Mod".to_string(),
+                zh_name: "本地模组名".to_string(),
+                zh_short_name: "本地模组名".to_string(),
+                zh_aliases: String::new(),
+                zh_summary: String::new(),
+                wiki_id: 0,
+                trust_level: TRUST_AUTHOR_LANG,
+                source_tag: "jar_zh_cn".to_string(),
+                updated_at: 100,
+            },
+            TranslationEntry {
+                category: "mod".to_string(),
+                cf_project_id: Some("123".to_string()),
+                cf_slug: Some("user-mod".to_string()),
+                mr_project_id: None,
+                mr_slug: None,
+                mod_ids: String::new(),
+                raw_name: "User Mod".to_string(),
+                zh_name: "用户自定义模组".to_string(),
+                zh_short_name: "用户自定义模组".to_string(),
+                zh_aliases: String::new(),
+                zh_summary: String::new(),
+                wiki_id: 0,
+                trust_level: TRUST_USER,
+                source_tag: "user".to_string(),
+                updated_at: 100,
+            },
+        ])
+        .unwrap();
+
+        let deleted = db.cleanup_legacy_cfpa_info_once().unwrap();
+        assert_eq!(deleted, 1);
+        assert!(db
+            .lookup(&AssetCategory::Mod, Some("curseforge"), Some("305840"), None, None, None)
+            .is_none());
+        assert_eq!(
+            db.lookup(&AssetCategory::Mod, None, None, Some("local-jar-mod"), None, None)
+                .unwrap()
+                .zh_short_name,
+            "本地模组名"
+        );
+        assert_eq!(
+            db.lookup(&AssetCategory::Mod, Some("curseforge"), Some("123"), None, None, None)
+                .unwrap()
+                .zh_short_name,
+            "用户自定义模组"
+        );
+
+        // Second invocation is an idempotent no-op
+        assert_eq!(db.cleanup_legacy_cfpa_info_once().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_raw_name_lower_index_used() {
+        let dir = tempdir().unwrap();
+        let db = TranslationDb::open_at(dir.path().join("translations.db")).unwrap();
+        let conn = db.connect().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT id, trust_level FROM resource_translations
+                 WHERE category = ?1 AND LOWER(raw_name) = LOWER(?2) LIMIT 1",
+            )
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(params!["mod", "Create"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            plan.iter().any(|d| d.contains("idx_rt_raw_name_lower")),
+            "expected idx_rt_raw_name_lower in query plan: {:?}",
+            plan
+        );
+    }
+
+    #[test]
+    fn test_large_batch_upsert_and_non_mod_lookup() {
+        let dir = tempdir().unwrap();
+        let db = TranslationDb::open_at(dir.path().join("translations.db")).unwrap();
+
+        let mut entries: Vec<TranslationEntry> = (0..5000)
+            .map(|i| TranslationEntry {
+                category: "mod".to_string(),
+                cf_project_id: Some(format!("{}", 100000 + i)),
+                cf_slug: Some(format!("test-mod-{}", i)),
+                mr_project_id: Some(format!("mr{:06}", i)),
+                mr_slug: Some(format!("test-mod-{}", i)),
+                mod_ids: format!("test_mod_{}", i),
+                raw_name: format!("Test Mod {}", i),
+                zh_name: format!("测试模组 {} (Test Mod {})", i, i),
+                zh_short_name: format!("测试模组 {}", i),
+                zh_aliases: String::new(),
+                zh_summary: String::new(),
+                wiki_id: (i + 1) as u32,
+                trust_level: TRUST_VERIFIED,
+                source_tag: "hmcl_mcmod".to_string(),
+                updated_at: 1000,
+            })
+            .collect();
+
+        entries.push(TranslationEntry {
+            category: "shaderpack".to_string(),
+            cf_project_id: None,
+            cf_slug: None,
+            mr_project_id: Some("lLqFfGNs".to_string()),
+            mr_slug: Some("photon-shader".to_string()),
+            mod_ids: String::new(),
+            raw_name: "Photon Shaders".to_string(),
+            zh_name: "光子光影 (Photon Shaders)".to_string(),
+            zh_short_name: "光子光影".to_string(),
+            zh_aliases: "光子;Photon".to_string(),
+            zh_summary: String::new(),
+            wiki_id: 0,
+            trust_level: TRUST_VERIFIED,
+            source_tag: "dawnland_seed".to_string(),
+            updated_at: 1000,
+        });
+
+        db.upsert_entries_batch(&entries).unwrap();
+        let stats = db.get_stats().unwrap();
+        assert_eq!(stats.total_entries, 5001);
+
+        let mod_hit = db
+            .lookup(&AssetCategory::Mod, Some("modrinth"), Some("mr004999"), None, None, None)
+            .unwrap();
+        assert_eq!(mod_hit.zh_short_name, "测试模组 4999");
+
+        let shader_hit = db
+            .lookup(&AssetCategory::ShaderPack, Some("modrinth"), None, Some("photon-shader"), None, None)
+            .unwrap();
+        assert_eq!(shader_hit.zh_short_name, "光子光影");
+    }
+
+    #[test]
+    fn test_mod_ids_inverted_index_query_plan_and_lookup() {
+        let dir = tempdir().unwrap();
+        let db = TranslationDb::open_at(dir.path().join("translations.db")).unwrap();
+
+        db.upsert_entries_batch(&[
+            TranslationEntry {
+                category: "mod".to_string(),
+                cf_project_id: Some("328085".to_string()),
+                cf_slug: Some("create".to_string()),
+                mr_project_id: Some("LNytGWDc".to_string()),
+                mr_slug: Some("create".to_string()),
+                mod_ids: "create;flywheel".to_string(),
+                raw_name: "Create".to_string(),
+                zh_name: "机械动力 (Create)".to_string(),
+                zh_short_name: "机械动力".to_string(),
+                zh_aliases: String::new(),
+                zh_summary: String::new(),
+                wiki_id: 2973,
+                trust_level: TRUST_VERIFIED,
+                source_tag: "dawnland_seed".to_string(),
+                updated_at: 100,
+            },
+            TranslationEntry {
+                category: "mod".to_string(),
+                cf_project_id: Some("900001".to_string()),
+                cf_slug: Some("legacy-cfpa".to_string()),
+                mr_project_id: None,
+                mr_slug: None,
+                mod_ids: "legacy_cfpa_mod".to_string(),
+                raw_name: "Legacy CFPA".to_string(),
+                zh_name: "Legacy CFPA".to_string(),
+                zh_short_name: "Legacy CFPA".to_string(),
+                zh_aliases: String::new(),
+                zh_summary: String::new(),
+                wiki_id: 0,
+                trust_level: TRUST_AUTHOR_LANG,
+                source_tag: "cfpa_info".to_string(),
+                updated_at: 100,
+            },
+        ])
+        .unwrap();
+
+        let session = db.open_lookup_session().unwrap();
+        let by_primary = session
+            .lookup(&AssetCategory::Mod, None, None, None, Some("Create"), None)
+            .unwrap();
+        assert_eq!(by_primary.zh_short_name, "机械动力");
+
+        let by_secondary = session
+            .lookup(&AssetCategory::Mod, None, None, None, Some("flywheel"), None)
+            .unwrap();
+        assert_eq!(by_secondary.zh_short_name, "机械动力");
+
+        // Verify EXPLAIN QUERY PLAN uses idx_rtmi_lookup without scanning resource_translations
+        let conn = db.connect().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT t.zh_name, t.zh_short_name, t.zh_summary, t.wiki_id, t.trust_level, t.source_tag
+                 FROM resource_translation_mod_ids m
+                 INNER JOIN resource_translations t ON t.id = m.translation_id
+                 WHERE m.category = ?1 AND m.mod_id = ?2
+                 ORDER BY m.trust_level DESC
+                 LIMIT 1",
+            )
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(params!["mod", "flywheel"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            plan.iter().any(|d| d.contains("idx_rtmi_lookup")),
+            "expected idx_rtmi_lookup in query plan: {:?}",
+            plan
+        );
+        assert!(
+            !plan.iter().any(|d| d.contains("SCAN resource_translations")),
+            "unexpected full scan in query plan: {:?}",
+            plan
+        );
+        drop(stmt);
+        drop(conn);
+
+        // Cleanup removes inverted index rows as well
+        assert_eq!(db.cleanup_legacy_cfpa_info().unwrap(), 1);
+        assert!(session
+            .lookup(&AssetCategory::Mod, None, None, None, Some("legacy_cfpa_mod"), None)
+            .is_none());
+    }
+
+    #[test]
+    fn test_lookup_session_batch_performance_on_large_db() {
+        let dir = tempdir().unwrap();
+        let db = TranslationDb::open_at(dir.path().join("translations.db")).unwrap();
+
+        let entries: Vec<TranslationEntry> = (0..5000)
+            .map(|i| TranslationEntry {
+                category: "mod".to_string(),
+                cf_project_id: None,
+                cf_slug: Some(format!("slug-{}", i)),
+                mr_project_id: None,
+                mr_slug: None,
+                mod_ids: format!("mod_id_{};alias_mod_{}", i, i),
+                raw_name: format!("Raw Mod {}", i),
+                zh_name: format!("模组 {} (Raw Mod {})", i, i),
+                zh_short_name: format!("模组 {}", i),
+                zh_aliases: String::new(),
+                zh_summary: String::new(),
+                wiki_id: (i + 1) as u32,
+                trust_level: TRUST_VERIFIED,
+                source_tag: "hmcl_mcmod".to_string(),
+                updated_at: 1000,
+            })
+            .collect();
+        db.upsert_entries_batch(&entries).unwrap();
+
+        let session = db.open_lookup_session().unwrap();
+        for i in (0..3000).step_by(10) {
+            let hit = session
+                .lookup(
+                    &AssetCategory::Mod,
+                    None,
+                    None,
+                    None,
+                    Some(&format!("alias_mod_{}", i)),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(hit.zh_short_name, format!("模组 {}", i));
+        }
     }
 }

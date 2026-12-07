@@ -9,7 +9,7 @@
     </div>
 
     <!-- Body -->
-    <div class="flex-1 overflow-y-auto overflow-x-hidden p-6 flex flex-col gap-4 minimal-scrollbar">
+    <div class="flex-shrink-0 px-6 pt-6 pb-4">
       <div class="flex items-center gap-3">
         <DInput
           v-model="searchQuery"
@@ -26,66 +26,74 @@
           {{ $t('instances.downloadMoreMods', 'Download More Mods') }}
         </DButton>
       </div>
+    </div>
 
-      <div v-if="loading" class="flex justify-center items-center py-12">
-        <div class="w-8 h-8 border-4 border-primary border-t-transparent rounded-full animate-spin"></div>
-      </div>
+    <div v-if="loading" class="flex-1 min-h-0 flex justify-center items-center py-12">
+      <div class="w-8 h-8 border-4 border-primary border-t-transparent rounded-full animate-spin"></div>
+    </div>
       
-      <div v-else-if="filteredMods.length === 0" class="flex flex-col items-center justify-center py-16 text-center text-muted-foreground">
-        <Package class="w-16 h-16 mb-4 opacity-20" />
-        <p class="text-lg font-medium">{{ $t('instances.noLocalMods', 'No mods installed for this instance') }}</p>
-      </div>
+    <div v-else-if="filteredMods.length === 0" class="flex-1 min-h-0 flex flex-col items-center justify-center py-16 text-center text-muted-foreground">
+      <Package class="w-16 h-16 mb-4 opacity-20" />
+      <p class="text-lg font-medium">{{ $t('instances.noLocalMods', 'No mods installed for this instance') }}</p>
+    </div>
       
-      <div v-else class="grid gap-3">
-        <div 
-          v-for="mod in filteredMods" 
+    <div v-else v-bind="containerProps" class="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-6 pb-6 minimal-scrollbar">
+      <div v-bind="wrapperProps">
+        <div
+          v-for="{ data: mod } in virtualMods"
           :key="mod.filename"
-          class="flex items-center gap-4 p-3 rounded-lg border bg-card text-card-foreground shadow-sm transition-all hover:shadow-md"
-          :class="{'opacity-60': !mod.enabled}"
+          class="h-[86px] pb-3"
         >
-          <div class="w-12 h-12 rounded bg-muted flex items-center justify-center overflow-hidden flex-shrink-0 border">
-            <img
-              v-if="mod.iconUrl && !mod.iconError"
-              :src="convertFileSrc(mod.iconUrl)"
-              :alt="mod.name || mod.filename"
-              class="w-full h-full object-cover"
-              @error="mod.iconError = true"
-            />
-            <Puzzle v-else class="w-6 h-6 text-muted-foreground" />
-          </div>
-          
-          <div class="flex-1 min-w-0">
-            <div class="font-medium text-sm truncate" :title="mod.name || mod.filename">{{ mod.name || mod.filename }}</div>
-            <div class="text-xs text-muted-foreground mt-1 flex items-center gap-2">
-              <span v-if="mod.version && !mod.version.includes('${')" class="bg-secondary px-1.5 py-0.5 rounded">{{ mod.version }}</span>
-              <span class="truncate">{{ mod.filename }}</span>
+          <div
+            class="h-full flex items-center gap-4 px-3 rounded-lg border bg-card text-card-foreground shadow-sm transition-all hover:shadow-md"
+            :class="{'opacity-60': !mod.enabled}"
+          >
+            <div class="w-12 h-12 rounded bg-muted flex items-center justify-center overflow-hidden flex-shrink-0 border">
+              <img
+                v-if="mod.iconUrl && !mod.iconError"
+                :src="convertFileSrc(mod.iconUrl)"
+                :alt="mod.name || mod.filename"
+                loading="lazy"
+                decoding="async"
+                class="w-full h-full object-cover"
+                @error="mod.iconError = true"
+              />
+              <Puzzle v-else class="w-6 h-6 text-muted-foreground" />
             </div>
-          </div>
-          
-          <div class="flex items-center gap-2 flex-shrink-0">
-            <DButton 
-              :variant="mod.enabled ? 'outline' : 'secondary'"
-              size="sm"
-              @click="toggleMod(mod)"
-              :disabled="mod.isToggling"
-              class="w-20"
-            >
-              <template v-if="mod.isToggling">
-                <div class="w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin"></div>
-              </template>
-              <template v-else>
-                {{ mod.enabled ? $t('instances.disable', 'Disable') : $t('instances.enable', 'Enable') }}
-              </template>
-            </DButton>
             
-            <DButton 
-              variant="danger" 
-              size="sm" 
-              class="px-2"
-              @click="confirmDelete(mod)"
-            >
-              <Trash2 class="w-4 h-4" />
-            </DButton>
+            <div class="flex-1 min-w-0">
+              <div class="font-medium text-sm truncate" :title="mod.name || mod.filename">{{ mod.name || mod.filename }}</div>
+              <div class="text-xs text-muted-foreground mt-1 flex items-center gap-2">
+                <span v-if="mod.version && !mod.version.includes('${')" class="bg-secondary px-1.5 py-0.5 rounded">{{ mod.version }}</span>
+                <span class="truncate">{{ mod.filename }}</span>
+              </div>
+            </div>
+            
+            <div class="flex items-center gap-2 flex-shrink-0">
+              <DButton 
+                :variant="mod.enabled ? 'outline' : 'secondary'"
+                size="sm"
+                @click="toggleMod(mod)"
+                :disabled="mod.isToggling"
+                class="w-20"
+              >
+                <template v-if="mod.isToggling">
+                  <div class="w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin"></div>
+                </template>
+                <template v-else>
+                  {{ mod.enabled ? $t('instances.disable', 'Disable') : $t('instances.enable', 'Enable') }}
+                </template>
+              </DButton>
+              
+              <DButton 
+                variant="danger" 
+                size="sm" 
+                class="px-2"
+                @click="confirmDelete(mod)"
+              >
+                <Trash2 class="w-4 h-4" />
+              </DButton>
+            </div>
           </div>
         </div>
       </div>
@@ -116,6 +124,7 @@
 
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue';
+import { useVirtualList } from '@vueuse/core';
 import { useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
@@ -160,9 +169,24 @@ const filteredMods = computed(() => {
   if (!searchQuery.value) return mods.value;
   const q = searchQuery.value.toLowerCase();
   return mods.value.filter(mod => 
+    (mod.zhName && mod.zhName.toLowerCase().includes(q)) ||
     (mod.name && mod.name.toLowerCase().includes(q)) || 
     mod.filename.toLowerCase().includes(q)
   );
+});
+
+const {
+  list: virtualMods,
+  containerProps,
+  wrapperProps,
+  scrollTo,
+} = useVirtualList(filteredMods, {
+  itemHeight: 86,
+  overscan: 6,
+});
+
+watch(searchQuery, () => {
+  scrollTo(0);
 });
 
 async function loadMods() {

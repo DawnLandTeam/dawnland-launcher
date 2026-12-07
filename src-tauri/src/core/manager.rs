@@ -2078,13 +2078,15 @@ async fn batch_enrich_local_metadata(queries: Vec<EnrichQuery>) -> Vec<EnrichRes
         return Vec::new();
     }
     tokio::task::spawn_blocking(move || {
-        let db = crate::core::translation::TranslationDb::open_default().ok();
+        let session = crate::core::translation::TranslationDb::open_default()
+            .and_then(|d| d.open_lookup_session())
+            .ok();
         queries
             .into_iter()
             .map(|q| {
-                let hash_map = db
+                let hash_map = session
                     .as_ref()
-                    .and_then(|d| q.sha1.as_deref().and_then(|s| d.get_hash_mapping(s)));
+                    .and_then(|s| q.sha1.as_deref().and_then(|sha| s.get_hash_mapping(sha)));
                 let source = hash_map
                     .as_ref()
                     .map(|h| h.source.clone())
@@ -2102,8 +2104,8 @@ async fn batch_enrich_local_metadata(queries: Vec<EnrichQuery>) -> Vec<EnrichRes
                     .and_then(|h| h.raw_name.clone())
                     .or_else(|| q.raw_name.clone());
 
-                let found = db.as_ref().and_then(|d| {
-                    d.lookup(
+                let found = session.as_ref().and_then(|s| {
+                    s.lookup(
                         &q.category,
                         source.as_deref(),
                         project_id.as_deref(),
@@ -3067,25 +3069,19 @@ pub async fn get_installed_mods(version_id: String, skip_parsing: Option<bool>) 
     };
     let loader_type = instance.loader_type.clone();
 
-    let mut mods = Vec::new();
-    let mut manifest_records: std::collections::HashMap<String, crate::models::instance::AssetRecord> = std::collections::HashMap::new();
-    let instance_dir = base_dir.join("versions").join(&version_id);
-    let manifest = load_sanitized_manifest(&instance_dir).await;
-    for (path_key, record) in manifest.assets {
-        if let Some(filename) = std::path::Path::new(&path_key).file_name() {
-            let base_name = filename.to_string_lossy().to_string().trim_end_matches(".disable").to_string();
-            manifest_records.insert(base_name, record);
-        }
+    let skip = skip_parsing.unwrap_or(false);
+    struct ScannedModEntry {
+        path: std::path::PathBuf,
+        actual_filename: String,
+        enabled: bool,
+        size: u64,
+        cache_key: String,
     }
 
+    let mut scanned = Vec::new();
     let mut entries = tokio::fs::read_dir(&mods_dir)
         .await
         .map_err(|e| format!("Failed to read mods directory: {}", e))?;
-
-    let parser = crate::core::mod_parser::ModParser::new(base_dir);
-    let mut cache_entries = parser.load_all_cache();
-    let mut queries = Vec::new();
-    let mut manifest_zhs = Vec::new();
 
     while let Some(entry) = entries
         .next_entry()
@@ -3124,22 +3120,151 @@ pub async fn get_installed_mods(version_id: String, skip_parsing: Option<bool>) 
             mtime,
             &loader_type,
         );
+        scanned.push(ScannedModEntry {
+            path,
+            actual_filename,
+            enabled,
+            size: metadata.len(),
+            cache_key,
+        });
+    }
 
-        let (meta, icon_url) = resolve_mod_metadata(
-            &path,
-            &cache_key,
-            &mut cache_entries,
-            &parser,
-            skip_parsing.unwrap_or(false),
-            Some(loader_type.clone()),
-        )
-        .await;
+    if scanned.is_empty() {
+        tracing::debug!("Found 0 mods for instance {}", version_id);
+        return Ok(Vec::new());
+    }
 
-        let rec_opt = manifest_records.get(&actual_filename);
+    let mut manifest_records: std::collections::HashMap<String, crate::models::instance::AssetRecord> =
+        std::collections::HashMap::new();
+    let instance_dir = base_dir.join("versions").join(&version_id);
+    let manifest = load_sanitized_manifest(&instance_dir).await;
+    for (path_key, record) in manifest.assets {
+        if let Some(filename) = std::path::Path::new(&path_key).file_name() {
+            let base_name = filename
+                .to_string_lossy()
+                .to_string()
+                .trim_end_matches(".disable")
+                .to_string();
+            manifest_records.insert(base_name, record);
+        }
+    }
+
+    let parser = crate::core::mod_parser::ModParser::new(base_dir);
+    let keys_to_load: Vec<String> = scanned.iter().map(|s| s.cache_key.clone()).collect();
+    let parser_for_load = parser.clone();
+    let mut cache_entries = tokio::task::spawn_blocking(move || {
+        parser_for_load.load_cache_entries_for_keys(&keys_to_load)
+    })
+    .await
+    .unwrap_or_default();
+
+    let mut resolved_metas: Vec<Option<crate::core::mod_parser::ModMetadata>> =
+        vec![None; scanned.len()];
+    let mut resolved_icons: Vec<Option<String>> = vec![None; scanned.len()];
+    let mut parse_jobs = Vec::new();
+
+    for (idx, item) in scanned.iter().enumerate() {
+        let cached_opt = cache_entries.get(&item.cache_key).cloned();
+        if let Some(ref m) = cached_opt {
+            let icon_url = get_mod_icon_url(m, &parser, &item.cache_key).await;
+            if !m.has_icon || icon_url.is_some() || skip {
+                resolved_metas[idx] = Some(m.clone());
+                resolved_icons[idx] = icon_url;
+                continue;
+            }
+            tracing::debug!(
+                "Cached icon missing on disk for {}, re-parsing archive to repair",
+                item.cache_key
+            );
+        }
+        if skip {
+            resolved_metas[idx] = Some(crate::core::mod_parser::ModMetadata::default());
+            continue;
+        }
+        let had_cached_details = cached_opt.as_ref().is_some_and(|m| !m.is_empty());
+        parse_jobs.push((
+            idx,
+            item.path.clone(),
+            item.cache_key.clone(),
+            had_cached_details,
+        ));
+    }
+
+    if !parse_jobs.is_empty() {
+        use futures_util::StreamExt;
+
+        let parsed_results: Vec<(usize, String, Option<crate::core::mod_parser::ModMetadata>)> =
+            futures_util::stream::iter(parse_jobs.into_iter().map(
+                |(idx, path_clone, key_clone, had_cached_details)| {
+                    let parser_clone = parser.clone();
+                    let loader_clone = loader_type.clone();
+                    async move {
+                        let parsed_opt = tokio::task::spawn_blocking(move || {
+                            let parsed = parser_clone.try_parse_mod(
+                                &path_clone,
+                                &key_clone,
+                                Some(loader_clone.as_str()),
+                            )?;
+                            if had_cached_details && parsed.is_empty() {
+                                return None;
+                            }
+                            Some(parsed)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        (idx, parsed_opt)
+                    }
+                },
+            ))
+            .buffer_unordered(4)
+            .map(|(idx, parsed_opt)| {
+                let key = scanned[idx].cache_key.clone();
+                (idx, key, parsed_opt)
+            })
+            .collect()
+            .await;
+
+        let mut newly_parsed_for_cache = Vec::new();
+        for (idx, key, parsed_opt) in parsed_results {
+            let final_meta = match parsed_opt {
+                Some(parsed) => {
+                    newly_parsed_for_cache.push((key.clone(), parsed.clone()));
+                    cache_entries.insert(key.clone(), parsed.clone());
+                    parsed
+                }
+                None => cache_entries.remove(&key).unwrap_or_default(),
+            };
+            resolved_icons[idx] = get_mod_icon_url(&final_meta, &parser, &key).await;
+            resolved_metas[idx] = Some(final_meta);
+        }
+
+        if !newly_parsed_for_cache.is_empty() {
+            let parser_for_save = parser.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                parser_for_save.set_cache_entries_batch(&newly_parsed_for_cache);
+            })
+            .await;
+        }
+    }
+
+    let mut mods = Vec::with_capacity(scanned.len());
+    let mut queries = Vec::with_capacity(scanned.len());
+    let mut manifest_zhs = Vec::with_capacity(scanned.len());
+
+    for (idx, item) in scanned.into_iter().enumerate() {
+        let meta = resolved_metas[idx].take().unwrap_or_default();
+        let icon_url = resolved_icons[idx].take();
+
+        let rec_opt = manifest_records.get(&item.actual_filename);
         let is_managed = rec_opt.map(|r| r.managed_by_modpack).unwrap_or(false);
         let original_filename = rec_opt
             .and_then(|r| r.original_filename.clone())
-            .or_else(|| Some(crate::core::resource_naming::strip_known_zh_prefixes(&actual_filename)));
+            .or_else(|| {
+                Some(crate::core::resource_naming::strip_known_zh_prefixes(
+                    &item.actual_filename,
+                ))
+            });
         let manifest_zh = rec_opt.and_then(|r| r.display_name_zh.clone());
 
         queries.push(EnrichQuery {
@@ -3154,9 +3279,9 @@ pub async fn get_installed_mods(version_id: String, skip_parsing: Option<bool>) 
         manifest_zhs.push(manifest_zh);
 
         mods.push(LocalModItem {
-            filename: actual_filename,
-            enabled,
-            size: metadata.len(),
+            filename: item.actual_filename,
+            enabled: item.enabled,
+            size: item.size,
             mod_id: meta.mod_id,
             name: meta.name,
             version: meta.version,
