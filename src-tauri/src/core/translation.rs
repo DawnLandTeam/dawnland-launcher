@@ -183,7 +183,7 @@ impl TranslationDb {
     }
 
     fn init_schema(&self) -> Result<(), String> {
-        let conn = self.connect()?;
+        let mut conn = self.connect()?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS resource_translations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -241,14 +241,13 @@ impl TranslationDb {
             );",
         )
         .map_err(|e| format!("Failed to initialize translations.db schema: {}", e))?;
-        backfill_mod_ids_index_once(&conn)?;
+        backfill_mod_ids_index_once(&mut conn)?;
         Ok(())
     }
 
     fn init_and_seed_once(&self) -> Result<(), String> {
         if SEED_INITIALIZED.get().is_none() || !self.db_path.exists() {
             self.init_schema()?;
-            self.cleanup_legacy_cfpa_info_once()?;
             self.seed_builtin_consensus()?;
             let _ = SEED_INITIALIZED.set(());
         }
@@ -277,20 +276,7 @@ impl TranslationDb {
     pub fn cleanup_legacy_cfpa_info(&self) -> Result<usize, String> {
         let mut conn = self.connect()?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        tx.execute(
-            "DELETE FROM resource_translation_mod_ids
-             WHERE translation_id IN (
-                 SELECT id FROM resource_translations WHERE source_tag = 'cfpa_info' AND trust_level = ?1
-             )",
-            params![TRUST_AUTHOR_LANG as i64],
-        )
-        .map_err(|e| format!("Failed to clean up legacy cfpa_info index rows: {}", e))?;
-        let deleted = tx
-            .execute(
-                "DELETE FROM resource_translations WHERE source_tag = 'cfpa_info' AND trust_level = ?1",
-                params![TRUST_AUTHOR_LANG as i64],
-            )
-            .map_err(|e| format!("Failed to clean up legacy cfpa_info rows: {}", e))?;
+        let deleted = cleanup_legacy_cfpa_info_in_tx(&tx)?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(deleted)
     }
@@ -309,124 +295,68 @@ impl TranslationDb {
         }
         let mut conn = self.connect()?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        let now = now_unix_secs();
+        upsert_entries_in_tx(&tx, entries)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
 
-        for item in entries {
-            let cat = item.category.trim().to_ascii_lowercase();
-            let zh_name = item.zh_name.trim();
-            if cat.is_empty() || zh_name.is_empty() {
-                continue;
-            }
-            let short = if item.zh_short_name.trim().is_empty() {
-                extract_short_zh_name(zh_name)
-            } else {
-                item.zh_short_name.trim().to_string()
-            };
-            let cf_pid = item.cf_project_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
-            let cf_slug = item.cf_slug.as_deref().map(str::trim).filter(|s| !s.is_empty());
-            let mr_pid = item.mr_project_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
-            let mr_slug = item.mr_slug.as_deref().map(str::trim).filter(|s| !s.is_empty());
-            let raw_name = item.raw_name.trim();
-            let updated_at = if item.updated_at > 0 { item.updated_at } else { now };
+    /// Atomically clean up any legacy `cfpa_info` placeholder rows, upsert all synced entries,
+    /// and update snapshot metadata within a single transaction.
+    pub fn apply_synced_snapshot(
+        &self,
+        entries: &[TranslationEntry],
+        version: &str,
+        md5: &str,
+        updated_at: i64,
+    ) -> Result<TranslationDbStats, String> {
+        let mut conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
 
-            let existing = find_existing_row(&tx, &cat, cf_pid, cf_slug, mr_pid, mr_slug, raw_name)?;
-            match existing {
-                Some((row_id, existing_trust)) => {
-                    if item.trust_level < existing_trust {
-                        continue;
-                    }
-                    let mut update_stmt = tx
-                        .prepare_cached(
-                            "UPDATE resource_translations SET
-                                cf_project_id = COALESCE(?1, cf_project_id),
-                                cf_slug = COALESCE(?2, cf_slug),
-                                mr_project_id = COALESCE(?3, mr_project_id),
-                                mr_slug = COALESCE(?4, mr_slug),
-                                mod_ids = CASE WHEN ?5 != '' THEN ?5 ELSE mod_ids END,
-                                raw_name = CASE WHEN ?6 != '' THEN ?6 ELSE raw_name END,
-                                zh_name = ?7,
-                                zh_short_name = ?8,
-                                zh_aliases = CASE WHEN ?9 != '' THEN ?9 ELSE zh_aliases END,
-                                zh_summary = CASE WHEN ?10 != '' THEN ?10 ELSE zh_summary END,
-                                wiki_id = CASE WHEN ?11 > 0 THEN ?11 ELSE wiki_id END,
-                                trust_level = ?12,
-                                source_tag = ?13,
-                                updated_at = ?14
-                             WHERE id = ?15",
-                        )
-                        .map_err(|e| e.to_string())?;
-                    update_stmt
-                        .execute(params![
-                            cf_pid,
-                            cf_slug,
-                            mr_pid,
-                            mr_slug,
-                            item.mod_ids.trim(),
-                            raw_name,
-                            zh_name,
-                            short,
-                            item.zh_aliases.trim(),
-                            item.zh_summary.trim(),
-                            item.wiki_id as i64,
-                            item.trust_level as i64,
-                            item.source_tag.trim(),
-                            updated_at,
-                            row_id
-                        ])
-                        .map_err(|e| e.to_string())?;
-                    sync_mod_ids_index(
-                        &tx,
-                        row_id,
-                        &cat,
-                        item.mod_ids.trim(),
-                        item.trust_level,
-                        true,
-                    )?;
-                }
-                None => {
-                    let mut insert_stmt = tx
-                        .prepare_cached(
-                            "INSERT INTO resource_translations (
-                                category, cf_project_id, cf_slug, mr_project_id, mr_slug,
-                                mod_ids, raw_name, zh_name, zh_short_name, zh_aliases,
-                                zh_summary, wiki_id, trust_level, source_tag, updated_at
-                            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-                        )
-                        .map_err(|e| e.to_string())?;
-                    insert_stmt
-                        .execute(params![
-                            cat,
-                            cf_pid,
-                            cf_slug,
-                            mr_pid,
-                            mr_slug,
-                            item.mod_ids.trim(),
-                            raw_name,
-                            zh_name,
-                            short,
-                            item.zh_aliases.trim(),
-                            item.zh_summary.trim(),
-                            item.wiki_id as i64,
-                            item.trust_level as i64,
-                            item.source_tag.trim(),
-                            updated_at
-                        ])
-                        .map_err(|e| e.to_string())?;
-                    let new_id = tx.last_insert_rowid();
-                    sync_mod_ids_index(
-                        &tx,
-                        new_id,
-                        &cat,
-                        item.mod_ids.trim(),
-                        item.trust_level,
-                        false,
-                    )?;
-                }
+        let cleanup_done: bool = tx
+            .query_row(
+                "SELECT value FROM translation_meta WHERE key = 'cleanup_cfpa_info_v1'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        if !cleanup_done {
+            let deleted = cleanup_legacy_cfpa_info_in_tx(&tx)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO translation_meta (key, value) VALUES ('cleanup_cfpa_info_v1', '1')",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+            if deleted > 0 {
+                tracing::info!(
+                    target: "dawnland_launcher_lib::translation",
+                    deleted = deleted,
+                    "Cleaned up legacy cfpa_info placeholder translation rows during snapshot sync"
+                );
             }
         }
 
+        upsert_entries_in_tx(&tx, entries)?;
+
+        let mut meta_stmt = tx
+            .prepare_cached("INSERT OR REPLACE INTO translation_meta (key, value) VALUES (?1, ?2)")
+            .map_err(|e| e.to_string())?;
+        meta_stmt
+            .execute(params!["snapshot_version", version])
+            .map_err(|e| e.to_string())?;
+        meta_stmt
+            .execute(params!["snapshot_md5", md5])
+            .map_err(|e| e.to_string())?;
+        let updated_str = updated_at.to_string();
+        meta_stmt
+            .execute(params!["last_sync_at", updated_str])
+            .map_err(|e| e.to_string())?;
+        drop(meta_stmt);
+
         tx.commit().map_err(|e| e.to_string())?;
-        Ok(())
+        self.get_stats()
     }
 
     pub fn lookup(
@@ -921,7 +851,143 @@ fn sync_mod_ids_index(
     Ok(())
 }
 
-fn backfill_mod_ids_index_once(conn: &Connection) -> Result<(), String> {
+fn cleanup_legacy_cfpa_info_in_tx(tx: &Connection) -> Result<usize, String> {
+    tx.execute(
+        "DELETE FROM resource_translation_mod_ids
+         WHERE translation_id IN (
+             SELECT id FROM resource_translations WHERE source_tag = 'cfpa_info' AND trust_level = ?1
+         )",
+        params![TRUST_AUTHOR_LANG as i64],
+    )
+    .map_err(|e| format!("Failed to clean up legacy cfpa_info index rows: {}", e))?;
+    let deleted = tx
+        .execute(
+            "DELETE FROM resource_translations WHERE source_tag = 'cfpa_info' AND trust_level = ?1",
+            params![TRUST_AUTHOR_LANG as i64],
+        )
+        .map_err(|e| format!("Failed to clean up legacy cfpa_info rows: {}", e))?;
+    Ok(deleted)
+}
+
+fn upsert_entries_in_tx(tx: &Connection, entries: &[TranslationEntry]) -> Result<(), String> {
+    let now = now_unix_secs();
+    for item in entries {
+        let cat = item.category.trim().to_ascii_lowercase();
+        let zh_name = item.zh_name.trim();
+        if cat.is_empty() || zh_name.is_empty() {
+            continue;
+        }
+        let short = if item.zh_short_name.trim().is_empty() {
+            extract_short_zh_name(zh_name)
+        } else {
+            item.zh_short_name.trim().to_string()
+        };
+        let cf_pid = item.cf_project_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let cf_slug = item.cf_slug.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let mr_pid = item.mr_project_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let mr_slug = item.mr_slug.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let raw_name = item.raw_name.trim();
+        let updated_at = if item.updated_at > 0 { item.updated_at } else { now };
+
+        let existing = find_existing_row(tx, &cat, cf_pid, cf_slug, mr_pid, mr_slug, raw_name)?;
+        match existing {
+            Some((row_id, existing_trust)) => {
+                if item.trust_level < existing_trust {
+                    continue;
+                }
+                let mut update_stmt = tx
+                    .prepare_cached(
+                        "UPDATE resource_translations SET
+                            cf_project_id = COALESCE(?1, cf_project_id),
+                            cf_slug = COALESCE(?2, cf_slug),
+                            mr_project_id = COALESCE(?3, mr_project_id),
+                            mr_slug = COALESCE(?4, mr_slug),
+                            mod_ids = CASE WHEN ?5 != '' THEN ?5 ELSE mod_ids END,
+                            raw_name = CASE WHEN ?6 != '' THEN ?6 ELSE raw_name END,
+                            zh_name = ?7,
+                            zh_short_name = ?8,
+                            zh_aliases = CASE WHEN ?9 != '' THEN ?9 ELSE zh_aliases END,
+                            zh_summary = CASE WHEN ?10 != '' THEN ?10 ELSE zh_summary END,
+                            wiki_id = CASE WHEN ?11 > 0 THEN ?11 ELSE wiki_id END,
+                            trust_level = ?12,
+                            source_tag = ?13,
+                            updated_at = ?14
+                         WHERE id = ?15",
+                    )
+                    .map_err(|e| e.to_string())?;
+                update_stmt
+                    .execute(params![
+                        cf_pid,
+                        cf_slug,
+                        mr_pid,
+                        mr_slug,
+                        item.mod_ids.trim(),
+                        raw_name,
+                        zh_name,
+                        short,
+                        item.zh_aliases.trim(),
+                        item.zh_summary.trim(),
+                        item.wiki_id as i64,
+                        item.trust_level as i64,
+                        item.source_tag.trim(),
+                        updated_at,
+                        row_id
+                    ])
+                    .map_err(|e| e.to_string())?;
+                sync_mod_ids_index(
+                    tx,
+                    row_id,
+                    &cat,
+                    item.mod_ids.trim(),
+                    item.trust_level,
+                    true,
+                )?;
+            }
+            None => {
+                let mut insert_stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO resource_translations (
+                            category, cf_project_id, cf_slug, mr_project_id, mr_slug,
+                            mod_ids, raw_name, zh_name, zh_short_name, zh_aliases,
+                            zh_summary, wiki_id, trust_level, source_tag, updated_at
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    )
+                    .map_err(|e| e.to_string())?;
+                insert_stmt
+                    .execute(params![
+                        cat,
+                        cf_pid,
+                        cf_slug,
+                        mr_pid,
+                        mr_slug,
+                        item.mod_ids.trim(),
+                        raw_name,
+                        zh_name,
+                        short,
+                        item.zh_aliases.trim(),
+                        item.zh_summary.trim(),
+                        item.wiki_id as i64,
+                        item.trust_level as i64,
+                        item.source_tag.trim(),
+                        updated_at
+                    ])
+                    .map_err(|e| e.to_string())?;
+                let new_id = tx.last_insert_rowid();
+                sync_mod_ids_index(
+                    tx,
+                    new_id,
+                    &cat,
+                    item.mod_ids.trim(),
+                    item.trust_level,
+                    false,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn backfill_mod_ids_index_once(conn: &mut Connection) -> Result<(), String> {
     let already_done: bool = conn
         .query_row(
             "SELECT value FROM translation_meta WHERE key = 'mod_ids_index_v1'",
@@ -934,43 +1000,49 @@ fn backfill_mod_ids_index_once(conn: &Connection) -> Result<(), String> {
         return Ok(());
     }
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, category, mod_ids, trust_level FROM resource_translations WHERE mod_ids != ''",
-        )
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    let rows: Vec<(i64, String, String, u8)> = stmt
-        .query_map([], |row| {
-            let trust: i64 = row.get(3)?;
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, trust as u8))
-        })
-        .map_err(|e| e.to_string())?
-        .filter_map(Result::ok)
-        .collect();
-    drop(stmt);
 
-    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
-    let res = (|| -> Result<(), String> {
-        for (id, cat, mod_ids, trust) in rows {
-            sync_mod_ids_index(conn, id, &cat, &mod_ids, trust, false)?;
-        }
-        conn.execute(
-            "INSERT OR REPLACE INTO translation_meta (key, value) VALUES ('mod_ids_index_v1', '1')",
+    let done_in_tx: bool = tx
+        .query_row(
+            "SELECT value FROM translation_meta WHERE key = 'mod_ids_index_v1'",
             [],
+            |row| row.get::<_, String>(0),
         )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-    match res {
-        Ok(()) => {
-            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(e)
-        }
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    if done_in_tx {
+        return Ok(());
     }
+
+    let rows: Vec<(i64, String, String, u8)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, category, mod_ids, trust_level FROM resource_translations WHERE mod_ids != ''",
+            )
+            .map_err(|e| e.to_string())?;
+        let collected = stmt
+            .query_map([], |row| {
+                let trust: i64 = row.get(3)?;
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, trust as u8))
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        collected
+    };
+
+    for (id, cat, mod_ids, trust) in rows {
+        sync_mod_ids_index(&tx, id, &cat, &mod_ids, trust, false)?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO translation_meta (key, value) VALUES ('mod_ids_index_v1', '1')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn find_existing_row(
@@ -1166,12 +1238,12 @@ pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<
         .await
         .map_err(|e| format!("Invalid translation meta JSON: {}", e))?;
 
-    let (local_version, local_md5) = tokio::task::spawn_blocking(|| {
+    let (local_version, local_md5, needs_cfpa_cleanup) = tokio::task::spawn_blocking(|| {
         let db = TranslationDb::open_default()?;
-        db.cleanup_legacy_cfpa_info_once()?;
         Ok::<_, String>((
             db.get_meta("snapshot_version").unwrap_or_default(),
             db.get_meta("snapshot_md5").unwrap_or_default(),
+            db.get_meta("cleanup_cfpa_info_v1").as_deref() != Some("1"),
         ))
     })
     .await
@@ -1186,8 +1258,9 @@ pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<
         .to_ascii_lowercase();
     let force = force_full.unwrap_or(false);
 
-    // If not forced, skip download when MD5 matches (or version matches if MD5 is absent)
+    // If not forced and legacy cfpa_info cleanup isn't pending, skip download when MD5/version matches
     if !force
+        && !needs_cfpa_cleanup
         && ((!target_md5.is_empty() && !local_md5.is_empty() && local_md5 == target_md5)
             || (target_md5.is_empty()
                 && !target_version.is_empty()
@@ -1221,7 +1294,7 @@ pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<
         candidates.push(fallback_backend_url);
     }
 
-    let mut downloaded_bytes: Option<Vec<u8>> = None;
+    let mut downloaded_payload: Option<(Vec<u8>, String)> = None;
     let mut last_error = String::new();
 
     for candidate_url in candidates {
@@ -1239,10 +1312,21 @@ pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<
         match req.timeout(std::time::Duration::from_secs(60)).send().await {
             Ok(resp) if resp.status().is_success() => {
                 match resp.bytes().await {
-                    Ok(b) => {
-                        downloaded_bytes = Some(b.to_vec());
-                        break;
-                    }
+                    Ok(b) => match verify_downloaded_md5(&b, &target_md5) {
+                        Ok(verified_md5) => {
+                            downloaded_payload = Some((b.to_vec(), verified_md5));
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                target: "dawnland_launcher_lib::translation",
+                                url = %candidate_url,
+                                error = %e,
+                                "Discarding downloaded consensus dictionary due to MD5 mismatch"
+                            );
+                            last_error = format!("{} failed checksum: {}", candidate_url, e);
+                        }
+                    },
                     Err(e) => {
                         last_error = format!("Failed to read bytes from {}: {}", candidate_url, e);
                     }
@@ -1257,22 +1341,13 @@ pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<
         }
     }
 
-    let bytes = downloaded_bytes
-        .ok_or_else(|| format!("Failed to download translation package from all candidate sources: {}", last_error))?;
+    let (bytes, verified_md5) = downloaded_payload
+        .ok_or_else(|| format!("Failed to download valid translation package from all candidate sources: {}", last_error))?;
 
-    let (entries, computed_md5) = tokio::task::spawn_blocking(move || {
-        let digest = format!("{:x}", md5::compute(&bytes));
-        let entries = decode_snapshot_bytes(&bytes)?;
-        Ok::<_, String>((entries, digest))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let entries = tokio::task::spawn_blocking(move || decode_snapshot_bytes(&bytes))
+        .await
+        .map_err(|e| e.to_string())??;
 
-    let md5_to_save = if !target_md5.is_empty() {
-        target_md5
-    } else {
-        computed_md5
-    };
     let version_to_save = if !target_version.is_empty() && !target_version.starts_with("v-1794") && target_version != "latest" {
         target_version
     } else {
@@ -1282,14 +1357,19 @@ pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<
 
     tokio::task::spawn_blocking(move || {
         let db = TranslationDb::open_default()?;
-        db.upsert_entries_batch(&entries)?;
-        db.set_meta("snapshot_version", &version_to_save)?;
-        db.set_meta("snapshot_md5", &md5_to_save)?;
-        db.set_meta("last_sync_at", &updated_to_save.to_string())?;
-        db.get_stats()
+        db.apply_synced_snapshot(&entries, &version_to_save, &verified_md5, updated_to_save)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+fn verify_downloaded_md5(bytes: &[u8], expected_md5: &str) -> Result<String, String> {
+    let actual = format!("{:x}", md5::compute(bytes));
+    let expected = expected_md5.trim().to_ascii_lowercase();
+    if !expected.is_empty() && actual != expected {
+        return Err(format!("MD5 mismatch: expected {}, got {}", expected, actual));
+    }
+    Ok(actual)
 }
 
 fn decode_snapshot_bytes(bytes: &[u8]) -> Result<Vec<TranslationEntry>, String> {
@@ -2058,5 +2138,164 @@ mod tests {
                 .unwrap();
             assert_eq!(hit.zh_short_name, format!("模组 {}", i));
         }
+    }
+
+    #[test]
+    fn test_verify_downloaded_md5() {
+        let payload = b"[{\"category\":\"mod\",\"zhName\":\"Test\"}]";
+        let expected = format!("{:x}", md5::compute(payload));
+
+        assert_eq!(verify_downloaded_md5(payload, "").unwrap(), expected);
+        assert_eq!(
+            verify_downloaded_md5(payload, &expected.to_ascii_uppercase()).unwrap(),
+            expected
+        );
+        let err = verify_downloaded_md5(payload, "00000000000000000000000000000000").unwrap_err();
+        assert!(err.contains("MD5 mismatch"));
+    }
+
+    #[test]
+    fn test_apply_synced_snapshot_atomic_cleanup_and_meta() {
+        let dir = tempdir().unwrap();
+        let db = TranslationDb::open_at(dir.path().join("translations.db")).unwrap();
+
+        // Seed legacy cfpa_info, local jar translation, and user override
+        db.upsert_entries_batch(&[
+            TranslationEntry {
+                category: "mod".to_string(),
+                cf_project_id: Some("305840".to_string()),
+                cf_slug: Some("absent-by-design".to_string()),
+                mr_project_id: None,
+                mr_slug: None,
+                mod_ids: "absent_by_design".to_string(),
+                raw_name: "Absent by Design".to_string(),
+                zh_name: "Absent by Design".to_string(),
+                zh_short_name: "Absent by Design".to_string(),
+                zh_aliases: String::new(),
+                zh_summary: String::new(),
+                wiki_id: 0,
+                trust_level: TRUST_AUTHOR_LANG,
+                source_tag: "cfpa_info".to_string(),
+                updated_at: 100,
+            },
+            TranslationEntry {
+                category: "mod".to_string(),
+                cf_project_id: None,
+                cf_slug: Some("local-jar".to_string()),
+                mr_project_id: None,
+                mr_slug: None,
+                mod_ids: "local_jar".to_string(),
+                raw_name: "Local Jar".to_string(),
+                zh_name: "本地模组".to_string(),
+                zh_short_name: "本地模组".to_string(),
+                zh_aliases: String::new(),
+                zh_summary: String::new(),
+                wiki_id: 0,
+                trust_level: TRUST_AUTHOR_LANG,
+                source_tag: "jar_zh_cn".to_string(),
+                updated_at: 100,
+            },
+            TranslationEntry {
+                category: "mod".to_string(),
+                cf_project_id: Some("123".to_string()),
+                cf_slug: Some("user-mod".to_string()),
+                mr_project_id: None,
+                mr_slug: None,
+                mod_ids: String::new(),
+                raw_name: "User Mod".to_string(),
+                zh_name: "用户自定义".to_string(),
+                zh_short_name: "用户自定义".to_string(),
+                zh_aliases: String::new(),
+                zh_summary: String::new(),
+                wiki_id: 0,
+                trust_level: TRUST_USER,
+                source_tag: "user".to_string(),
+                updated_at: 100,
+            },
+        ])
+        .unwrap();
+
+        let synced = vec![TranslationEntry {
+            category: "mod".to_string(),
+            cf_project_id: Some("328085".to_string()),
+            cf_slug: Some("create".to_string()),
+            mr_project_id: Some("LNytGWDc".to_string()),
+            mr_slug: Some("create".to_string()),
+            mod_ids: "create;flywheel".to_string(),
+            raw_name: "Create".to_string(),
+            zh_name: "机械动力 (Create)".to_string(),
+            zh_short_name: "机械动力".to_string(),
+            zh_aliases: String::new(),
+            zh_summary: String::new(),
+            wiki_id: 2973,
+            trust_level: TRUST_VERIFIED,
+            source_tag: "dawnland_seed".to_string(),
+            updated_at: 200,
+        }];
+
+        let stats = db
+            .apply_synced_snapshot(&synced, "v2026.12.07", "deadbeefmd5", 1700000200)
+            .unwrap();
+        assert_eq!(stats.snapshot_version, "v2026.12.07");
+        assert_eq!(stats.last_sync_at, 1700000200);
+        assert_eq!(db.get_meta("snapshot_md5").as_deref(), Some("deadbeefmd5"));
+        assert_eq!(db.get_meta("cleanup_cfpa_info_v1").as_deref(), Some("1"));
+
+        // Legacy cfpa_info row is gone; jar_zh_cn, user, and new create row are present
+        assert!(db
+            .lookup(&AssetCategory::Mod, None, None, None, Some("absent_by_design"), None)
+            .is_none());
+        assert_eq!(
+            db.lookup(&AssetCategory::Mod, None, None, None, Some("local_jar"), None)
+                .unwrap()
+                .zh_short_name,
+            "本地模组"
+        );
+        assert_eq!(
+            db.lookup(&AssetCategory::Mod, Some("curseforge"), Some("123"), None, None, None)
+                .unwrap()
+                .zh_short_name,
+            "用户自定义"
+        );
+        assert_eq!(
+            db.lookup(&AssetCategory::Mod, None, None, None, Some("flywheel"), None)
+                .unwrap()
+                .zh_short_name,
+            "机械动力"
+        );
+    }
+
+    #[test]
+    fn test_backfill_mod_ids_index_once_transactional() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("translations.db");
+        let db = TranslationDb::open_at(db_path.clone()).unwrap();
+
+        // Simulate a legacy DB row inserted before resource_translation_mod_ids existed
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "INSERT INTO resource_translations (
+                    category, cf_project_id, cf_slug, mr_project_id, mr_slug,
+                    mod_ids, raw_name, zh_name, zh_short_name, zh_aliases,
+                    zh_summary, wiki_id, trust_level, source_tag, updated_at
+                ) VALUES ('mod', NULL, 'legacy-mod', NULL, NULL, 'legacy_a;Legacy_B', 'Legacy Mod', '旧版模组', '旧版模组', '', '', 1, ?1, 'consensus', 100)",
+                params![TRUST_VERIFIED as i64],
+            )
+            .unwrap();
+            conn.execute("DELETE FROM translation_meta WHERE key = 'mod_ids_index_v1'", [])
+                .unwrap();
+        }
+
+        // Re-opening runs backfill_mod_ids_index_once atomically inside an immediate transaction
+        let reopened = TranslationDb::open_at(db_path).unwrap();
+        assert_eq!(reopened.get_meta("mod_ids_index_v1").as_deref(), Some("1"));
+        assert_eq!(
+            reopened
+                .lookup(&AssetCategory::Mod, None, None, None, Some("legacy_b"), None)
+                .unwrap()
+                .zh_short_name,
+            "旧版模组"
+        );
     }
 }

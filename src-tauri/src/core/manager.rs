@@ -3233,7 +3233,7 @@ pub async fn get_installed_mods(version_id: String, skip_parsing: Option<bool>) 
                     cache_entries.insert(key.clone(), parsed.clone());
                     parsed
                 }
-                None => cache_entries.remove(&key).unwrap_or_default(),
+                None => cache_entries.get(&key).cloned().unwrap_or_default(),
             };
             resolved_icons[idx] = get_mod_icon_url(&final_meta, &parser, &key).await;
             resolved_metas[idx] = Some(final_meta);
