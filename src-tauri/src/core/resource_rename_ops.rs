@@ -192,13 +192,13 @@ async fn lookup_projects_batch(
         .collect();
 
     tokio::task::spawn_blocking(move || {
-        let Ok(db) = TranslationDb::open_default() else {
+        let Ok(session) = TranslationDb::open_default().and_then(|db| db.open_lookup_session()) else {
             return vec![None; queries.len()];
         };
         queries
             .iter()
             .map(|(source, pid, slug, title)| {
-                db.lookup(
+                session.lookup(
                     &category,
                     Some(source.as_str()),
                     Some(pid.as_str()),
@@ -588,9 +588,9 @@ pub async fn resolve_instance_translations(
     let sha1s: Vec<String> = work_items.iter().map(|w| w.sha1.clone()).collect();
     let cached_hash_map = tokio::task::spawn_blocking(move || {
         let mut map = HashMap::new();
-        if let Ok(db) = TranslationDb::open_default() {
+        if let Ok(session) = TranslationDb::open_default().and_then(|db| db.open_lookup_session()) {
             for s in sha1s {
-                if let Some(m) = db.get_hash_mapping(&s) {
+                if let Some(m) = session.get_hash_mapping(&s) {
                     map.insert(s, m);
                 }
             }
@@ -848,13 +848,13 @@ pub async fn resolve_instance_translations(
         .collect();
 
     let mut local_results = tokio::task::spawn_blocking(move || {
-        let Ok(db) = TranslationDb::open_default() else {
+        let Ok(session) = TranslationDb::open_default().and_then(|db| db.open_lookup_session()) else {
             return vec![None; lookup_inputs.len()];
         };
         lookup_inputs
             .iter()
             .map(|(cat, src, pid, slug, mid, rname)| {
-                db.lookup(
+                session.lookup(
                     cat,
                     src.as_deref(),
                     pid.as_deref(),
@@ -1045,7 +1045,8 @@ pub async fn build_rename_plan_for_instance(
         }
     }
 
-    let mut plan = Vec::new();
+    let lookup_session = db.open_lookup_session().ok();
+    let mut plan = Vec::with_capacity(scanned.len());
     for file in scanned {
         if let Some(filter) = categories_filter {
             if !filter.contains(&file.category) {
@@ -1115,7 +1116,7 @@ pub async fn build_rename_plan_for_instance(
 
         let hash_mapping = record_opt
             .and_then(|r| r.hash_sha1.as_deref())
-            .and_then(|sha| db.get_hash_mapping(sha));
+            .and_then(|sha| lookup_session.as_ref().and_then(|s| s.get_hash_mapping(sha)));
 
         let cache_key = build_mod_cache_key(&file.base_filename, file.size, file.mtime, &loader);
         let mod_meta = mod_cache.get(&cache_key);
@@ -1144,14 +1145,16 @@ pub async fn build_rename_plan_for_instance(
             .and_then(|h| h.raw_name.as_deref())
             .or_else(|| mod_meta.and_then(|m| m.name.as_deref()));
 
-        let lookup = db.lookup(
-            &file.category,
-            source_str,
-            pid_str,
-            slug_str,
-            mod_id_str,
-            raw_name_str,
-        );
+        let lookup = lookup_session.as_ref().and_then(|s| {
+            s.lookup(
+                &file.category,
+                source_str,
+                pid_str,
+                slug_str,
+                mod_id_str,
+                raw_name_str,
+            )
+        });
 
         let zh_full = lookup
             .as_ref()

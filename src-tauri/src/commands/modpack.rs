@@ -318,12 +318,14 @@ impl ExecutableTask for InstallModpackTask {
 
                         let specs_for_db = lookup_specs.clone();
                         let zh_lookups = tokio::task::spawn_blocking(move || {
-                            let db = crate::core::translation::TranslationDb::open_default().ok();
+                            let session = crate::core::translation::TranslationDb::open_default()
+                                .and_then(|d| d.open_lookup_session())
+                                .ok();
                             specs_for_db
                                 .into_iter()
                                 .map(|(pid, slug, title)| {
-                                    db.as_ref().and_then(|d| {
-                                        d.lookup(
+                                    session.as_ref().and_then(|s| {
+                                        s.lookup(
                                             &crate::models::instance::AssetCategory::Mod,
                                             Some("curseforge"),
                                             if pid.is_empty() { None } else { Some(pid.as_str()) },
@@ -479,12 +481,14 @@ impl ExecutableTask for InstallModpackTask {
 
                         let inputs_for_db = lookup_inputs.clone();
                         let zh_lookups = tokio::task::spawn_blocking(move || {
-                            let db = crate::core::translation::TranslationDb::open_default().ok();
+                            let session = crate::core::translation::TranslationDb::open_default()
+                                .and_then(|d| d.open_lookup_session())
+                                .ok();
                             inputs_for_db
                                 .into_iter()
                                 .map(|(cat, pid, slug, title, _)| {
-                                    db.as_ref().and_then(|d| {
-                                        d.lookup(
+                                    session.as_ref().and_then(|s| {
+                                        s.lookup(
                                             &cat,
                                             Some("modrinth"),
                                             pid.as_deref(),
@@ -1804,9 +1808,11 @@ async fn resolve_modrinth_pack_hashes(
     let sha1_clone = unique_sha1s.clone();
     let mut map = tokio::task::spawn_blocking(move || {
         let mut out = std::collections::HashMap::new();
-        if let Ok(db) = crate::core::translation::TranslationDb::open_default() {
+        if let Ok(session) = crate::core::translation::TranslationDb::open_default()
+            .and_then(|db| db.open_lookup_session())
+        {
             for s in sha1_clone {
-                if let Some(m) = db.get_hash_mapping(&s) {
+                if let Some(m) = session.get_hash_mapping(&s) {
                     out.insert(s, m);
                 }
             }

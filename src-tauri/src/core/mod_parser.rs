@@ -429,6 +429,25 @@ impl ModParser {
         Ok(())
     }
 
+    fn metadata_from_cache_row(row: &rusqlite::Row<'_>) -> Option<(String, ModMetadata)> {
+        let key = row.get::<_, String>(0).ok()?;
+        let depends_str: String = row.get(5).unwrap_or_else(|_| "[]".to_string());
+        let provides_str: String = row.get(6).unwrap_or_else(|_| "[]".to_string());
+        Some((
+            key,
+            ModMetadata {
+                mod_id: row.get(1).ok(),
+                name: row.get(2).ok(),
+                version: row.get(3).ok(),
+                has_icon: row.get::<_, i32>(4).unwrap_or(0) == 1,
+                depends: serde_json::from_str(&depends_str).unwrap_or_default(),
+                provides: serde_json::from_str(&provides_str).unwrap_or_default(),
+                detected_loader: row.get(7).ok(),
+                zh_name_embedded: row.get(8).ok(),
+            },
+        ))
+    }
+
     pub fn load_all_cache(&self) -> HashMap<String, ModMetadata> {
         let mut map = HashMap::new();
         if let Ok(conn) = open_db_with_timeout(&self.db_path) {
@@ -437,25 +456,39 @@ impl ModParser {
             ) {
                 if let Ok(mut rows) = stmt.query([]) {
                     while let Ok(Some(row)) = rows.next() {
-                        if let Ok(key) = row.get::<_, String>(0) {
-                            let depends_str: String =
-                                row.get(5).unwrap_or_else(|_| "[]".to_string());
-                            let provides_str: String =
-                                row.get(6).unwrap_or_else(|_| "[]".to_string());
-                            map.insert(
-                                key,
-                                ModMetadata {
-                                    mod_id: row.get(1).ok(),
-                                    name: row.get(2).ok(),
-                                    version: row.get(3).ok(),
-                                    has_icon: row.get::<_, i32>(4).unwrap_or(0) == 1,
-                                    depends: serde_json::from_str(&depends_str).unwrap_or_default(),
-                                    provides: serde_json::from_str(&provides_str)
-                                        .unwrap_or_default(),
-                                    detected_loader: row.get(7).ok(),
-                                    zh_name_embedded: row.get(8).ok(),
-                                },
-                            );
+                        if let Some((key, meta)) = Self::metadata_from_cache_row(row) {
+                            map.insert(key, meta);
+                        }
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    /// Load cached metadata only for the requested `cache_key`s in chunked queries
+    /// to avoid reading unrelated instances' entries into memory.
+    pub fn load_cache_entries_for_keys(&self, keys: &[String]) -> HashMap<String, ModMetadata> {
+        let mut map = HashMap::new();
+        if keys.is_empty() {
+            return map;
+        }
+        let Ok(conn) = open_db_with_timeout(&self.db_path) else {
+            return map;
+        };
+        for chunk in keys.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT cache_key, mod_id, name, version, has_icon, depends, provides, detected_loader, zh_name_embedded
+                 FROM mod_cache WHERE cache_key IN ({})",
+                placeholders
+            );
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                let params_iter = chunk.iter().map(|k| k as &dyn rusqlite::ToSql);
+                if let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(params_iter)) {
+                    while let Ok(Some(row)) = rows.next() {
+                        if let Some((key, meta)) = Self::metadata_from_cache_row(row) {
+                            map.insert(key, meta);
                         }
                     }
                 }
@@ -465,42 +498,65 @@ impl ModParser {
     }
 
     pub fn set_cache_entry(&self, key: &str, meta: &ModMetadata) {
+        self.set_cache_entries_batch(&[(key.to_string(), meta.clone())]);
+    }
+
+    /// Persist multiple `mod_cache` entries in a single SQLite transaction.
+    pub fn set_cache_entries_batch(&self, entries: &[(String, ModMetadata)]) {
+        if entries.is_empty() {
+            return;
+        }
         let _lock = MOD_CACHE_WRITE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Ok(conn) = open_db_with_timeout(&self.db_path) {
+        let Ok(mut conn) = open_db_with_timeout(&self.db_path) else {
+            return;
+        };
+        let Ok(tx) = conn.transaction() else {
+            return;
+        };
+
+        for (key, meta) in entries {
             let depends_str =
                 serde_json::to_string(&meta.depends).unwrap_or_else(|_| "[]".to_string());
             let provides_str =
                 serde_json::to_string(&meta.provides).unwrap_or_else(|_| "[]".to_string());
-            if let Err(e) = conn.execute(
-                "INSERT OR REPLACE INTO mod_cache (cache_key, mod_id, name, version, has_icon, depends, provides, detected_loader, zh_name_embedded) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                rusqlite::params![
-                    key,
-                    meta.mod_id,
-                    meta.name,
-                    meta.version,
-                    if meta.has_icon { 1 } else { 0 },
-                    depends_str,
-                    provides_str,
-                    meta.detected_loader,
-                    meta.zh_name_embedded
-                ],
-            ) {
-                tracing::warn!("Failed to insert cache entry for {}: {}", key, e);
+            let full_res = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO mod_cache (cache_key, mod_id, name, version, has_icon, depends, provides, detected_loader, zh_name_embedded) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .and_then(|mut stmt| {
+                    stmt.execute(rusqlite::params![
+                        key,
+                        meta.mod_id,
+                        meta.name,
+                        meta.version,
+                        if meta.has_icon { 1 } else { 0 },
+                        depends_str,
+                        provides_str,
+                        meta.detected_loader,
+                        meta.zh_name_embedded
+                    ])
+                });
 
-                // Fallback for missing columns if migration failed
-                let _ = conn.execute(
+            if let Err(e) = full_res {
+                tracing::warn!("Failed to insert cache entry for {}: {}", key, e);
+                if let Ok(mut fallback_stmt) = tx.prepare_cached(
                     "INSERT OR REPLACE INTO mod_cache (cache_key, mod_id, name, version, has_icon) VALUES (?, ?, ?, ?, ?)",
-                    rusqlite::params![
+                ) {
+                    let _ = fallback_stmt.execute(rusqlite::params![
                         key,
                         meta.mod_id,
                         meta.name,
                         meta.version,
                         if meta.has_icon { 1 } else { 0 }
-                    ],
-                );
+                    ]);
+                }
             }
+        }
+
+        if let Err(e) = tx.commit() {
+            tracing::warn!("Failed to commit mod_cache batch transaction: {}", e);
         }
     }
 
@@ -2275,5 +2331,40 @@ logoFile="./icon.png"
             assert_eq!(stats.removed_icons, 1);
             assert!(!mixed_case_icon.exists());
         }
+    }
+
+    #[test]
+    fn test_batch_cache_write_and_chunked_key_lookup() {
+        let dir = tempdir().unwrap();
+        let parser = ModParser::new(dir.path());
+
+        assert!(parser.load_cache_entries_for_keys(&[]).is_empty());
+
+        let batch: Vec<(String, ModMetadata)> = (0..620)
+            .map(|i| {
+                (
+                    format!("v4_mod_{}", i),
+                    ModMetadata {
+                        mod_id: Some(format!("mod_{}", i)),
+                        name: Some(format!("Mod {}", i)),
+                        version: Some("1.0.0".to_string()),
+                        has_icon: i % 2 == 0,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        parser.set_cache_entries_batch(&batch);
+
+        let requested: Vec<String> = (0..620)
+            .step_by(2)
+            .map(|i| format!("v4_mod_{}", i))
+            .chain(std::iter::once("non_existent_key".to_string()))
+            .collect();
+        let loaded = parser.load_cache_entries_for_keys(&requested);
+        assert_eq!(loaded.len(), 310);
+        assert_eq!(loaded.get("v4_mod_0").unwrap().mod_id.as_deref(), Some("mod_0"));
+        assert_eq!(loaded.get("v4_mod_618").unwrap().mod_id.as_deref(), Some("mod_618"));
+        assert!(!loaded.contains_key("v4_mod_1"));
     }
 }
