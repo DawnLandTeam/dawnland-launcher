@@ -314,6 +314,16 @@ impl TranslationDb {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
 
+        // Filter out legacy cfpa_info placeholder entries before upserting so stale mirrors
+        // or snapshots can never reintroduce English-as-Chinese placeholders.
+        upsert_entries_in_tx(
+            &tx,
+            entries.iter().filter(|item| {
+                !(item.source_tag.trim().eq_ignore_ascii_case("cfpa_info")
+                    && item.trust_level == TRUST_AUTHOR_LANG)
+            }),
+        )?;
+
         let cleanup_done: bool = tx
             .query_row(
                 "SELECT value FROM translation_meta WHERE key = 'cleanup_cfpa_info_v1'",
@@ -337,8 +347,6 @@ impl TranslationDb {
                 );
             }
         }
-
-        upsert_entries_in_tx(&tx, entries)?;
 
         let mut meta_stmt = tx
             .prepare_cached("INSERT OR REPLACE INTO translation_meta (key, value) VALUES (?1, ?2)")
@@ -869,7 +877,10 @@ fn cleanup_legacy_cfpa_info_in_tx(tx: &Connection) -> Result<usize, String> {
     Ok(deleted)
 }
 
-fn upsert_entries_in_tx(tx: &Connection, entries: &[TranslationEntry]) -> Result<(), String> {
+fn upsert_entries_in_tx<'a>(
+    tx: &Connection,
+    entries: impl IntoIterator<Item = &'a TranslationEntry>,
+) -> Result<(), String> {
     let now = now_unix_secs();
     for item in entries {
         let cat = item.category.trim().to_ascii_lowercase();
@@ -2215,23 +2226,44 @@ mod tests {
         ])
         .unwrap();
 
-        let synced = vec![TranslationEntry {
-            category: "mod".to_string(),
-            cf_project_id: Some("328085".to_string()),
-            cf_slug: Some("create".to_string()),
-            mr_project_id: Some("LNytGWDc".to_string()),
-            mr_slug: Some("create".to_string()),
-            mod_ids: "create;flywheel".to_string(),
-            raw_name: "Create".to_string(),
-            zh_name: "机械动力 (Create)".to_string(),
-            zh_short_name: "机械动力".to_string(),
-            zh_aliases: String::new(),
-            zh_summary: String::new(),
-            wiki_id: 2973,
-            trust_level: TRUST_VERIFIED,
-            source_tag: "dawnland_seed".to_string(),
-            updated_at: 200,
-        }];
+        let synced = vec![
+            TranslationEntry {
+                category: "mod".to_string(),
+                cf_project_id: Some("328085".to_string()),
+                cf_slug: Some("create".to_string()),
+                mr_project_id: Some("LNytGWDc".to_string()),
+                mr_slug: Some("create".to_string()),
+                mod_ids: "create;flywheel".to_string(),
+                raw_name: "Create".to_string(),
+                zh_name: "机械动力 (Create)".to_string(),
+                zh_short_name: "机械动力".to_string(),
+                zh_aliases: String::new(),
+                zh_summary: String::new(),
+                wiki_id: 2973,
+                trust_level: TRUST_VERIFIED,
+                source_tag: "dawnland_seed".to_string(),
+                updated_at: 200,
+            },
+            // Even if a stale mirror snapshot still includes legacy cfpa_info rows,
+            // apply_synced_snapshot must filter them out.
+            TranslationEntry {
+                category: "mod".to_string(),
+                cf_project_id: Some("305841".to_string()),
+                cf_slug: Some("stale-cfpa-mod".to_string()),
+                mr_project_id: None,
+                mr_slug: None,
+                mod_ids: "stale_cfpa_mod".to_string(),
+                raw_name: "Stale CFPA Mod".to_string(),
+                zh_name: "Stale CFPA Mod".to_string(),
+                zh_short_name: "Stale CFPA Mod".to_string(),
+                zh_aliases: String::new(),
+                zh_summary: String::new(),
+                wiki_id: 0,
+                trust_level: TRUST_AUTHOR_LANG,
+                source_tag: "cfpa_info".to_string(),
+                updated_at: 200,
+            },
+        ];
 
         let stats = db
             .apply_synced_snapshot(&synced, "v2026.12.07", "deadbeefmd5", 1700000200)
@@ -2241,9 +2273,19 @@ mod tests {
         assert_eq!(db.get_meta("snapshot_md5").as_deref(), Some("deadbeefmd5"));
         assert_eq!(db.get_meta("cleanup_cfpa_info_v1").as_deref(), Some("1"));
 
-        // Legacy cfpa_info row is gone; jar_zh_cn, user, and new create row are present
+        // Legacy cfpa_info rows (both pre-existing and in snapshot) are absent
         assert!(db
             .lookup(&AssetCategory::Mod, None, None, None, Some("absent_by_design"), None)
+            .is_none());
+        assert!(db
+            .lookup(&AssetCategory::Mod, None, None, None, Some("stale_cfpa_mod"), None)
+            .is_none());
+
+        // Subsequent sync after cleanup_cfpa_info_v1 = '1' must also refuse cfpa_info placeholders
+        db.apply_synced_snapshot(&synced, "v2026.12.08", "deadbeefmd5_2", 1700000300)
+            .unwrap();
+        assert!(db
+            .lookup(&AssetCategory::Mod, None, None, None, Some("stale_cfpa_mod"), None)
             .is_none());
         assert_eq!(
             db.lookup(&AssetCategory::Mod, None, None, None, Some("local_jar"), None)
