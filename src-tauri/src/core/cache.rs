@@ -1287,7 +1287,7 @@ pub(crate) async fn cleanup_failed_dependency_cache(
                 crate::logger::redact::redact_user_paths(&target_dir.display().to_string()),
                 err
             );
-            reset_dependency_dlml_ready(target_dir).await;
+            crate::core::launcher::mark_instance_install_failed(target_dir).await;
         }
     }
 }

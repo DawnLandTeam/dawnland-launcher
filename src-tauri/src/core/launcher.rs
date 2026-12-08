@@ -1074,12 +1074,88 @@ impl InstanceConfig {
     }
 }
 
+/// Reads `status` from `dlml.json` under `INSTANCE_CONFIG_LOCK` if `dlml.json` exists and parses cleanly.
+/// Returns `None` when `dlml.json` does not exist (e.g. external-launcher instances) or cannot be parsed.
+pub async fn read_instance_status_if_present(instance_dir: &Path) -> Option<InstanceStatus> {
+    let _guard = INSTANCE_CONFIG_LOCK.lock().await;
+    let config_path = instance_dir.join(CONFIG_FILENAME);
+    if !tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
+        return None;
+    }
+    let content = tokio::fs::read_to_string(&config_path).await.ok()?;
+    let config: InstanceConfig = serde_json::from_str(&content).ok()?;
+    Some(config.effective_status())
+}
+
+/// Marks an existing `dlml.json` in `instance_dir` as `InstanceStatus::InstallFailed`.
+/// Never creates `dlml.json` in directories that do not already have one.
+pub async fn mark_instance_install_failed(instance_dir: &Path) {
+    let _ = update_instance_config_if(
+        instance_dir,
+        |_| true,
+        |config| {
+            config.set_status(InstanceStatus::InstallFailed);
+        },
+    )
+    .await;
+}
+
+/// Validates and prepares `instance_dir` for a fresh installation.
+///
+/// Only removes an existing non-dependency directory when it is explicitly owned by
+/// Dawnland and marked `InstanceStatus::InstallFailed` in `dlml.json`. External-launcher
+/// directories (missing `dlml.json`) and valid/busy Dawnland instances are strictly rejected.
+pub async fn prepare_fresh_install_dir(
+    instance_dir: &Path,
+    instance_name: &str,
+    is_dependency: bool,
+) -> Result<(bool, bool, Option<InstanceStatus>), String> {
+    if !is_dependency && tokio::fs::try_exists(instance_dir).await.unwrap_or(false) {
+        let instance_lock = crate::core::drop_install::get_instance_lock(instance_name);
+        let _guard = instance_lock.lock().await;
+        if tokio::fs::try_exists(instance_dir).await.unwrap_or(false) {
+            let existing_status = read_instance_status_if_present(instance_dir).await;
+            if existing_status == Some(InstanceStatus::InstallFailed) {
+                tracing::info!(
+                    "Removing previous failed installation directory for '{}' before fresh install",
+                    instance_name
+                );
+                tokio::fs::remove_dir_all(instance_dir).await.map_err(|e| {
+                    format!(
+                        "Failed to clean up previous failed installation '{}': {}",
+                        instance_name, e
+                    )
+                })?;
+            } else {
+                return Err(format!("Instance with name '{}' already exists", instance_name));
+            }
+        }
+    }
+
+    let dir_existed = tokio::fs::try_exists(instance_dir).await.unwrap_or(false);
+    let config_path = instance_dir.join(CONFIG_FILENAME);
+    let config_existed = tokio::fs::try_exists(&config_path).await.unwrap_or(false);
+    let previous_status = if config_existed {
+        read_instance_status_if_present(instance_dir).await
+    } else {
+        None
+    };
+
+    tokio::fs::create_dir_all(instance_dir)
+        .await
+        .map_err(|e| format!("Failed to create instance directory: {}", e))?;
+    InstanceConfig::ensure_installing(instance_dir, is_dependency).await?;
+
+    Ok((dir_existed, config_existed, previous_status))
+}
+
 /// Roll back pre-created or status-flagged instance metadata if spawning the backing task fails.
 pub async fn rollback_precreated_instance_status(
     instance_dir: &Path,
     dir_existed: bool,
     config_existed: bool,
     is_update: bool,
+    previous_status: Option<InstanceStatus>,
 ) {
     if !is_update && !dir_existed {
         match tokio::fs::remove_dir_all(instance_dir).await {
@@ -1091,22 +1167,36 @@ pub async fn rollback_precreated_instance_status(
                     crate::logger::redact::redact_user_paths(&instance_dir.display().to_string()),
                     err
                 );
+                mark_instance_install_failed(instance_dir).await;
+                return;
             }
         }
     }
 
     let config_path = instance_dir.join(CONFIG_FILENAME);
     if !is_update && !config_existed {
-        let _ = tokio::fs::remove_file(&config_path).await;
+        if let Err(err) = tokio::fs::remove_file(&config_path).await {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                mark_instance_install_failed(instance_dir).await;
+            }
+        }
         return;
     }
 
-    if tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
-        let _ = update_instance_config(instance_dir, |config| {
-            config.set_status(InstanceStatus::Ready);
-        })
-        .await;
-    }
+    let restore_status = match previous_status {
+        Some(s) if !s.is_busy() => s,
+        _ if is_update => InstanceStatus::Ready,
+        _ => InstanceStatus::InstallFailed,
+    };
+
+    let _ = update_instance_config_if(
+        instance_dir,
+        |_| true,
+        |config| {
+            config.set_status(restore_status);
+        },
+    )
+    .await;
 }
 
 fn default_window_width() -> u32 {
@@ -3011,6 +3101,15 @@ pub async fn launch_instance(
 
     // Version isolation: Use instance-specific directory for game data
     let instance_dir = base_dir.join("versions").join(&version_id);
+
+    if let Some(disk_status) = read_instance_status_if_present(&instance_dir).await {
+        if disk_status.is_busy() {
+            return Err(DawnlandError::Unknown("INSTANCE_BUSY".to_string()).into());
+        }
+        if disk_status.is_install_failed() {
+            return Err(DawnlandError::Unknown("INSTANCE_INSTALL_FAILED".to_string()).into());
+        }
+    }
 
     // Apply global game settings before launch
     apply_global_game_settings(&instance_dir).await;
@@ -5000,7 +5099,7 @@ mod tests {
         write_instance_config_atomic(&fresh_dir.join("dlml.json"), &fresh_cfg)
             .await
             .unwrap();
-        rollback_precreated_instance_status(&fresh_dir, false, false, false).await;
+        rollback_precreated_instance_status(&fresh_dir, false, false, false, None).await;
         assert!(!fresh_dir.exists());
 
         // Case 2: Update on an existing instance -> preserves directory and resets status to Ready.
@@ -5013,9 +5112,100 @@ mod tests {
         write_instance_config_atomic(&existing_dir.join("dlml.json"), &updating_cfg)
             .await
             .unwrap();
-        rollback_precreated_instance_status(&existing_dir, true, true, true).await;
+        rollback_precreated_instance_status(
+            &existing_dir,
+            true,
+            true,
+            true,
+            Some(InstanceStatus::Ready),
+        )
+        .await;
         assert!(existing_dir.exists());
         let loaded = get_instance_config_at(&existing_dir).await.unwrap();
         assert_eq!(loaded.status, InstanceStatus::Ready);
+
+        // Case 3: Retry on an InstallFailed instance -> preserves directory and restores InstallFailed.
+        let failed_dir = temp.path().join("failed_retry_inst");
+        tokio::fs::create_dir_all(&failed_dir).await.unwrap();
+        let retrying_cfg = InstanceConfig {
+            status: InstanceStatus::Installing,
+            ..Default::default()
+        };
+        write_instance_config_atomic(&failed_dir.join("dlml.json"), &retrying_cfg)
+            .await
+            .unwrap();
+        rollback_precreated_instance_status(
+            &failed_dir,
+            true,
+            true,
+            false,
+            Some(InstanceStatus::InstallFailed),
+        )
+        .await;
+        assert!(failed_dir.exists());
+        let loaded_failed = get_instance_config_at(&failed_dir).await.unwrap();
+        assert_eq!(loaded_failed.status, InstanceStatus::InstallFailed);
+    }
+
+    #[tokio::test]
+    async fn test_prepare_fresh_install_dir_respects_external_and_replaces_failed() {
+        use tempfile::tempdir;
+
+        let temp = tempdir().expect("tempdir");
+
+        // 1. External-launcher directory (no dlml.json) must NEVER be overwritten or deleted
+        let external_dir = temp.path().join("external_inst");
+        tokio::fs::create_dir_all(&external_dir).await.unwrap();
+        tokio::fs::write(external_dir.join("external_inst.json"), r#"{"id":"external_inst"}"#)
+            .await
+            .unwrap();
+        let res = prepare_fresh_install_dir(&external_dir, "external_inst", false).await;
+        assert!(res.is_err());
+        assert!(external_dir.join("external_inst.json").exists());
+        assert!(!external_dir.join("dlml.json").exists());
+
+        // 2. Ready Dawnland instance must be rejected
+        let ready_dir = temp.path().join("ready_inst");
+        tokio::fs::create_dir_all(&ready_dir).await.unwrap();
+        write_instance_config_atomic(
+            &ready_dir.join("dlml.json"),
+            &InstanceConfig {
+                status: InstanceStatus::Ready,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(prepare_fresh_install_dir(&ready_dir, "ready_inst", false)
+            .await
+            .is_err());
+
+        // 3. InstallFailed Dawnland directory is safely replaced and marked Installing
+        let failed_dir = temp.path().join("failed_inst");
+        tokio::fs::create_dir_all(&failed_dir).await.unwrap();
+        tokio::fs::write(failed_dir.join("leftover.txt"), b"partial")
+            .await
+            .unwrap();
+        write_instance_config_atomic(
+            &failed_dir.join("dlml.json"),
+            &InstanceConfig {
+                status: InstanceStatus::InstallFailed,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (dir_existed, config_existed, prev) =
+            prepare_fresh_install_dir(&failed_dir, "failed_inst", false)
+                .await
+                .expect("should replace InstallFailed dir");
+        assert!(!dir_existed);
+        assert!(!config_existed);
+        assert_eq!(prev, None);
+        assert!(!failed_dir.join("leftover.txt").exists());
+        assert_eq!(
+            read_instance_status_if_present(&failed_dir).await,
+            Some(InstanceStatus::Installing)
+        );
     }
 }

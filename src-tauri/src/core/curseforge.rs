@@ -630,7 +630,10 @@ pub async fn get_cf_files_batch(file_ids: Vec<u32>) -> Result<Vec<UnifiedModFile
         .json(&request_body)
         .send()
         .await
-        .map_err(|e| format!("Failed to send request: {}", e))?;
+        .map_err(|e| {
+            tracing::warn!("CurseForge batch files request failed: {}", e);
+            format!("Failed to send request: {}", e)
+        })?;
 
     if !response.status().is_success() {
         let status = response.status();

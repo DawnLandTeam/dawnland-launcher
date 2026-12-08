@@ -308,6 +308,7 @@
     "cancelling": "取消中...",
     "cancellingUpdate": "取消更新中...",
     "cancellingInstall": "取消安装中...",
+    "installFailed": "安装失败",
     "updating": "更新中...",
     "installing": "安装中...",
     "running": "运行中",

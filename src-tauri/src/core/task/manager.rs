@@ -420,13 +420,72 @@ impl TaskManager {
     }
 
     pub async fn clear_history(&self) -> Result<(), TaskError> {
-        self.db.clear_history().await
+        let mut candidate_ids = Vec::new();
+        if let Ok(all_tasks) = self.db.load_all_tasks().await {
+            let mut seen = HashSet::new();
+            for task in all_tasks {
+                if task.status == TaskStatus::Failed
+                    && task.task_type.is_core_installation()
+                    && !task.task_type.is_update()
+                    && !task.task_type.is_dependency()
+                {
+                    if let Some(instance_id) = task.task_type.instance_id() {
+                        if seen.insert(instance_id.clone()) {
+                            candidate_ids.push(instance_id);
+                        }
+                    }
+                }
+            }
+        }
+        self.db.clear_history().await?;
+        for instance_id in candidate_ids {
+            self.cleanup_orphaned_install_failed_dir(&instance_id).await;
+        }
+        Ok(())
     }
 
     pub async fn delete_task(&self, id: String) -> Result<(), TaskError> {
+        let candidate_instance_id = self
+            .db
+            .get_task(&id)
+            .await
+            .ok()
+            .flatten()
+            .filter(|task| {
+                task.status == TaskStatus::Failed
+                    && task.task_type.is_core_installation()
+                    && !task.task_type.is_update()
+                    && !task.task_type.is_dependency()
+            })
+            .and_then(|task| task.task_type.instance_id());
         self.db.delete_task(id.clone()).await?;
         let _ = self.app_handle.emit("task-deleted", id);
+        if let Some(instance_id) = candidate_instance_id {
+            self.cleanup_orphaned_install_failed_dir(&instance_id).await;
+        }
         Ok(())
+    }
+
+    async fn cleanup_orphaned_install_failed_dir(&self, instance_id: &str) {
+        if !crate::core::fs_utils::is_safe_single_name(instance_id) {
+            return;
+        }
+        if self.is_instance_starting(instance_id) || self.is_instance_busy(instance_id).await {
+            return;
+        }
+
+        let instance_lock = self.get_instance_lock(instance_id).await;
+        let _instance_guard = instance_lock.lock().await;
+
+        if self.is_instance_starting(instance_id) || self.is_instance_busy(instance_id).await {
+            return;
+        }
+
+        let versions_dir = crate::core::mojang::get_minecraft_base().join("versions");
+        if cleanup_orphaned_install_failed_dir_in(&versions_dir, &self.db, instance_id).await {
+            let _ = self.app_handle.emit("instances-changed", ());
+            crate::core::cache::trigger_auto_gc(self.app_handle.clone());
+        }
     }
 
     pub async fn emit_state(&self, state: &TaskState) {
@@ -505,7 +564,7 @@ impl TaskManager {
                     } else {
                         // Delete the old inactive conflicting task (e.g. Failed/Cancelled tasks)
                         // so they don't clutter the history when superseded by this new task.
-                        let _ = self.delete_task(task.id.clone()).await;
+                        let _ = self.db.delete_task(task.id.clone()).await;
                         let _ = self.app_handle.emit("task-deleted", task.id);
                     }
                 }
@@ -720,18 +779,20 @@ impl TaskManager {
                     }
                     if completed_while_cancelling {
                         let task_type = state_arc.read().await.task_type.clone();
-                        if let Some(instance_id) = task_type.instance_id() {
-                            if !task_type.is_dependency() && crate::core::fs_utils::is_safe_single_name(&instance_id) {
-                                let instance_dir = crate::core::mojang::get_minecraft_base()
-                                    .join("versions")
-                                    .join(&instance_id);
-                                let config_path = instance_dir.join("dlml.json");
-                                if tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
-                                    let _ = crate::core::launcher::update_instance_config_if(
-                                        &instance_dir,
-                                        |c| c.effective_status().is_busy(),
-                                        |c| c.set_status(crate::core::launcher::InstanceStatus::Ready),
-                                    ).await;
+                        if task_type.is_core_installation() || task_type.is_update() {
+                            if let Some(instance_id) = task_type.instance_id() {
+                                if !task_type.is_dependency() && crate::core::fs_utils::is_safe_single_name(&instance_id) {
+                                    let instance_dir = crate::core::mojang::get_minecraft_base()
+                                        .join("versions")
+                                        .join(&instance_id);
+                                    let config_path = instance_dir.join("dlml.json");
+                                    if tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
+                                        let _ = crate::core::launcher::update_instance_config_if(
+                                            &instance_dir,
+                                            |c| c.effective_status().is_busy(),
+                                            |c| c.set_status(crate::core::launcher::InstanceStatus::Ready),
+                                        ).await;
+                                    }
                                 }
                             }
                         }
@@ -849,11 +910,9 @@ impl TaskManager {
                                                 ));
                                                 manager.emit_state(&state).await;
 
-                                                // If removal failed and dlml.json still exists, ensure status is reset to Ready
+                                                // If removal failed and dlml.json still exists, mark as InstallFailed (never Ready)
                                                 if tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
-                                                    let _ = crate::core::launcher::update_instance_config(&instance_dir, |config| {
-                                                        config.set_status(crate::core::launcher::InstanceStatus::Ready);
-                                                    }).await;
+                                                    crate::core::launcher::mark_instance_install_failed(&instance_dir).await;
                                                     let _ = manager.app_handle.emit("instances-changed", ());
                                                 }
                                             }
@@ -878,42 +937,55 @@ impl TaskManager {
                         spawn_guard.mark_done();
                     } else {
                         let error_msg = e.to_string();
-                        let (instance_id_opt, task_type) = {
+                        let task_type = {
                             let mut state = state_arc.write().await;
                             let _ = state.transition_to(TaskStatus::Failed);
-                            state.error = Some(error_msg);
+                            state.error = Some(error_msg.clone());
                             manager.emit_state(&state).await;
-                            (state.task_type.instance_id(), state.task_type.clone())
+                            state.task_type.clone()
                         };
 
-                        // On failure, do not delete the entire instance directory to allow retry/resume.
-                        // Instead, reset the installing/updating flags back to Ready.
-                        if let Some(instance_id) = instance_id_opt {
-                            if crate::core::fs_utils::is_safe_single_name(&instance_id) {
-                                let has_other_active_worker = manager
-                                    .active_tasks
-                                    .read()
-                                    .await
-                                    .iter()
-                                    .any(|(tid, h)| {
-                                        tid != &id_clone
-                                            && h.instance_id.as_deref() == Some(&instance_id)
-                                            && !h.cancel_token.is_cancelled()
-                                    });
+                        let redacted_err = crate::logger::redact::truncate_for_log(
+                            &crate::logger::redact::redact_sensitive(&error_msg),
+                            512,
+                        );
+                        tracing::error!(
+                            "Task {} failed ({}): {}",
+                            id_clone,
+                            task_type.name(),
+                            redacted_err
+                        );
 
-                                if !has_other_active_worker {
-                                    spawn_guard.mark_done();
-                                    let instance_dir = if task_type.is_dependency() {
-                                        crate::core::mojang::get_dawnland_cache().join(&instance_id)
-                                    } else {
-                                        crate::core::mojang::get_minecraft_base().join("versions").join(&instance_id)
-                                    };
-                                    let config_path = instance_dir.join("dlml.json");
-                                    if tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
-                                        let _ = crate::core::launcher::update_instance_config(&instance_dir, |config| {
-                                            config.set_status(crate::core::launcher::InstanceStatus::Ready);
-                                        }).await;
-                                        let _ = manager.app_handle.emit("instances-changed", ());
+                        // Only core installation or update tasks may mutate dlml.json status on failure.
+                        // Never let non-core asset tasks (InstallMod, InstallResourcepack, etc.) alter instance status.
+                        if task_type.is_core_installation() || task_type.is_update() {
+                            if let Some(instance_id) = task_type.instance_id() {
+                                if crate::core::fs_utils::is_safe_single_name(&instance_id) {
+                                    let has_other_active_worker = manager
+                                        .active_tasks
+                                        .read()
+                                        .await
+                                        .iter()
+                                        .any(|(tid, h)| {
+                                            tid != &id_clone
+                                                && h.instance_id.as_deref() == Some(&instance_id)
+                                                && !h.cancel_token.is_cancelled()
+                                        });
+
+                                    if !has_other_active_worker {
+                                        spawn_guard.mark_done();
+                                        let versions_dir = crate::core::mojang::get_minecraft_base().join("versions");
+                                        let cache_dir = crate::core::mojang::get_dawnland_cache();
+                                        if apply_task_failure_to_instance_dir(
+                                            &versions_dir,
+                                            &cache_dir,
+                                            &instance_id,
+                                            &task_type,
+                                        )
+                                        .await
+                                        {
+                                            let _ = manager.app_handle.emit("instances-changed", ());
+                                        }
                                     }
                                 }
                             }
@@ -996,9 +1068,11 @@ impl TaskManager {
                                         return false;
                                     }
                                     let current_status = config.effective_status();
-                                    current_status != crate::core::launcher::InstanceStatus::Ready
-                                        && current_status != crate::core::launcher::InstanceStatus::CancellingUpdate
-                                        && current_status != crate::core::launcher::InstanceStatus::CancellingInstall
+                                    matches!(
+                                        current_status,
+                                        crate::core::launcher::InstanceStatus::Installing
+                                            | crate::core::launcher::InstanceStatus::Updating
+                                    )
                                 },
                                 |config| {
                                     let current_status = config.effective_status();
@@ -1072,48 +1146,195 @@ impl TaskManager {
                 }
             }
 
-            // Reset instance config to Ready if instance exists and config exists
+            // Update instance config if instance exists and config exists
             if let Some(ref inst_id) = handle.instance_id {
-                if !handle.task_type.is_dependency() && crate::core::fs_utils::is_safe_single_name(inst_id) {
-                    let _op_permit = crate::core::cache::acquire_operation_permit(Some(&self.app_handle)).await;
-                    let instance_lock = self.get_instance_lock(inst_id).await;
-                    let _instance_guard = instance_lock.lock().await;
-
-                    let base_dir = crate::core::mojang::get_minecraft_base();
-                    let inst_dir = base_dir.join("versions").join(inst_id);
-                    let config_path = inst_dir.join("dlml.json");
-                    if tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
-                        let _ = crate::core::launcher::update_instance_config(&inst_dir, |config| {
-                            config.set_status(crate::core::launcher::InstanceStatus::Ready);
-                        }).await;
-                        let _ = self.app_handle.emit("instances-changed", ());
-                    }
-                }
+                self.finalize_force_cancelled_instance(inst_id, &handle.task_type)
+                    .await;
             }
         } else {
-            // No active handle in memory, check if DB state had an instance needing reset
+            // No active handle in memory, check if DB state had an instance needing cleanup/reset
             if let Ok(Some(state)) = self.db.get_task(id).await {
                 if let Some(ref inst_id) = state.task_type.instance_id() {
-                    if !state.task_type.is_dependency() && crate::core::fs_utils::is_safe_single_name(inst_id) {
-                        let _op_permit = crate::core::cache::acquire_operation_permit(Some(&self.app_handle)).await;
-                        let instance_lock = self.get_instance_lock(inst_id).await;
-                        let _instance_guard = instance_lock.lock().await;
-
-                        let base_dir = crate::core::mojang::get_minecraft_base();
-                        let inst_dir = base_dir.join("versions").join(inst_id);
-                        let config_path = inst_dir.join("dlml.json");
-                        if tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
-                            let _ = crate::core::launcher::update_instance_config(&inst_dir, |config| {
-                                config.set_status(crate::core::launcher::InstanceStatus::Ready);
-                            }).await;
-                            let _ = self.app_handle.emit("instances-changed", ());
-                        }
-                    }
+                    self.finalize_force_cancelled_instance(inst_id, &state.task_type)
+                        .await;
                 }
             }
         }
 
         Ok(())
+    }
+
+    async fn finalize_force_cancelled_instance(&self, instance_id: &str, task_type: &TaskType) {
+        if task_type.is_dependency()
+            || !(task_type.is_core_installation() || task_type.is_update())
+            || !crate::core::fs_utils::is_safe_single_name(instance_id)
+        {
+            return;
+        }
+
+        let _op_permit = crate::core::cache::acquire_operation_permit(Some(&self.app_handle)).await;
+        let instance_lock = self.get_instance_lock(instance_id).await;
+        let _instance_guard = instance_lock.lock().await;
+
+        let base_dir = crate::core::mojang::get_minecraft_base();
+        let inst_dir = base_dir.join("versions").join(instance_id);
+        let config_path = inst_dir.join("dlml.json");
+        if !tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
+            return;
+        }
+
+        let updated = if task_type.is_update() {
+            crate::core::launcher::update_instance_config_if(
+                &inst_dir,
+                |config| {
+                    matches!(
+                        config.effective_status(),
+                        crate::core::launcher::InstanceStatus::Updating
+                            | crate::core::launcher::InstanceStatus::CancellingUpdate
+                    )
+                },
+                |config| {
+                    config.set_status(crate::core::launcher::InstanceStatus::Ready);
+                },
+            )
+            .await
+            .is_ok()
+        } else {
+            crate::core::launcher::update_instance_config_if(
+                &inst_dir,
+                |config| {
+                    matches!(
+                        config.effective_status(),
+                        crate::core::launcher::InstanceStatus::Installing
+                            | crate::core::launcher::InstanceStatus::CancellingInstall
+                    )
+                },
+                |config| {
+                    config.set_status(crate::core::launcher::InstanceStatus::InstallFailed);
+                },
+            )
+            .await
+            .is_ok()
+        };
+
+        if updated {
+            let _ = self.app_handle.emit("instances-changed", ());
+        }
+    }
+}
+
+async fn apply_task_failure_to_instance_dir(
+    versions_dir: &std::path::Path,
+    cache_dir: &std::path::Path,
+    instance_id: &str,
+    task_type: &TaskType,
+) -> bool {
+    if !(task_type.is_core_installation() || task_type.is_update())
+        || !crate::core::fs_utils::is_safe_single_name(instance_id)
+    {
+        return false;
+    }
+
+    let instance_dir = if task_type.is_dependency() {
+        cache_dir.join(instance_id)
+    } else {
+        versions_dir.join(instance_id)
+    };
+    let config_path = instance_dir.join("dlml.json");
+    if !tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
+        return false;
+    }
+
+    if task_type.is_dependency() {
+        if crate::core::cache::is_dependency_cache_complete(&instance_dir, instance_id).await {
+            let _ = crate::core::launcher::update_instance_config_if(
+                &instance_dir,
+                |c| !c.effective_status().is_ready(),
+                |c| c.set_status(crate::core::launcher::InstanceStatus::Ready),
+            )
+            .await;
+        } else {
+            crate::core::launcher::mark_instance_install_failed(&instance_dir).await;
+        }
+        return false;
+    }
+
+    if task_type.is_update() {
+        crate::core::launcher::update_instance_config_if(
+            &instance_dir,
+            |c| {
+                matches!(
+                    c.effective_status(),
+                    crate::core::launcher::InstanceStatus::Updating
+                        | crate::core::launcher::InstanceStatus::CancellingUpdate
+                )
+            },
+            |c| c.set_status(crate::core::launcher::InstanceStatus::Ready),
+        )
+        .await
+        .is_ok()
+    } else {
+        // Fresh installation failure: preserve directory for retry,
+        // and mark InstallFailed so it is never mistaken for Ready.
+        crate::core::launcher::update_instance_config_if(
+            &instance_dir,
+            |c| !c.effective_status().is_ready(),
+            |c| c.set_status(crate::core::launcher::InstanceStatus::InstallFailed),
+        )
+        .await
+        .is_ok()
+    }
+}
+
+async fn cleanup_orphaned_install_failed_dir_in(
+    versions_dir: &std::path::Path,
+    db: &TaskDatabase,
+    instance_id: &str,
+) -> bool {
+    if !crate::core::fs_utils::is_safe_single_name(instance_id) {
+        return false;
+    }
+
+    if let Ok(all_tasks) = db.load_all_tasks().await {
+        let has_blocking_task = all_tasks.iter().any(|task| {
+            task.task_type.instance_id().as_deref() == Some(instance_id)
+                && (task.status.is_active()
+                    || (task.status == TaskStatus::Failed
+                        && task.task_type.is_core_installation()
+                        && !task.task_type.is_update()))
+        });
+        if has_blocking_task {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    let instance_dir = versions_dir.join(instance_id);
+    if !tokio::fs::try_exists(&instance_dir).await.unwrap_or(false) {
+        return false;
+    }
+
+    if crate::core::launcher::read_instance_status_if_present(&instance_dir).await
+        != Some(crate::core::launcher::InstanceStatus::InstallFailed)
+    {
+        return false;
+    }
+
+    tracing::info!(
+        "Cleaning up orphaned failed installation directory: {}",
+        instance_id
+    );
+    match tokio::fs::remove_dir_all(&instance_dir).await {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(
+                "Failed to remove orphaned failed installation directory {}: {}",
+                crate::logger::redact::redact_user_paths(&instance_dir.display().to_string()),
+                err
+            );
+            false
+        }
     }
 }
 
@@ -1203,7 +1424,7 @@ async fn recover_stale_configs_in_root(
         };
 
         let status = config.effective_status();
-        if !status.is_busy() && !status.is_running() {
+        if !status.is_busy() && !status.is_running() && !status.is_install_failed() {
             continue;
         }
 
@@ -1217,11 +1438,12 @@ async fn recover_stale_configs_in_root(
             continue;
         }
 
-        let should_remove_dir = if is_cache_root {
-            if matches!(
+        if is_cache_root {
+            let should_remove_dir = if matches!(
                 status,
                 crate::core::launcher::InstanceStatus::Installing
                     | crate::core::launcher::InstanceStatus::CancellingInstall
+                    | crate::core::launcher::InstanceStatus::InstallFailed
             ) {
                 let is_referenced = inherited_cache_targets
                     .as_ref()
@@ -1231,58 +1453,124 @@ async fn recover_stale_configs_in_root(
                 !is_referenced || !is_complete
             } else {
                 false
-            }
-        } else if status.is_running() {
-            false
-        } else {
-            // Find all tasks related to this instance in DB
-            let mut related_tasks: Vec<&TaskState> = all_tasks
-                .iter()
-                .filter(|t| t.task_type.instance_id().as_deref() == Some(&instance_id))
-                .collect();
+            };
 
-            // Sort by updated_at descending to inspect the most recent task
-            related_tasks.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
-
-            let latest_task = related_tasks.first().copied();
-
-            latest_task.is_some_and(|t| {
-                (t.status == TaskStatus::Cancelled || t.status == TaskStatus::Cancelling)
-                    && t.task_type.is_core_installation()
-                    && !t.task_type.is_update()
-            })
-        };
-
-        if should_remove_dir {
-            tracing::info!(
-                "Startup recovery: removing leftover directory of interrupted {} installation: {}",
-                if is_cache_root { "dependency cache" } else { "fresh" },
-                instance_id
-            );
-            if let Err(err) = tokio::fs::remove_dir_all(&path).await {
-                tracing::warn!(
-                    "Startup recovery: failed to remove leftover dir {}: {}",
-                    crate::logger::redact::redact_user_paths(&path.display().to_string()),
-                    err
+            if should_remove_dir {
+                tracing::info!(
+                    "Startup recovery: removing leftover directory of interrupted dependency cache installation: {}",
+                    instance_id
                 );
-                if tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
-                    let _ = crate::core::launcher::update_instance_config(&path, |cfg| {
-                        cfg.set_status(crate::core::launcher::InstanceStatus::Ready);
-                    })
-                    .await;
+                if let Err(err) = tokio::fs::remove_dir_all(&path).await {
+                    tracing::warn!(
+                        "Startup recovery: failed to remove leftover dir {}: {}",
+                        crate::logger::redact::redact_user_paths(&path.display().to_string()),
+                        err
+                    );
+                    if tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
+                        crate::core::launcher::mark_instance_install_failed(&path).await;
+                    }
+                }
+            } else {
+                tracing::info!(
+                    "Startup recovery: resetting stale status ({:?}) for dependency cache: {}",
+                    status,
+                    instance_id
+                );
+                let _ = crate::core::launcher::update_instance_config(&path, |cfg| {
+                    cfg.set_status(crate::core::launcher::InstanceStatus::Ready);
+                })
+                .await;
+            }
+            continue;
+        }
+
+        // Find core installation / update tasks related to this instance in DB
+        let mut related_tasks: Vec<&TaskState> = all_tasks
+            .iter()
+            .filter(|t| {
+                t.task_type.instance_id().as_deref() == Some(&instance_id)
+                    && (t.task_type.is_core_installation() || t.task_type.is_update())
+            })
+            .collect();
+
+        // Sort by latest (updated_at, then created_at) descending
+        related_tasks.sort_by_key(|a| std::cmp::Reverse((a.updated_at, a.created_at)));
+
+        let latest_task = related_tasks.first().copied();
+        let has_retryable_fresh_install_task = related_tasks.iter().any(|t| {
+            t.status == TaskStatus::Failed
+                && t.task_type.is_core_installation()
+                && !t.task_type.is_update()
+        });
+
+        enum RecoveryAction {
+            RemoveDir,
+            MarkInstallFailed,
+            ResetReady,
+            KeepAsIs,
+        }
+
+        let action = match status {
+            crate::core::launcher::InstanceStatus::Running
+            | crate::core::launcher::InstanceStatus::Updating
+            | crate::core::launcher::InstanceStatus::CancellingUpdate => RecoveryAction::ResetReady,
+            crate::core::launcher::InstanceStatus::CancellingInstall => RecoveryAction::RemoveDir,
+            crate::core::launcher::InstanceStatus::Installing => {
+                if latest_task.is_some_and(|t| {
+                    matches!(t.status, TaskStatus::Cancelled | TaskStatus::Cancelling)
+                }) || !has_retryable_fresh_install_task
+                {
+                    RecoveryAction::RemoveDir
+                } else {
+                    RecoveryAction::MarkInstallFailed
                 }
             }
-        } else {
-            tracing::info!(
-                "Startup recovery: resetting stale status ({:?}) for {}: {}",
-                status,
-                if is_cache_root { "dependency cache" } else { "instance" },
-                instance_id
-            );
-            let _ = crate::core::launcher::update_instance_config(&path, |cfg| {
-                cfg.set_status(crate::core::launcher::InstanceStatus::Ready);
-            })
-            .await;
+            crate::core::launcher::InstanceStatus::InstallFailed => {
+                if has_retryable_fresh_install_task {
+                    RecoveryAction::KeepAsIs
+                } else {
+                    RecoveryAction::RemoveDir
+                }
+            }
+            crate::core::launcher::InstanceStatus::Ready => RecoveryAction::KeepAsIs,
+        };
+
+        match action {
+            RecoveryAction::RemoveDir => {
+                tracing::info!(
+                    "Startup recovery: removing leftover directory of interrupted fresh installation: {}",
+                    instance_id
+                );
+                if let Err(err) = tokio::fs::remove_dir_all(&path).await {
+                    tracing::warn!(
+                        "Startup recovery: failed to remove leftover dir {}: {}",
+                        crate::logger::redact::redact_user_paths(&path.display().to_string()),
+                        err
+                    );
+                    if tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
+                        crate::core::launcher::mark_instance_install_failed(&path).await;
+                    }
+                }
+            }
+            RecoveryAction::MarkInstallFailed => {
+                tracing::info!(
+                    "Startup recovery: marking interrupted fresh installation as InstallFailed for retry: {}",
+                    instance_id
+                );
+                crate::core::launcher::mark_instance_install_failed(&path).await;
+            }
+            RecoveryAction::ResetReady => {
+                tracing::info!(
+                    "Startup recovery: resetting stale status ({:?}) for instance: {}",
+                    status,
+                    instance_id
+                );
+                let _ = crate::core::launcher::update_instance_config(&path, |cfg| {
+                    cfg.set_status(crate::core::launcher::InstanceStatus::Ready);
+                })
+                .await;
+            }
+            RecoveryAction::KeepAsIs => {}
         }
     }
 }
@@ -1419,7 +1707,205 @@ mod tests {
 
         let content = tokio::fs::read_to_string(inst_dir.join("dlml.json")).await.unwrap();
         let loaded: crate::core::launcher::InstanceConfig = serde_json::from_str(&content).unwrap();
-        assert_eq!(loaded.status, crate::core::launcher::InstanceStatus::Ready);
+        assert_eq!(loaded.status, crate::core::launcher::InstanceStatus::InstallFailed);
+    }
+
+    #[tokio::test]
+    async fn test_recover_stale_instances_comprehensive_install_failed_and_external() {
+        let temp = tempdir().expect("tempdir");
+        let versions_dir = temp.path().join("versions");
+        tokio::fs::create_dir_all(&versions_dir).await.unwrap();
+
+        let db = TaskDatabase::new(temp.path().join("tasks.db")).await.expect("db");
+
+        // 1. Installing without any Failed task -> removed
+        let installing_orphan = versions_dir.join("installing_no_task");
+        tokio::fs::create_dir_all(&installing_orphan).await.unwrap();
+        crate::core::launcher::write_instance_config_atomic(
+            &installing_orphan.join("dlml.json"),
+            &crate::core::launcher::InstanceConfig {
+                status: crate::core::launcher::InstanceStatus::Installing,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 2. CancellingInstall -> removed
+        let cancelling_install = versions_dir.join("cancelling_install");
+        tokio::fs::create_dir_all(&cancelling_install).await.unwrap();
+        crate::core::launcher::write_instance_config_atomic(
+            &cancelling_install.join("dlml.json"),
+            &crate::core::launcher::InstanceConfig {
+                status: crate::core::launcher::InstanceStatus::CancellingInstall,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 3. InstallFailed with retryable Failed fresh install task -> preserved as InstallFailed
+        let failed_with_task = versions_dir.join("failed_with_task");
+        tokio::fs::create_dir_all(&failed_with_task).await.unwrap();
+        crate::core::launcher::write_instance_config_atomic(
+            &failed_with_task.join("dlml.json"),
+            &crate::core::launcher::InstanceConfig {
+                status: crate::core::launcher::InstanceStatus::InstallFailed,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut failed_task = TaskState::new(
+            "task_failed_modpack".to_string(),
+            TaskType::InstallModpack {
+                zip_path: "pack.zip".to_string(),
+                instance_name: "failed_with_task".to_string(),
+                is_update: false,
+                project_id: None,
+                server_id: None,
+                pack_version_id: None,
+                pack_file_name: None,
+            },
+        );
+        failed_task.status = TaskStatus::Failed;
+        db.save_task(&failed_task).await.unwrap();
+
+        // 4. InstallFailed without any Failed task (e.g. history cleared) -> removed
+        let failed_orphan = versions_dir.join("failed_orphan");
+        tokio::fs::create_dir_all(&failed_orphan).await.unwrap();
+        crate::core::launcher::write_instance_config_atomic(
+            &failed_orphan.join("dlml.json"),
+            &crate::core::launcher::InstanceConfig {
+                status: crate::core::launcher::InstanceStatus::InstallFailed,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 5. External-launcher directory (no dlml.json) -> completely untouched
+        let external_dir = versions_dir.join("external_hmcl");
+        tokio::fs::create_dir_all(&external_dir).await.unwrap();
+        tokio::fs::write(external_dir.join("external_hmcl.json"), r#"{"id":"external_hmcl"}"#)
+            .await
+            .unwrap();
+
+        let active_tasks = RwLock::new(HashMap::new());
+        recover_stale_instances_internal(&versions_dir, &db, &active_tasks).await;
+
+        assert!(!tokio::fs::try_exists(&installing_orphan).await.unwrap());
+        assert!(!tokio::fs::try_exists(&cancelling_install).await.unwrap());
+        assert!(tokio::fs::try_exists(&failed_with_task).await.unwrap());
+        assert_eq!(
+            crate::core::launcher::read_instance_status_if_present(&failed_with_task).await,
+            Some(crate::core::launcher::InstanceStatus::InstallFailed)
+        );
+        assert!(!tokio::fs::try_exists(&failed_orphan).await.unwrap());
+        assert!(tokio::fs::try_exists(&external_dir).await.unwrap());
+        assert!(tokio::fs::try_exists(external_dir.join("external_hmcl.json")).await.unwrap());
+        assert!(!tokio::fs::try_exists(external_dir.join("dlml.json")).await.unwrap());
+
+        // 6. After deleting the failed task from DB, cleanup_orphaned_install_failed_dir_in removes it
+        db.delete_task("task_failed_modpack".to_string()).await.unwrap();
+        assert!(cleanup_orphaned_install_failed_dir_in(&versions_dir, &db, "failed_with_task").await);
+        assert!(!tokio::fs::try_exists(&failed_with_task).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_apply_task_failure_to_instance_dir_semantics() {
+        let temp = tempdir().expect("tempdir");
+        let versions_dir = temp.path().join("versions");
+        let cache_dir = temp.path().join("cache");
+        tokio::fs::create_dir_all(&versions_dir).await.unwrap();
+        tokio::fs::create_dir_all(&cache_dir).await.unwrap();
+
+        // 1. Fresh install failure -> Installing becomes InstallFailed (NEVER Ready)
+        let fresh_dir = versions_dir.join("fresh_pack");
+        tokio::fs::create_dir_all(&fresh_dir).await.unwrap();
+        crate::core::launcher::write_instance_config_atomic(
+            &fresh_dir.join("dlml.json"),
+            &crate::core::launcher::InstanceConfig {
+                status: crate::core::launcher::InstanceStatus::Installing,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let fresh_task = TaskType::InstallModpack {
+            zip_path: "p.zip".into(),
+            instance_name: "fresh_pack".into(),
+            is_update: false,
+            project_id: None,
+            server_id: None,
+            pack_version_id: None,
+            pack_file_name: None,
+        };
+        assert!(apply_task_failure_to_instance_dir(&versions_dir, &cache_dir, "fresh_pack", &fresh_task).await);
+        assert_eq!(
+            crate::core::launcher::read_instance_status_if_present(&fresh_dir).await,
+            Some(crate::core::launcher::InstanceStatus::InstallFailed)
+        );
+
+        // 2. Update failure -> Updating resets back to Ready
+        let update_dir = versions_dir.join("update_pack");
+        tokio::fs::create_dir_all(&update_dir).await.unwrap();
+        crate::core::launcher::write_instance_config_atomic(
+            &update_dir.join("dlml.json"),
+            &crate::core::launcher::InstanceConfig {
+                status: crate::core::launcher::InstanceStatus::Updating,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let update_task = TaskType::InstallModpack {
+            zip_path: "p.zip".into(),
+            instance_name: "update_pack".into(),
+            is_update: true,
+            project_id: None,
+            server_id: None,
+            pack_version_id: None,
+            pack_file_name: None,
+        };
+        assert!(apply_task_failure_to_instance_dir(&versions_dir, &cache_dir, "update_pack", &update_task).await);
+        assert_eq!(
+            crate::core::launcher::read_instance_status_if_present(&update_dir).await,
+            Some(crate::core::launcher::InstanceStatus::Ready)
+        );
+
+        // 3. Non-core task failure (InstallMod) must NOT alter instance dlml.json status
+        let mod_inst_dir = versions_dir.join("mod_target");
+        tokio::fs::create_dir_all(&mod_inst_dir).await.unwrap();
+        crate::core::launcher::write_instance_config_atomic(
+            &mod_inst_dir.join("dlml.json"),
+            &crate::core::launcher::InstanceConfig {
+                status: crate::core::launcher::InstanceStatus::Installing,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mod_task = TaskType::InstallMod {
+            source: "modrinth".into(),
+            project_id: "p1".into(),
+            mod_name: None,
+            instance_id: Some("mod_target".into()),
+            target_dir: None,
+            download_url: "https://example.com/a.jar".into(),
+            file_id: "f1".into(),
+            dependencies: None,
+            keep_both: None,
+            fail_on_duplicate: None,
+            slug: None,
+            original_filename: None,
+            version_number: None,
+        };
+        assert!(!apply_task_failure_to_instance_dir(&versions_dir, &cache_dir, "mod_target", &mod_task).await);
+        assert_eq!(
+            crate::core::launcher::read_instance_status_if_present(&mod_inst_dir).await,
+            Some(crate::core::launcher::InstanceStatus::Installing)
+        );
     }
 
     #[tokio::test]

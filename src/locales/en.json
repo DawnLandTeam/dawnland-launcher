@@ -308,6 +308,7 @@
     "cancelling": "Cancelling...",
     "cancellingUpdate": "Cancelling update...",
     "cancellingInstall": "Cancelling installation...",
+    "installFailed": "Installation failed",
     "updating": "Updating...",
     "installing": "Installing...",
     "running": "Running",

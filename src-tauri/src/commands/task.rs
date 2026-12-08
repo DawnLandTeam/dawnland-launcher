@@ -47,6 +47,7 @@ struct RetryInstancePrecreate {
     dir_existed: bool,
     config_existed: bool,
     is_update: bool,
+    previous_status: Option<crate::models::instance::InstanceStatus>,
     _startup_guard: crate::core::task::manager::InstanceStartupGuard,
 }
 
@@ -59,6 +60,9 @@ async fn prepare_retry_instance_dir(
     if !crate::core::fs_utils::is_safe_single_name(target_name) {
         return Err(DawnlandError::Unknown("Invalid instance name".to_string()).into());
     }
+    if task_manager.is_instance_starting(target_name) || task_manager.is_instance_busy(target_name).await {
+        return Err(DawnlandError::Unknown(format!("CONFLICTING_TASK:{}", target_name)).into());
+    }
     let startup_guard = task_manager.start_instance_install(target_name);
     let dir = if is_dependency {
         crate::core::mojang::get_dawnland_cache().join(target_name)
@@ -69,6 +73,11 @@ async fn prepare_retry_instance_dir(
     };
     let dir_existed = dir.exists();
     let config_existed = dir.join("dlml.json").exists();
+    let previous_status = if config_existed {
+        crate::core::launcher::read_instance_status_if_present(&dir).await
+    } else {
+        None
+    };
     let _ = tokio::fs::create_dir_all(&dir).await;
     if is_update {
         let _ = crate::core::launcher::InstanceConfig::ensure_updating(&dir).await;
@@ -82,6 +91,7 @@ async fn prepare_retry_instance_dir(
         dir_existed,
         config_existed,
         is_update,
+        previous_status,
         _startup_guard: startup_guard,
     })
 }
@@ -104,6 +114,7 @@ async fn spawn_retry_with_rollback<T: crate::core::task::ExecutableTask + 'stati
                 prep.dir_existed,
                 prep.config_existed,
                 prep.is_update,
+                prep.previous_status,
             )
             .await;
             Err(DawnlandError::Unknown(e.to_string()).into())

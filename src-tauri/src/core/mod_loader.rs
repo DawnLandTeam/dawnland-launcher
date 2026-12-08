@@ -315,9 +315,11 @@ where
                 .await;
                 let _ = tokio::fs::remove_file(rollback.config_bak).await;
             }
-            let _ = crate::core::launcher::update_instance_config(rollback.instance_dir, |c| {
-                c.set_status(crate::core::launcher::InstanceStatus::Ready);
-            })
+            let _ = crate::core::launcher::update_instance_config_if(
+                rollback.instance_dir,
+                |c| c.effective_status().is_busy(),
+                |c| c.set_status(crate::core::launcher::InstanceStatus::Ready),
+            )
             .await;
         } else if let Some(pre_state) = dep_pre_state.as_ref() {
             crate::core::cache::cleanup_failed_dependency_cache(
@@ -330,7 +332,16 @@ where
             .await
             .unwrap_or(false)
         {
-            let _ = tokio::fs::remove_dir_all(rollback.instance_dir).await;
+            if let Err(err) = tokio::fs::remove_dir_all(rollback.instance_dir).await {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        "Failed to remove failed fresh loader directory {:?}: {}",
+                        rollback.instance_dir,
+                        err
+                    );
+                    crate::core::launcher::mark_instance_install_failed(rollback.instance_dir).await;
+                }
+            }
         }
     } else if rollback.is_existing {
         let _ = tokio::fs::remove_file(rollback.json_bak).await;
