@@ -50,16 +50,23 @@ impl TaskDatabase {
                 Ok(())
             })
             .await;
-        // Cleanup interrupted tasks (tasks that were running when the app was closed)
+        // Cleanup interrupted tasks (tasks that were running or cancelling when the app was closed)
         conn.call(|conn| -> ::rusqlite::Result<()> {
             conn.execute(
-                "UPDATE tasks SET status = ?1, error = ?2 WHERE status IN (?3, ?4, ?5, ?6)",
+                "UPDATE tasks SET status = ?1, error = ?2 WHERE status IN (?3, ?4, ?5)",
                 (
                     "\"Failed\"",
                     "Task interrupted by application exit",
                     "\"Pending\"",
                     "\"Running\"",
                     "\"Paused\"",
+                ),
+            )?;
+            conn.execute(
+                "UPDATE tasks SET status = ?1, error = ?2 WHERE status = ?3",
+                (
+                    "\"Cancelled\"",
+                    "Task cancellation interrupted by application exit",
                     "\"Cancelling\"",
                 ),
             )?;
@@ -178,5 +185,63 @@ impl TaskDatabase {
             })
             .await
             .map_err(|e| TaskError::Database(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::task::state::{TaskStatus, TaskType};
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn test_startup_cleanup_marks_cancelling_as_cancelled_and_running_as_failed() {
+        let temp = tempdir().expect("tempdir");
+        let db_path = temp.path().join("tasks.db");
+
+        {
+            let db = TaskDatabase::new(db_path.clone()).await.expect("open db");
+            let mut running = TaskState::new(
+                "running_task".to_string(),
+                TaskType::Generic {
+                    name: "Running".to_string(),
+                },
+            );
+            running.status = TaskStatus::Running;
+            db.save_task(&running).await.expect("save running");
+
+            let mut pending = TaskState::new(
+                "pending_task".to_string(),
+                TaskType::Generic {
+                    name: "Pending".to_string(),
+                },
+            );
+            pending.status = TaskStatus::Pending;
+            db.save_task(&pending).await.expect("save pending");
+
+            let mut cancelling = TaskState::new(
+                "cancelling_task".to_string(),
+                TaskType::Generic {
+                    name: "Cancelling".to_string(),
+                },
+            );
+            cancelling.status = TaskStatus::Cancelling;
+            db.save_task(&cancelling).await.expect("save cancelling");
+        }
+
+        // Re-open DB to trigger startup interrupted-task cleanup
+        let reopened = TaskDatabase::new(db_path).await.expect("reopen db");
+        assert_eq!(
+            reopened.get_task("running_task").await.unwrap().unwrap().status,
+            TaskStatus::Failed
+        );
+        assert_eq!(
+            reopened.get_task("pending_task").await.unwrap().unwrap().status,
+            TaskStatus::Failed
+        );
+        assert_eq!(
+            reopened.get_task("cancelling_task").await.unwrap().unwrap().status,
+            TaskStatus::Cancelled
+        );
     }
 }

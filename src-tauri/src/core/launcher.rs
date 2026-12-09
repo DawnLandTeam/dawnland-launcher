@@ -841,6 +841,9 @@ impl InstanceConfig {
             "is_updating",
             "isCancelling",
             "is_cancelling",
+            "installFailed",
+            "install_failed",
+            "installFailedHiddenCompat",
         ] {
             if self.extra.remove(*key).is_some() {
                 removed = true;
@@ -849,9 +852,22 @@ impl InstanceConfig {
         removed
     }
 
-    /// Migrates any legacy status flags in `extra` to `status` if `status` is `Ready`,
-    /// and removes them from `extra` so they are not preserved in serialized JSON.
+    /// Migrates any legacy status flags or compatibility markers in `extra` to `status`,
+    /// and removes them from `extra` so they are not preserved directly in memory.
     pub fn cleanup_legacy_status_fields(&mut self) -> bool {
+        let persisted_install_failed = self
+            .extra
+            .remove("installFailed")
+            .or_else(|| self.extra.remove("install_failed"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let hidden_from_install_failed_compat = self
+            .extra
+            .remove("installFailedHiddenCompat")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
         let legacy_cancelling = self
             .extra
             .remove("isCancelling")
@@ -875,7 +891,12 @@ impl InstanceConfig {
 
         let had_active_legacy_flags = legacy_cancelling || legacy_updating || legacy_installing;
 
-        if self.status == InstanceStatus::Ready && had_active_legacy_flags {
+        if persisted_install_failed {
+            self.status = InstanceStatus::InstallFailed;
+            if hidden_from_install_failed_compat {
+                self.hidden = false;
+            }
+        } else if self.status == InstanceStatus::Ready && had_active_legacy_flags {
             if legacy_cancelling {
                 if legacy_updating {
                     self.status = InstanceStatus::CancellingUpdate;
@@ -891,7 +912,10 @@ impl InstanceConfig {
 
         let removed_others = self.remove_legacy_status_fields();
 
-        had_active_legacy_flags || removed_others
+        persisted_install_failed
+            || hidden_from_install_failed_compat
+            || had_active_legacy_flags
+            || removed_others
     }
 
     /// Checks if a raw JSON string contains any legacy status field keys or legacy "idle" status value.
@@ -956,11 +980,31 @@ static INSTANCE_CONFIG_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// Atomically commits instance config to disk via temporary file and atomic rename.
+///
+/// Persists `InstanceStatus::InstallFailed` using backward-compatible fields
+/// (`"status": "installing"`, `"hidden": true`, `"installFailed": true`) so older clients
+/// that map unknown status strings to `Ready` cannot show or launch an incomplete install.
 pub async fn write_instance_config_atomic(
     config_path: &Path,
     config: &InstanceConfig,
 ) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(config)
+    let mut persisted = config.clone();
+    persisted.remove_legacy_status_fields();
+    if persisted.status == InstanceStatus::InstallFailed {
+        persisted.status = InstanceStatus::Installing;
+        persisted
+            .extra
+            .insert("installFailed".to_string(), serde_json::Value::Bool(true));
+        if !persisted.hidden {
+            persisted.hidden = true;
+            persisted.extra.insert(
+                "installFailedHiddenCompat".to_string(),
+                serde_json::Value::Bool(true),
+            );
+        }
+    }
+
+    let json = serde_json::to_string_pretty(&persisted)
         .map_err(|e| format!("Failed to serialize instance config: {}", e))?;
     crate::core::fs_utils::write_file_atomic(config_path, json.as_bytes())
         .await
@@ -1055,9 +1099,7 @@ impl InstanceConfig {
         }
         update_instance_config(instance_dir, |config| {
             config.set_status(InstanceStatus::Installing);
-            if is_dependency {
-                config.hidden = true;
-            }
+            config.hidden = is_dependency;
         })
         .await
         .map(|_| ())
@@ -1066,12 +1108,155 @@ impl InstanceConfig {
     pub async fn ensure_updating(
         instance_dir: &std::path::Path,
     ) -> Result<(), String> {
-        update_instance_config(instance_dir, |config| {
-            config.set_status(InstanceStatus::Updating);
-        })
-        .await
-        .map(|_| ())
+        let _guard = INSTANCE_CONFIG_LOCK.lock().await;
+        let config_path = instance_dir.join(CONFIG_FILENAME);
+        let mut config: InstanceConfig = if config_path.exists() {
+            let content = tokio::fs::read_to_string(&config_path)
+                .await
+                .map_err(|e| format!("Failed to read instance config: {}", e))?;
+            serde_json::from_str(&content)
+                .map_err(|e| format!("Failed to parse instance config: {}", e))?
+        } else {
+            InstanceConfig::default()
+        };
+
+        match config.effective_status() {
+            InstanceStatus::Ready | InstanceStatus::Updating => {}
+            InstanceStatus::InstallFailed => {
+                return Err("Cannot update instance because its installation failed".to_string());
+            }
+            InstanceStatus::Installing
+            | InstanceStatus::CancellingInstall
+            | InstanceStatus::CancellingUpdate => {
+                return Err(
+                    "Cannot update instance while another installation or cancellation is in progress"
+                        .to_string(),
+                );
+            }
+            InstanceStatus::Running => {
+                return Err("GAME_IS_RUNNING".to_string());
+            }
+        }
+
+        if config.window_width == 0 {
+            config.window_width = DEFAULT_WINDOW_WIDTH;
+        }
+        if config.window_height == 0 {
+            config.window_height = DEFAULT_WINDOW_HEIGHT;
+        }
+        if config.window_behavior.is_empty() {
+            config.window_behavior = default_window_behavior();
+        }
+        config.set_status(InstanceStatus::Updating);
+
+        if !instance_dir.exists() {
+            tokio::fs::create_dir_all(instance_dir)
+                .await
+                .map_err(|e| format!("Failed to create instance directory: {}", e))?;
+        }
+
+        write_instance_config_atomic(&config_path, &config).await
     }
+}
+
+/// Reads `status` from `dlml.json` under `INSTANCE_CONFIG_LOCK` if `dlml.json` exists and parses cleanly.
+/// Returns `None` when `dlml.json` does not exist (e.g. external-launcher instances) or cannot be parsed.
+pub async fn read_instance_status_if_present(instance_dir: &Path) -> Option<InstanceStatus> {
+    let _guard = INSTANCE_CONFIG_LOCK.lock().await;
+    let config_path = instance_dir.join(CONFIG_FILENAME);
+    if !tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
+        return None;
+    }
+    let content = tokio::fs::read_to_string(&config_path).await.ok()?;
+    let config: InstanceConfig = serde_json::from_str(&content).ok()?;
+    Some(config.effective_status())
+}
+
+/// Marks an existing `dlml.json` in `instance_dir` as `InstanceStatus::InstallFailed`.
+/// Never creates `dlml.json` in directories that do not already have one.
+pub async fn mark_instance_install_failed(instance_dir: &Path) {
+    let _ = update_instance_config_if(
+        instance_dir,
+        |_| true,
+        |config| {
+            config.set_status(InstanceStatus::InstallFailed);
+        },
+    )
+    .await;
+}
+
+/// Validates and prepares `instance_dir` for a fresh installation.
+///
+/// Only removes an existing non-dependency directory when it is explicitly owned by
+/// Dawnland and marked `InstanceStatus::InstallFailed` in `dlml.json`. External-launcher
+/// directories (missing `dlml.json`) and valid/busy Dawnland instances are strictly rejected.
+pub async fn prepare_fresh_install_dir(
+    instance_dir: &Path,
+    instance_name: &str,
+    is_dependency: bool,
+) -> Result<(bool, bool, Option<InstanceStatus>), String> {
+    prepare_fresh_install_dir_with_setup(instance_dir, instance_name, is_dependency, || {
+        InstanceConfig::ensure_installing(instance_dir, is_dependency)
+    })
+    .await
+}
+
+async fn prepare_fresh_install_dir_with_setup<F, Fut>(
+    instance_dir: &Path,
+    instance_name: &str,
+    is_dependency: bool,
+    init_config: F,
+) -> Result<(bool, bool, Option<InstanceStatus>), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let instance_lock = crate::core::drop_install::get_instance_lock(instance_name);
+    let _guard = instance_lock.lock().await;
+
+    if !is_dependency && tokio::fs::try_exists(instance_dir).await.unwrap_or(false) {
+        let existing_status = read_instance_status_if_present(instance_dir).await;
+        if existing_status == Some(InstanceStatus::InstallFailed) {
+            tracing::info!(
+                "Removing previous failed installation directory for '{}' before fresh install",
+                instance_name
+            );
+            tokio::fs::remove_dir_all(instance_dir).await.map_err(|e| {
+                format!(
+                    "Failed to clean up previous failed installation '{}': {}",
+                    instance_name, e
+                )
+            })?;
+        } else {
+            return Err(format!("Instance with name '{}' already exists", instance_name));
+        }
+    }
+
+    let dir_existed = tokio::fs::try_exists(instance_dir).await.unwrap_or(false);
+    let config_path = instance_dir.join(CONFIG_FILENAME);
+    let config_existed = tokio::fs::try_exists(&config_path).await.unwrap_or(false);
+    let previous_status = if config_existed {
+        read_instance_status_if_present(instance_dir).await
+    } else {
+        None
+    };
+
+    tokio::fs::create_dir_all(instance_dir)
+        .await
+        .map_err(|e| format!("Failed to create instance directory: {}", e))?;
+    if let Err(err) = init_config().await {
+        rollback_precreated_instance_status(
+            instance_dir,
+            dir_existed,
+            config_existed,
+            false,
+            previous_status,
+        )
+        .await;
+        return Err(err);
+    }
+
+    Ok((dir_existed, config_existed, previous_status))
 }
 
 /// Roll back pre-created or status-flagged instance metadata if spawning the backing task fails.
@@ -1080,6 +1265,7 @@ pub async fn rollback_precreated_instance_status(
     dir_existed: bool,
     config_existed: bool,
     is_update: bool,
+    previous_status: Option<InstanceStatus>,
 ) {
     if !is_update && !dir_existed {
         match tokio::fs::remove_dir_all(instance_dir).await {
@@ -1091,22 +1277,36 @@ pub async fn rollback_precreated_instance_status(
                     crate::logger::redact::redact_user_paths(&instance_dir.display().to_string()),
                     err
                 );
+                mark_instance_install_failed(instance_dir).await;
+                return;
             }
         }
     }
 
     let config_path = instance_dir.join(CONFIG_FILENAME);
     if !is_update && !config_existed {
-        let _ = tokio::fs::remove_file(&config_path).await;
+        if let Err(err) = tokio::fs::remove_file(&config_path).await {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                mark_instance_install_failed(instance_dir).await;
+            }
+        }
         return;
     }
 
-    if tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
-        let _ = update_instance_config(instance_dir, |config| {
-            config.set_status(InstanceStatus::Ready);
-        })
-        .await;
-    }
+    let restore_status = match previous_status {
+        Some(s) if !s.is_busy() => s,
+        _ if is_update => InstanceStatus::Ready,
+        _ => InstanceStatus::InstallFailed,
+    };
+
+    let _ = update_instance_config_if(
+        instance_dir,
+        |_| true,
+        |config| {
+            config.set_status(restore_status);
+        },
+    )
+    .await;
 }
 
 fn default_window_width() -> u32 {
@@ -3011,6 +3211,15 @@ pub async fn launch_instance(
 
     // Version isolation: Use instance-specific directory for game data
     let instance_dir = base_dir.join("versions").join(&version_id);
+
+    if let Some(disk_status) = read_instance_status_if_present(&instance_dir).await {
+        if disk_status.is_busy() {
+            return Err(DawnlandError::Unknown("INSTANCE_BUSY".to_string()).into());
+        }
+        if disk_status.is_install_failed() {
+            return Err(DawnlandError::Unknown("INSTANCE_INSTALL_FAILED".to_string()).into());
+        }
+    }
 
     // Apply global game settings before launch
     apply_global_game_settings(&instance_dir).await;
@@ -5000,7 +5209,7 @@ mod tests {
         write_instance_config_atomic(&fresh_dir.join("dlml.json"), &fresh_cfg)
             .await
             .unwrap();
-        rollback_precreated_instance_status(&fresh_dir, false, false, false).await;
+        rollback_precreated_instance_status(&fresh_dir, false, false, false, None).await;
         assert!(!fresh_dir.exists());
 
         // Case 2: Update on an existing instance -> preserves directory and resets status to Ready.
@@ -5013,9 +5222,391 @@ mod tests {
         write_instance_config_atomic(&existing_dir.join("dlml.json"), &updating_cfg)
             .await
             .unwrap();
-        rollback_precreated_instance_status(&existing_dir, true, true, true).await;
+        rollback_precreated_instance_status(
+            &existing_dir,
+            true,
+            true,
+            true,
+            Some(InstanceStatus::Ready),
+        )
+        .await;
         assert!(existing_dir.exists());
         let loaded = get_instance_config_at(&existing_dir).await.unwrap();
         assert_eq!(loaded.status, InstanceStatus::Ready);
+
+        // Case 3: Retry on an InstallFailed instance -> preserves directory and restores InstallFailed.
+        let failed_dir = temp.path().join("failed_retry_inst");
+        tokio::fs::create_dir_all(&failed_dir).await.unwrap();
+        let retrying_cfg = InstanceConfig {
+            status: InstanceStatus::Installing,
+            ..Default::default()
+        };
+        write_instance_config_atomic(&failed_dir.join("dlml.json"), &retrying_cfg)
+            .await
+            .unwrap();
+        rollback_precreated_instance_status(
+            &failed_dir,
+            true,
+            true,
+            false,
+            Some(InstanceStatus::InstallFailed),
+        )
+        .await;
+        assert!(failed_dir.exists());
+        let loaded_failed = get_instance_config_at(&failed_dir).await.unwrap();
+        assert_eq!(loaded_failed.status, InstanceStatus::InstallFailed);
+    }
+
+    #[tokio::test]
+    async fn test_prepare_fresh_install_dir_respects_external_and_replaces_failed() {
+        use tempfile::tempdir;
+
+        let _cache_guard = crate::core::cache::CACHE_TEST_MUTEX.lock().await;
+        let temp = tempdir().expect("tempdir");
+
+        // 1. External-launcher directory (no dlml.json) must NEVER be overwritten or deleted
+        let external_dir = temp.path().join("external_inst");
+        tokio::fs::create_dir_all(&external_dir).await.unwrap();
+        tokio::fs::write(external_dir.join("external_inst.json"), r#"{"id":"external_inst"}"#)
+            .await
+            .unwrap();
+        let res = prepare_fresh_install_dir(&external_dir, "external_inst", false).await;
+        assert!(res.is_err());
+        assert!(external_dir.join("external_inst.json").exists());
+        assert!(!external_dir.join("dlml.json").exists());
+
+        // 2. Ready Dawnland instance must be rejected
+        let ready_dir = temp.path().join("ready_inst");
+        tokio::fs::create_dir_all(&ready_dir).await.unwrap();
+        write_instance_config_atomic(
+            &ready_dir.join("dlml.json"),
+            &InstanceConfig {
+                status: InstanceStatus::Ready,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(prepare_fresh_install_dir(&ready_dir, "ready_inst", false)
+            .await
+            .is_err());
+
+        // 3. InstallFailed Dawnland directory is safely replaced and marked Installing
+        let failed_dir = temp.path().join("failed_inst");
+        tokio::fs::create_dir_all(&failed_dir).await.unwrap();
+        tokio::fs::write(failed_dir.join("leftover.txt"), b"partial")
+            .await
+            .unwrap();
+        write_instance_config_atomic(
+            &failed_dir.join("dlml.json"),
+            &InstanceConfig {
+                status: InstanceStatus::InstallFailed,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (dir_existed, config_existed, prev) =
+            prepare_fresh_install_dir(&failed_dir, "failed_inst", false)
+                .await
+                .expect("should replace InstallFailed dir");
+        assert!(!dir_existed);
+        assert!(!config_existed);
+        assert_eq!(prev, None);
+        assert!(!failed_dir.join("leftover.txt").exists());
+        assert_eq!(
+            read_instance_status_if_present(&failed_dir).await,
+            Some(InstanceStatus::Installing)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_fresh_install_dir_serializes_concurrent_absent_calls() {
+        use tempfile::tempdir;
+
+        let _cache_guard = crate::core::cache::CACHE_TEST_MUTEX.lock().await;
+        let temp = tempdir().expect("tempdir");
+        let target_dir = temp.path().join("concurrent_absent_inst");
+        assert!(!target_dir.exists());
+
+        let (res1, res2) = tokio::join!(
+            prepare_fresh_install_dir(&target_dir, "concurrent_absent_inst", false),
+            prepare_fresh_install_dir(&target_dir, "concurrent_absent_inst", false),
+        );
+
+        let successes = [&res1, &res2].iter().filter(|r| r.is_ok()).count();
+        let failures: Vec<_> = [&res1, &res2]
+            .into_iter()
+            .filter_map(|r| r.as_ref().err())
+            .collect();
+
+        assert_eq!(successes, 1, "exactly one concurrent call may succeed");
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("already exists"), "unexpected err: {}", failures[0]);
+        assert_eq!(
+            read_instance_status_if_present(&target_dir).await,
+            Some(InstanceStatus::Installing)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_fresh_install_dir_rolls_back_replacement_on_config_write_failure() {
+        use tempfile::tempdir;
+
+        let _cache_guard = crate::core::cache::CACHE_TEST_MUTEX.lock().await;
+        let temp = tempdir().expect("tempdir");
+
+        // 1. Replacing an InstallFailed directory must remove the incomplete replacement dir on error
+        let failed_dir = temp.path().join("failed_rollback_inst");
+        tokio::fs::create_dir_all(&failed_dir).await.unwrap();
+        tokio::fs::write(failed_dir.join("leftover.txt"), b"partial")
+            .await
+            .unwrap();
+        write_instance_config_atomic(
+            &failed_dir.join("dlml.json"),
+            &InstanceConfig {
+                status: InstanceStatus::InstallFailed,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let err = prepare_fresh_install_dir_with_setup(
+            &failed_dir,
+            "failed_rollback_inst",
+            false,
+            || async { Err("simulated dlml.json write failure".to_string()) },
+        )
+        .await
+        .expect_err("config setup failure should propagate");
+        assert!(
+            err.contains("simulated dlml.json write failure"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(
+            !failed_dir.exists(),
+            "incomplete replacement directory without dlml.json must be removed"
+        );
+
+        // Subsequent fresh install must succeed rather than failing with "already exists"
+        prepare_fresh_install_dir(&failed_dir, "failed_rollback_inst", false)
+            .await
+            .expect("subsequent fresh install should succeed");
+        assert_eq!(
+            read_instance_status_if_present(&failed_dir).await,
+            Some(InstanceStatus::Installing)
+        );
+
+        // 2. Previously absent directory must also be removed if config setup fails
+        let absent_dir = temp.path().join("absent_rollback_inst");
+        let err = prepare_fresh_install_dir_with_setup(
+            &absent_dir,
+            "absent_rollback_inst",
+            false,
+            || async { Err("simulated write failure".to_string()) },
+        )
+        .await
+        .expect_err("absent config setup failure should propagate");
+        assert!(
+            err.contains("simulated write failure"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(
+            !absent_dir.exists(),
+            "newly created empty directory must be removed on setup failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ensure_updating_rejects_install_failed_and_preserves_status() {
+        use tempfile::tempdir;
+
+        let temp = tempdir().expect("tempdir");
+
+        // 1. InstallFailed -> rejected and status preserved
+        let failed_dir = temp.path().join("failed_inst");
+        tokio::fs::create_dir_all(&failed_dir).await.unwrap();
+        write_instance_config_atomic(
+            &failed_dir.join("dlml.json"),
+            &InstanceConfig {
+                status: InstanceStatus::InstallFailed,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let err = InstanceConfig::ensure_updating(&failed_dir)
+            .await
+            .expect_err("InstallFailed must reject ensure_updating");
+        assert!(err.contains("installation failed"), "unexpected error: {}", err);
+        assert_eq!(
+            read_instance_status_if_present(&failed_dir).await,
+            Some(InstanceStatus::InstallFailed)
+        );
+
+        // 2. Installing, CancellingInstall, CancellingUpdate, Running -> rejected and unchanged
+        for blocked_status in [
+            InstanceStatus::Installing,
+            InstanceStatus::CancellingInstall,
+            InstanceStatus::CancellingUpdate,
+            InstanceStatus::Running,
+        ] {
+            let dir = temp.path().join(format!("blocked_{:?}", blocked_status));
+            tokio::fs::create_dir_all(&dir).await.unwrap();
+            write_instance_config_atomic(
+                &dir.join("dlml.json"),
+                &InstanceConfig {
+                    status: blocked_status,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                InstanceConfig::ensure_updating(&dir).await.is_err(),
+                "{:?} must reject ensure_updating",
+                blocked_status
+            );
+            assert_eq!(
+                read_instance_status_if_present(&dir).await,
+                Some(blocked_status)
+            );
+        }
+
+        // 3. Ready -> transitions to Updating; Updating -> idempotent Ok(())
+        let ready_dir = temp.path().join("ready_inst");
+        tokio::fs::create_dir_all(&ready_dir).await.unwrap();
+        write_instance_config_atomic(
+            &ready_dir.join("dlml.json"),
+            &InstanceConfig {
+                status: InstanceStatus::Ready,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        InstanceConfig::ensure_updating(&ready_dir)
+            .await
+            .expect("Ready should transition to Updating");
+        assert_eq!(
+            read_instance_status_if_present(&ready_dir).await,
+            Some(InstanceStatus::Updating)
+        );
+        InstanceConfig::ensure_updating(&ready_dir)
+            .await
+            .expect("Updating should be idempotent");
+        assert_eq!(
+            read_instance_status_if_present(&ready_dir).await,
+            Some(InstanceStatus::Updating)
+        );
+
+        // 4. External-launcher directory (no dlml.json) -> transitions to Updating
+        let external_dir = temp.path().join("external_inst");
+        tokio::fs::create_dir_all(&external_dir).await.unwrap();
+        InstanceConfig::ensure_updating(&external_dir)
+            .await
+            .expect("external instance without dlml.json should allow update");
+        assert_eq!(
+            read_instance_status_if_present(&external_dir).await,
+            Some(InstanceStatus::Updating)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_install_failed_persists_backward_compatible_dlml_json() {
+        use tempfile::tempdir;
+
+        let temp = tempdir().expect("tempdir");
+        let dir = temp.path().join("compat_failed_inst");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let config_path = dir.join(CONFIG_FILENAME);
+
+        // 1. Write InstallFailed config; raw JSON must use backward-compatible Installing + hidden + marker
+        write_instance_config_atomic(
+            &config_path,
+            &InstanceConfig {
+                status: InstanceStatus::InstallFailed,
+                hidden: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let raw_content = tokio::fs::read_to_string(&config_path).await.unwrap();
+        let raw_json: serde_json::Value = serde_json::from_str(&raw_content).unwrap();
+        assert_eq!(raw_json["status"], serde_json::json!("installing"));
+        assert_eq!(raw_json["hidden"], serde_json::json!(true));
+        assert_eq!(raw_json["installFailed"], serde_json::json!(true));
+        assert_eq!(
+            raw_json["installFailedHiddenCompat"],
+            serde_json::json!(true)
+        );
+
+        // 2. Deserializes back to InstallFailed with hidden=false and without leaving marker keys in extra
+        let parsed: InstanceConfig = serde_json::from_str(&raw_content).unwrap();
+        assert_eq!(parsed.effective_status(), InstanceStatus::InstallFailed);
+        assert!(!parsed.hidden);
+        assert!(!parsed.extra.contains_key("installFailed"));
+        assert!(!parsed.extra.contains_key("installFailedHiddenCompat"));
+
+        // 2b. Dependency InstallFailed (hidden=true) omits installFailedHiddenCompat and preserves hidden=true
+        let dep_dir = temp.path().join("compat_failed_dep");
+        tokio::fs::create_dir_all(&dep_dir).await.unwrap();
+        let dep_config_path = dep_dir.join(CONFIG_FILENAME);
+        write_instance_config_atomic(
+            &dep_config_path,
+            &InstanceConfig {
+                status: InstanceStatus::InstallFailed,
+                hidden: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let dep_raw_content = tokio::fs::read_to_string(&dep_config_path).await.unwrap();
+        let dep_raw_json: serde_json::Value = serde_json::from_str(&dep_raw_content).unwrap();
+        assert_eq!(dep_raw_json["status"], serde_json::json!("installing"));
+        assert_eq!(dep_raw_json["hidden"], serde_json::json!(true));
+        assert_eq!(dep_raw_json["installFailed"], serde_json::json!(true));
+        assert!(dep_raw_json.get("installFailedHiddenCompat").is_none());
+        let dep_parsed: InstanceConfig = serde_json::from_str(&dep_raw_content).unwrap();
+        assert_eq!(dep_parsed.effective_status(), InstanceStatus::InstallFailed);
+        assert!(dep_parsed.hidden);
+
+        // 3. Even if an older client resets "status" to "ready" while preserving unknown fields,
+        // current client still recovers InstallFailed from the marker.
+        let mut legacy_reset = raw_json.clone();
+        legacy_reset["status"] = serde_json::json!("ready");
+        let parsed_after_legacy_reset: InstanceConfig =
+            serde_json::from_value(legacy_reset).unwrap();
+        assert_eq!(
+            parsed_after_legacy_reset.effective_status(),
+            InstanceStatus::InstallFailed
+        );
+        assert!(!parsed_after_legacy_reset.hidden);
+
+        // 4. Retrying clears both markers and compatibility hidden flag
+        InstanceConfig::ensure_installing(&dir, false)
+            .await
+            .expect("retry ensure_installing should succeed");
+        let retried_content = tokio::fs::read_to_string(&config_path).await.unwrap();
+        let retried_raw: serde_json::Value = serde_json::from_str(&retried_content).unwrap();
+        assert_eq!(retried_raw["status"], serde_json::json!("installing"));
+        assert_eq!(retried_raw["hidden"], serde_json::json!(false));
+        assert!(retried_raw.get("installFailed").is_none());
+        assert!(retried_raw.get("installFailedHiddenCompat").is_none());
+
+        let retried_cfg: InstanceConfig = serde_json::from_str(&retried_content).unwrap();
+        assert_eq!(retried_cfg.effective_status(), InstanceStatus::Installing);
+        assert!(!retried_cfg.hidden);
+
+        // 5. Direct "status": "installFailed" still deserializes to InstallFailed
+        let direct_failed: InstanceConfig =
+            serde_json::from_str(r#"{"status":"installFailed"}"#).unwrap();
+        assert_eq!(direct_failed.effective_status(), InstanceStatus::InstallFailed);
     }
 }

@@ -60,4 +60,10 @@ describe('getErrorMessage utility', () => {
   it('handles specific instance exists error', () => {
     expect(getErrorMessage("Instance with name 'MyInstance' already exists")).toBe('errors.instanceExists {"instanceName":"MyInstance"}');
   });
+
+  it('handles INSTANCE_INSTALL_FAILED code and message', () => {
+    expect(getErrorMessage({ code: 'INSTANCE_INSTALL_FAILED' })).toBe('errors.instanceInstallFailed');
+    expect(getErrorMessage({ code: 'UNKNOWN_ERROR', message: 'INSTANCE_INSTALL_FAILED' })).toBe('errors.instanceInstallFailed');
+    expect(getErrorMessage('INSTANCE_INSTALL_FAILED')).toBe('errors.instanceInstallFailed');
+  });
 });

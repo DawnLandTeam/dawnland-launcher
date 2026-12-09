@@ -39,14 +39,8 @@ pub struct InstallModpackOptions {
     pub pack_file_name: Option<String>,
 }
 
-async fn protect_existing_instance(instance_dir: &std::path::Path) {
-    if let Err(e) = crate::core::launcher::update_instance_config(instance_dir, |config| {
-        config.set_status(crate::core::launcher::InstanceStatus::Updating);
-    })
-    .await
-    {
-        tracing::warn!("Failed to update dlml.json while protecting instance: {}", e);
-    }
+async fn protect_existing_instance(instance_dir: &std::path::Path) -> Result<(), String> {
+    crate::core::launcher::InstanceConfig::ensure_updating(instance_dir).await
 }
 
 fn determine_asset_category(rel_path_str: &str) -> crate::models::instance::AssetCategory {
@@ -155,7 +149,9 @@ impl ExecutableTask for InstallModpackTask {
 
         check_not_running!();
         if is_update {
-            protect_existing_instance(&instance_dir).await;
+            protect_existing_instance(&instance_dir)
+                .await
+                .map_err(TaskError::ExecutionError)?;
         } else {
             crate::core::launcher::InstanceConfig::ensure_installing(&instance_dir, false).await.map_err(|e| TaskError::ExecutionError(e.to_string()))?;
         }
@@ -943,43 +939,41 @@ impl ExecutableTask for InstallModpackTask {
 
         check_cancel!();
 
-        if instance_dir.join("dlml.json").exists() {
-            tracing::info!("Updating instance configuration to Ready for: {}", instance_name);
-            let loader_enum = if loader.to_lowercase().contains("forge") && !loader.to_lowercase().contains("neoforge") {
-                Some(crate::models::instance::LoaderType::Forge)
-            } else if loader.to_lowercase().contains("fabric") {
-                Some(crate::models::instance::LoaderType::Fabric)
-            } else if loader.to_lowercase().contains("neoforge") {
-                Some(crate::models::instance::LoaderType::NeoForge)
-            } else if loader.to_lowercase().contains("quilt") {
-                Some(crate::models::instance::LoaderType::Quilt)
-            } else {
-                Some(crate::models::instance::LoaderType::Vanilla)
-            };
-            let server_id = self.options.server_id.clone();
-            let pack_version_id = self.options.pack_version_id.clone();
-            let pack_file_name = self.options.pack_file_name.clone();
+        tracing::info!("Updating instance configuration to Ready for: {}", instance_name);
+        let loader_enum = if loader.to_lowercase().contains("forge") && !loader.to_lowercase().contains("neoforge") {
+            Some(crate::models::instance::LoaderType::Forge)
+        } else if loader.to_lowercase().contains("fabric") {
+            Some(crate::models::instance::LoaderType::Fabric)
+        } else if loader.to_lowercase().contains("neoforge") {
+            Some(crate::models::instance::LoaderType::NeoForge)
+        } else if loader.to_lowercase().contains("quilt") {
+            Some(crate::models::instance::LoaderType::Quilt)
+        } else {
+            Some(crate::models::instance::LoaderType::Vanilla)
+        };
+        let server_id = self.options.server_id.clone();
+        let pack_version_id = self.options.pack_version_id.clone();
+        let pack_file_name = self.options.pack_file_name.clone();
 
-            let _ = crate::core::launcher::update_instance_config(&instance_dir, |config| {
-                config.set_status(crate::core::launcher::InstanceStatus::Ready);
-                config.mc_version = Some(mc_version.clone());
-                config.loader_type = loader_enum;
-                config.modpack_project_id = project_id.clone();
-                config.modpack_type = Some(modpack_type_str.to_string());
-                config.modpack_version = Some(modpack_version.clone());
-                // When pack_version_id is provided, record it; when absent from options, preserve existing pack_version_id
-                if pack_version_id.is_some() {
-                    config.pack_version_id = pack_version_id;
-                }
-                if pack_file_name.is_some() {
-                    config.pack_file_name = pack_file_name;
-                }
-                if server_id.is_some() {
-                    config.server_id = server_id;
-                }
-            })
-            .await;
-        }
+        let _ = crate::core::launcher::update_instance_config(&instance_dir, |config| {
+            config.set_status(crate::core::launcher::InstanceStatus::Ready);
+            config.mc_version = Some(mc_version.clone());
+            config.loader_type = loader_enum;
+            config.modpack_project_id = project_id.clone();
+            config.modpack_type = Some(modpack_type_str.to_string());
+            config.modpack_version = Some(modpack_version.clone());
+            // When pack_version_id is provided, record it; when absent from options, preserve existing pack_version_id
+            if pack_version_id.is_some() {
+                config.pack_version_id = pack_version_id;
+            }
+            if pack_file_name.is_some() {
+                config.pack_file_name = pack_file_name;
+            }
+            if server_id.is_some() {
+                config.server_id = server_id;
+            }
+        })
+        .await;
 
         crate::core::launcher::apply_global_game_settings(&instance_dir).await;
 
@@ -1054,7 +1048,9 @@ impl ExecutableTask for InstallOnlineModpackTask {
 
         check_not_running!();
         if is_update {
-            protect_existing_instance(&instance_dir).await;
+            protect_existing_instance(&instance_dir)
+                .await
+                .map_err(TaskError::ExecutionError)?;
         } else {
             crate::core::launcher::InstanceConfig::ensure_installing(&instance_dir, false).await.map_err(|e| TaskError::ExecutionError(e.to_string()))?;
         }
@@ -1392,18 +1388,39 @@ pub async fn install_modpack(
         return Err(DawnlandError::Unknown("Invalid instance name".to_string()).into());
     }
 
+    let task_manager = app.state::<TaskManager>().inner().clone();
+
+    let Some(_startup_guard) = task_manager.try_start_instance_install(&instance_name) else {
+        return Err(DawnlandError::Unknown(format!(
+            "CONFLICTING_TASK:{}",
+            instance_name
+        ))
+        .into());
+    };
+
     if let Some(running_state) = app.try_state::<crate::core::launcher::RunningInstances>() {
         if running_state.is_instance_running(&instance_name).await {
             return Err(DawnlandError::Unknown("GAME_IS_RUNNING".to_string()).into());
         }
     }
 
-    let task_manager = app.state::<TaskManager>().inner().clone();
+    if task_manager.is_instance_busy(&instance_name).await {
+        return Err(DawnlandError::Unknown(format!(
+            "CONFLICTING_TASK:{}",
+            instance_name
+        ))
+        .into());
+    }
 
     // Reject duplicate tasks for the same instance before touching any files or flags
     if let Ok(all_tasks) = task_manager.load_history().await {
         for t in all_tasks {
-            if t.status.is_active() && t.task_type.instance_id().as_deref() == Some(&instance_name) {
+            if t.status.is_active()
+                && t.task_type
+                    .instance_id()
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&instance_name))
+            {
                 return Err(DawnlandError::Unknown(format!(
                     "CONFLICTING_TASK:{}",
                     t.task_type.name()
@@ -1413,42 +1430,35 @@ pub async fn install_modpack(
         }
     }
 
-    if task_manager.is_instance_starting(&instance_name) || task_manager.is_instance_busy(&instance_name).await {
-        return Err(DawnlandError::Unknown(format!(
-            "CONFLICTING_TASK:{}",
-            instance_name
-        ))
-        .into());
-    }
-
-    let _startup_guard = task_manager.start_instance_install(&instance_name);
-
     let base_dir = crate::core::mojang::get_minecraft_base();
     let instance_dir = base_dir.join("versions").join(&instance_name);
-
-    if !is_update && instance_dir.exists() {
-        return Err(crate::error::DawnlandError::Unknown(format!("Instance with name '{}' already exists", instance_name)).into());
-    }
-    let dir_existed = instance_dir.exists();
     let config_path = instance_dir.join("dlml.json");
-    let config_existed = config_path.exists();
-    let _ = tokio::fs::create_dir_all(&instance_dir).await;
+
+    let (dir_existed, config_existed, previous_status) = if !is_update {
+        crate::core::launcher::prepare_fresh_install_dir(&instance_dir, &instance_name, false)
+            .await
+            .map_err(DawnlandError::Unknown)?
+    } else {
+        let instance_lock = crate::core::drop_install::get_instance_lock(&instance_name);
+        let _guard = instance_lock.lock().await;
+        if let Some(running_state) = app.try_state::<crate::core::launcher::RunningInstances>() {
+            if running_state.is_instance_running(&instance_name).await {
+                return Err(DawnlandError::Unknown("GAME_IS_RUNNING".to_string()).into());
+            }
+        }
+        let dir_existed = instance_dir.exists();
+        let config_existed = config_path.exists();
+        let prev = crate::core::launcher::read_instance_status_if_present(&instance_dir).await;
+        protect_existing_instance(&instance_dir)
+            .await
+            .map_err(DawnlandError::Unknown)?;
+        (dir_existed, config_existed, prev)
+    };
     crate::core::instance_icon::advance_instance_icon_generation(
         &instance_name,
         None,
         project_id.as_deref(),
     );
-    if !is_update {
-        let pre_config = crate::core::launcher::InstanceConfig {
-            status: crate::models::instance::InstanceStatus::Installing,
-            ..Default::default()
-        };
-        crate::core::launcher::write_instance_config_atomic(&config_path, &pre_config)
-            .await
-            .map_err(crate::error::DawnlandError::Unknown)?;
-    } else {
-        protect_existing_instance(&instance_dir).await;
-    }
 
     let task = InstallModpackTask {
         options: InstallModpackOptions {
@@ -1484,6 +1494,7 @@ pub async fn install_modpack(
                 dir_existed,
                 config_existed,
                 is_update,
+                previous_status,
             )
             .await;
             return Err(DawnlandError::Unknown(e.to_string()).into());
@@ -1509,18 +1520,39 @@ pub async fn download_and_install_online_modpack(
         return Err(DawnlandError::Unknown("Invalid instance name".to_string()).into());
     }
 
+    let task_manager = app.state::<TaskManager>().inner().clone();
+
+    let Some(_startup_guard) = task_manager.try_start_instance_install(&instance_name) else {
+        return Err(DawnlandError::Unknown(format!(
+            "CONFLICTING_TASK:{}",
+            instance_name
+        ))
+        .into());
+    };
+
     if let Some(running_state) = app.try_state::<crate::core::launcher::RunningInstances>() {
         if running_state.is_instance_running(&instance_name).await {
             return Err(DawnlandError::Unknown("GAME_IS_RUNNING".to_string()).into());
         }
     }
 
-    let task_manager = app.state::<TaskManager>().inner().clone();
+    if task_manager.is_instance_busy(&instance_name).await {
+        return Err(DawnlandError::Unknown(format!(
+            "CONFLICTING_TASK:{}",
+            instance_name
+        ))
+        .into());
+    }
 
     // Reject duplicate tasks for the same instance before touching any files or flags
     if let Ok(all_tasks) = task_manager.load_history().await {
         for t in all_tasks {
-            if t.status.is_active() && t.task_type.instance_id().as_deref() == Some(&instance_name) {
+            if t.status.is_active()
+                && t.task_type
+                    .instance_id()
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&instance_name))
+            {
                 return Err(DawnlandError::Unknown(format!(
                     "CONFLICTING_TASK:{}",
                     t.task_type.name()
@@ -1530,42 +1562,35 @@ pub async fn download_and_install_online_modpack(
         }
     }
 
-    if task_manager.is_instance_starting(&instance_name) || task_manager.is_instance_busy(&instance_name).await {
-        return Err(DawnlandError::Unknown(format!(
-            "CONFLICTING_TASK:{}",
-            instance_name
-        ))
-        .into());
-    }
-
-    let _startup_guard = task_manager.start_instance_install(&instance_name);
-
     let base_dir = crate::core::mojang::get_minecraft_base();
     let instance_dir = base_dir.join("versions").join(&instance_name);
-
-    if !is_update && instance_dir.exists() {
-        return Err(crate::error::DawnlandError::Unknown(format!("Instance with name '{}' already exists", instance_name)).into());
-    }
-    let dir_existed = instance_dir.exists();
     let config_path = instance_dir.join("dlml.json");
-    let config_existed = config_path.exists();
-    let _ = tokio::fs::create_dir_all(&instance_dir).await;
+
+    let (dir_existed, config_existed, previous_status) = if !is_update {
+        crate::core::launcher::prepare_fresh_install_dir(&instance_dir, &instance_name, false)
+            .await
+            .map_err(DawnlandError::Unknown)?
+    } else {
+        let instance_lock = crate::core::drop_install::get_instance_lock(&instance_name);
+        let _guard = instance_lock.lock().await;
+        if let Some(running_state) = app.try_state::<crate::core::launcher::RunningInstances>() {
+            if running_state.is_instance_running(&instance_name).await {
+                return Err(DawnlandError::Unknown("GAME_IS_RUNNING".to_string()).into());
+            }
+        }
+        let dir_existed = instance_dir.exists();
+        let config_existed = config_path.exists();
+        let prev = crate::core::launcher::read_instance_status_if_present(&instance_dir).await;
+        protect_existing_instance(&instance_dir)
+            .await
+            .map_err(DawnlandError::Unknown)?;
+        (dir_existed, config_existed, prev)
+    };
     crate::core::instance_icon::advance_instance_icon_generation(
         &instance_name,
         None,
         project_id.as_deref(),
     );
-    if !is_update {
-        let pre_config = crate::core::launcher::InstanceConfig {
-            status: crate::models::instance::InstanceStatus::Installing,
-            ..Default::default()
-        };
-        crate::core::launcher::write_instance_config_atomic(&config_path, &pre_config)
-            .await
-            .map_err(crate::error::DawnlandError::Unknown)?;
-    } else {
-        protect_existing_instance(&instance_dir).await;
-    }
 
     let task = InstallOnlineModpackTask {
         options: InstallOnlineModpackOptions {
@@ -1601,6 +1626,7 @@ pub async fn download_and_install_online_modpack(
                 dir_existed,
                 config_existed,
                 is_update,
+                previous_status,
             )
             .await;
             return Err(DawnlandError::Unknown(e.to_string()).into());

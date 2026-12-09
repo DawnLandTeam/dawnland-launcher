@@ -1287,7 +1287,7 @@ pub(crate) async fn cleanup_failed_dependency_cache(
                 crate::logger::redact::redact_user_paths(&target_dir.display().to_string()),
                 err
             );
-            reset_dependency_dlml_ready(target_dir).await;
+            crate::core::launcher::mark_instance_install_failed(target_dir).await;
         }
     }
 }
@@ -2215,14 +2215,15 @@ fn clean_libraries_recursive(
 }
 
 #[cfg(test)]
+pub(crate) static CACHE_TEST_MUTEX: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::launcher::InstanceStatus;
     use crate::models::instance::{AssetCategory, AssetRecord, AssetSourceType};
     use tempfile::tempdir;
-
-    static CACHE_TEST_MUTEX: LazyLock<tokio::sync::Mutex<()>> =
-        LazyLock::new(|| tokio::sync::Mutex::new(()));
 
     fn build_test_paths(root: &Path) -> CachePaths {
         CachePaths {

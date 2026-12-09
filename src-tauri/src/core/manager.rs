@@ -211,7 +211,7 @@ impl<'a> InstanceTaskContext<'a> {
     pub fn is_starting(&self, id: &str) -> bool {
         self.starting_instances
             .and_then(|s| s.read().ok())
-            .map(|set| set.contains(id))
+            .map(|set| set.iter().any(|existing| existing.eq_ignore_ascii_case(id)))
             .unwrap_or(false)
     }
 
@@ -345,8 +345,11 @@ pub async fn scan_installed_instances_internal(
                         }
                     } else if task.status == crate::core::task::TaskStatus::Cancelling {
                         status = crate::models::instance::InstanceStatus::CancellingInstall;
-                    } else if status == crate::models::instance::InstanceStatus::Ready
-                        && is_active_task
+                    } else if matches!(
+                        status,
+                        crate::models::instance::InstanceStatus::Ready
+                            | crate::models::instance::InstanceStatus::InstallFailed
+                    ) && is_active_task
                     {
                         status = crate::models::instance::InstanceStatus::Installing;
                     }
@@ -388,9 +391,36 @@ pub async fn scan_installed_instances_internal(
                         tracing::info!("Instance {} was created or modified recently; skipping zombie cleanup as installation startup or cancellation may be in progress", id);
                     } else {
                         // For first time installation, clean up stale zombie instances (> 60s without active task)
-                        if status == crate::models::instance::InstanceStatus::Installing {
-                            tracing::info!("Cleaning up zombie installing instance: {}", id);
-                            let _ = tokio::fs::remove_dir_all(&path).await;
+                        if matches!(
+                            status,
+                            crate::models::instance::InstanceStatus::Installing
+                                | crate::models::instance::InstanceStatus::CancellingInstall
+                        ) {
+                            let has_retryable_failed_task = status
+                                == crate::models::instance::InstanceStatus::Installing
+                                && task_ctx.tasks.iter().any(|t| {
+                                    t.task_type.instance_id().as_deref() == Some(&id)
+                                        && t.status == crate::core::task::TaskStatus::Failed
+                                        && t.task_type.is_core_installation()
+                                        && !t.task_type.is_update()
+                                });
+                            if has_retryable_failed_task {
+                                tracing::info!(
+                                    "Marking stale installing instance {} as InstallFailed for retry",
+                                    id
+                                );
+                                crate::core::launcher::mark_instance_install_failed(&path).await;
+                            } else {
+                                tracing::info!("Cleaning up zombie installing instance: {}", id);
+                                if let Err(err) = tokio::fs::remove_dir_all(&path).await {
+                                    tracing::warn!(
+                                        "Failed to remove zombie installing instance {}: {}",
+                                        id,
+                                        err
+                                    );
+                                    crate::core::launcher::mark_instance_install_failed(&path).await;
+                                }
+                            }
                             continue;
                         } else {
                             tracing::warn!("Instance {} is marked as {:?} without active task. Skipping zombie auto-cleanup and resetting status.", id, status);
@@ -408,6 +438,11 @@ pub async fn scan_installed_instances_internal(
                 }
 
                 if is_hidden {
+                    continue;
+                }
+
+                if status.is_install_failed() {
+                    tracing::debug!("Skipping failed installation directory {}", id);
                     continue;
                 }
 
@@ -1895,6 +1930,14 @@ pub async fn rename_instance(
             old_id
         ));
     }
+    if crate::core::launcher::read_instance_status_if_present(&old_dir).await
+        == Some(crate::models::instance::InstanceStatus::InstallFailed)
+    {
+        return Err(format!(
+            "Cannot rename instance {} because its installation failed",
+            old_id
+        ));
+    }
     if check_instance_busy(&new_id, &new_dir, &task_manager).await {
         return Err(format!(
             "Cannot rename to {} while another task for that name is active",
@@ -1934,6 +1977,14 @@ pub async fn rename_instance(
     if check_instance_busy(&old_id, &old_dir, &task_manager).await {
         return Err(format!(
             "Cannot rename instance {} while it is installing or updating",
+            old_id
+        ));
+    }
+    if crate::core::launcher::read_instance_status_if_present(&old_dir).await
+        == Some(crate::models::instance::InstanceStatus::InstallFailed)
+    {
+        return Err(format!(
+            "Cannot rename instance {} because its installation failed",
             old_id
         ));
     }
@@ -5404,6 +5455,125 @@ mod tests {
         assert_eq!(instances.len(), 1);
         // Reported status must stay Ready, NOT CancellingUpdate!
         assert_eq!(instances[0].status, crate::models::instance::InstanceStatus::Ready);
+    }
+
+    #[tokio::test]
+    async fn test_scan_installed_instances_install_failed_and_external_semantics() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use tempfile::tempdir;
+        use tokio::sync::RwLock;
+        use tokio_util::sync::CancellationToken;
+
+        let temp = tempdir().expect("tempdir");
+        let versions_dir = temp.path().join("versions");
+        tokio::fs::create_dir_all(&versions_dir).await.unwrap();
+
+        // 1. InstallFailed instance without active task -> skipped (not shown as Ready) and directory preserved
+        let failed_idle = versions_dir.join("FailedIdlePack");
+        tokio::fs::create_dir_all(&failed_idle).await.unwrap();
+        crate::core::launcher::write_instance_config_atomic(
+            &failed_idle.join("dlml.json"),
+            &crate::core::launcher::InstanceConfig {
+                status: crate::models::instance::InstanceStatus::InstallFailed,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 2. InstallFailed instance WITH active retry task -> promoted to Installing and visible
+        let failed_retrying = versions_dir.join("FailedRetryingPack");
+        tokio::fs::create_dir_all(&failed_retrying).await.unwrap();
+        crate::core::launcher::write_instance_config_atomic(
+            &failed_retrying.join("dlml.json"),
+            &crate::core::launcher::InstanceConfig {
+                mc_version: Some("1.21.1".into()),
+                status: crate::models::instance::InstanceStatus::InstallFailed,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut retry_task = crate::core::task::TaskState::new(
+            "retry_modpack".to_string(),
+            crate::core::task::TaskType::InstallModpack {
+                zip_path: "p.zip".into(),
+                instance_name: "FailedRetryingPack".into(),
+                is_update: false,
+                project_id: None,
+                server_id: None,
+                pack_version_id: None,
+                pack_file_name: None,
+            },
+        );
+        retry_task.status = crate::core::task::TaskStatus::Running;
+        let (_, done_rx) = tokio::sync::watch::channel(false);
+        let active_tasks_lock = RwLock::new(HashMap::from([(
+            "retry_modpack".to_string(),
+            Arc::new(crate::core::task::manager::TaskWorkerHandle {
+                cancel_token: Arc::new(CancellationToken::new()),
+                done_rx,
+                instance_id: Some("FailedRetryingPack".to_string()),
+                task_type: retry_task.task_type.clone(),
+                state: Arc::new(RwLock::new(retry_task.clone())),
+            }),
+        )]));
+
+        // 3. Zombie CancellingInstall (>60s old, no active task) -> removed (NOT reset to Ready)
+        let zombie_cancelling = versions_dir.join("ZombieCancellingInstall");
+        tokio::fs::create_dir_all(&zombie_cancelling).await.unwrap();
+        let zombie_cfg_path = zombie_cancelling.join("dlml.json");
+        crate::core::launcher::write_instance_config_atomic(
+            &zombie_cfg_path,
+            &crate::core::launcher::InstanceConfig {
+                status: crate::models::instance::InstanceStatus::CancellingInstall,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&zombie_cfg_path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        // 4. External-launcher instance (no dlml.json, has <id>.json) -> preserved and scanned as Ready
+        let external_inst = versions_dir.join("ExternalLauncher121");
+        tokio::fs::create_dir_all(&external_inst).await.unwrap();
+        tokio::fs::write(
+            external_inst.join("ExternalLauncher121.json"),
+            r#"{"id":"ExternalLauncher121","inheritsFrom":"1.21.1"}"#,
+        )
+        .await
+        .unwrap();
+
+        let tasks = vec![retry_task];
+        let task_ctx = InstanceTaskContext {
+            starting_instances: None,
+            active_tasks: Some(&active_tasks_lock),
+            tasks: &tasks,
+            running_instances: None,
+        };
+
+        let (instances, _) = scan_installed_instances_internal(&versions_dir, &task_ctx)
+            .await
+            .expect("scan instances");
+
+        assert!(failed_idle.exists(), "InstallFailed dir should remain for retry");
+        assert!(!zombie_cancelling.exists(), "Zombie CancellingInstall should be cleaned up");
+        assert!(external_inst.exists());
+        assert!(!external_inst.join("dlml.json").exists());
+
+        assert_eq!(instances.len(), 2);
+        let retrying = instances.iter().find(|i| i.id == "FailedRetryingPack").unwrap();
+        assert_eq!(retrying.status, crate::models::instance::InstanceStatus::Installing);
+        let external = instances.iter().find(|i| i.id == "ExternalLauncher121").unwrap();
+        assert_eq!(external.status, crate::models::instance::InstanceStatus::Ready);
     }
 
     #[test]
