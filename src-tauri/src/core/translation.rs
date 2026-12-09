@@ -1205,80 +1205,29 @@ pub async fn get_translation_db_stats() -> Result<TranslationDbStats, String> {
     .map_err(|e| format!("Translation stats task error: {}", e))?
 }
 
-/// Sync latest consensus translations package from upstream/backend and write to local SQLite db.
-#[tauri::command]
-pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<TranslationDbStats, String> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct BackendMetaResponse {
-        snapshot_version: Option<String>,
-        snapshot_url: Option<String>,
-        #[serde(default)]
-        download_url: Option<String>,
-        #[serde(default)]
-        mirror_urls: Vec<String>,
-        #[serde(default)]
-        md5: Option<String>,
-        #[serde(default)]
-        updated_at: i64,
-    }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackendTranslationMetaResponse {
+    snapshot_version: Option<String>,
+    snapshot_url: Option<String>,
+    #[serde(default)]
+    download_url: Option<String>,
+    #[serde(default)]
+    mirror_urls: Vec<String>,
+    #[serde(default)]
+    md5: Option<String>,
+    #[serde(default)]
+    updated_at: i64,
+}
 
-    let client = get_http_client();
+struct FetchedTranslationPayload {
+    bytes: Vec<u8>,
+    verified_md5: String,
+    target_version: String,
+    updated_at: i64,
+}
 
-    let meta_resp = crate::core::backend::send_backend_request(
-        client,
-        reqwest::Method::GET,
-        "/api/translations/meta",
-        &crate::core::backend::BackendRequestOptions {
-            signed: true,
-            timeout: Some(std::time::Duration::from_secs(10)),
-            ..Default::default()
-        },
-    )
-    .await
-    .map_err(|e| format!("Failed to reach translation server: {}", e))?;
-
-    if !meta_resp.status().is_success() {
-        return Err(format!("Translation meta API returned {}", meta_resp.status()));
-    }
-
-    let meta: BackendMetaResponse = meta_resp
-        .json()
-        .await
-        .map_err(|e| format!("Invalid translation meta JSON: {}", e))?;
-
-    let (local_version, local_md5, needs_cfpa_cleanup) = tokio::task::spawn_blocking(|| {
-        let db = TranslationDb::open_default()?;
-        Ok::<_, String>((
-            db.get_meta("snapshot_version").unwrap_or_default(),
-            db.get_meta("snapshot_md5").unwrap_or_default(),
-            db.get_meta("cleanup_cfpa_info_v1").as_deref() != Some("1"),
-        ))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    let target_version = meta.snapshot_version.unwrap_or_default();
-    let target_md5 = meta
-        .md5
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let force = force_full.unwrap_or(false);
-
-    // If not forced and legacy cfpa_info cleanup isn't pending, skip download when MD5/version matches
-    if !force
-        && !needs_cfpa_cleanup
-        && ((!target_md5.is_empty() && !local_md5.is_empty() && local_md5 == target_md5)
-            || (target_md5.is_empty()
-                && !target_version.is_empty()
-                && local_version == target_version))
-    {
-        return get_translation_db_stats().await;
-    }
-
-    // Candidate download endpoints: prioritize official download_url and mirrors
+fn collect_explicit_translation_candidates(meta: &BackendTranslationMetaResponse) -> Vec<String> {
     let mut candidates = Vec::new();
     if let Some(dl) = &meta.download_url {
         let dl_clean = dl.trim();
@@ -1298,16 +1247,21 @@ pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<
             candidates.push(snap_clean.to_string());
         }
     }
-    let backend_url = crate::core::backend::active_backend_url().await;
-    if let Some(ref base) = backend_url {
-        let fallback_backend_url = format!("{}/api/translations/snapshot", base);
-        if !candidates.contains(&fallback_backend_url) {
-            candidates.push(fallback_backend_url);
-        }
-    }
+    candidates
+}
 
-    let mut downloaded_payload: Option<(Vec<u8>, String)> = None;
-    let mut last_error = String::new();
+async fn try_download_translation_candidates(
+    manager: &crate::core::backend::BackendEndpointManager,
+    client: &reqwest::Client,
+    candidates: &[String],
+    target_md5: &str,
+    last_error: &mut String,
+) -> Option<(Vec<u8>, String)> {
+    let snap_opts = crate::core::backend::BackendRequestOptions {
+        signed: true,
+        timeout: Some(std::time::Duration::from_secs(60)),
+        ..Default::default()
+    };
 
     for candidate_url in candidates {
         tracing::info!(
@@ -1315,23 +1269,28 @@ pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<
             url = %candidate_url,
             "Downloading consensus dictionary"
         );
-        let req = if backend_url
-            .as_deref()
-            .is_some_and(|base| candidate_url.starts_with(base))
-        {
-            secure_request(client, reqwest::Method::GET, &candidate_url, "")
-        } else {
-            client.get(&candidate_url)
-        };
 
-        match req.timeout(std::time::Duration::from_secs(60)).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                match resp.bytes().await {
-                    Ok(b) => match verify_downloaded_md5(&b, &target_md5) {
-                        Ok(verified_md5) => {
-                            downloaded_payload = Some((b.to_vec(), verified_md5));
-                            break;
-                        }
+        if let Some((matched_ep, backend_path)) = manager.match_backend_path(candidate_url) {
+            let res = if !target_md5.is_empty() {
+                manager
+                    .send_request(client, reqwest::Method::GET, &backend_path, &snap_opts)
+                    .await
+            } else {
+                manager
+                    .send_request_to_endpoint(
+                        client,
+                        &matched_ep,
+                        reqwest::Method::GET,
+                        &backend_path,
+                        &snap_opts,
+                    )
+                    .await
+            };
+            match res {
+                Ok(resp) if resp.status().is_success() => {
+                    let raw = resp.into_bytes();
+                    match verify_downloaded_md5(&raw, target_md5) {
+                        Ok(verified_md5) => return Some((raw, verified_md5)),
                         Err(e) => {
                             tracing::warn!(
                                 target: "dawnland_launcher_lib::translation",
@@ -1339,25 +1298,334 @@ pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<
                                 error = %e,
                                 "Discarding downloaded consensus dictionary due to MD5 mismatch"
                             );
-                            last_error = format!("{} failed checksum: {}", candidate_url, e);
+                            *last_error = format!("{} failed checksum: {}", candidate_url, e);
                         }
-                    },
-                    Err(e) => {
-                        last_error = format!("Failed to read bytes from {}: {}", candidate_url, e);
                     }
                 }
+                Ok(resp) => {
+                    *last_error = format!("{} returned status {}", candidate_url, resp.status());
+                }
+                Err(e) => {
+                    *last_error = format!("Request to {} failed: {}", candidate_url, e);
+                }
             }
+            continue;
+        }
+
+        match client
+            .get(candidate_url)
+            .timeout(std::time::Duration::from_secs(60))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                Ok(b) => match verify_downloaded_md5(&b, target_md5) {
+                    Ok(verified_md5) => return Some((b.to_vec(), verified_md5)),
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "dawnland_launcher_lib::translation",
+                            url = %candidate_url,
+                            error = %e,
+                            "Discarding downloaded consensus dictionary due to MD5 mismatch"
+                        );
+                        *last_error = format!("{} failed checksum: {}", candidate_url, e);
+                    }
+                },
+                Err(e) => {
+                    *last_error = format!("Failed to read bytes from {}: {}", candidate_url, e);
+                }
+            },
             Ok(resp) => {
-                last_error = format!("{} returned status {}", candidate_url, resp.status());
+                *last_error = format!("{} returned status {}", candidate_url, resp.status());
             }
             Err(e) => {
-                last_error = format!("Request to {} failed: {}", candidate_url, e);
+                *last_error = format!("Request to {} failed: {}", candidate_url, e);
             }
         }
     }
 
-    let (bytes, verified_md5) = downloaded_payload
-        .ok_or_else(|| format!("Failed to download valid translation package from all candidate sources: {}", last_error))?;
+    None
+}
+
+async fn fetch_translation_snapshot_with_manager(
+    manager: &crate::core::backend::BackendEndpointManager,
+    client: &reqwest::Client,
+    local_version: &str,
+    local_md5: &str,
+    needs_cfpa_cleanup: bool,
+    force: bool,
+) -> Result<Option<FetchedTranslationPayload>, String> {
+    let meta_opts = crate::core::backend::BackendRequestOptions {
+        signed: true,
+        timeout: Some(std::time::Duration::from_secs(10)),
+        ..Default::default()
+    };
+
+    let meta_resp = manager
+        .send_request(client, reqwest::Method::GET, "/api/translations/meta", &meta_opts)
+        .await
+        .map_err(|e| format!("Failed to reach translation server: {}", e))?;
+
+    let meta_endpoint = meta_resp.endpoint().to_string();
+
+    if !meta_resp.status().is_success() {
+        return Err(format!("Translation meta API returned {}", meta_resp.status()));
+    }
+
+    let meta: BackendTranslationMetaResponse = meta_resp
+        .json()
+        .map_err(|e| format!("Invalid translation meta JSON: {}", e))?;
+
+    let target_version = meta.snapshot_version.clone().unwrap_or_default();
+    let target_md5 = meta
+        .md5
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    // If not forced and legacy cfpa_info cleanup isn't pending, skip download when MD5/version matches
+    if !force
+        && !needs_cfpa_cleanup
+        && ((!target_md5.is_empty() && !local_md5.is_empty() && local_md5 == target_md5)
+            || (target_md5.is_empty()
+                && !target_version.is_empty()
+                && local_version == target_version))
+    {
+        return Ok(None);
+    }
+
+    let candidates = collect_explicit_translation_candidates(&meta);
+    let mut last_error = String::new();
+
+    if let Some((bytes, verified_md5)) =
+        try_download_translation_candidates(manager, client, &candidates, &target_md5, &mut last_error)
+            .await
+    {
+        return Ok(Some(FetchedTranslationPayload {
+            bytes,
+            verified_md5,
+            target_version,
+            updated_at: meta.updated_at,
+        }));
+    }
+
+    let snap_opts = crate::core::backend::BackendRequestOptions {
+        signed: true,
+        timeout: Some(std::time::Duration::from_secs(60)),
+        ..Default::default()
+    };
+
+    if !target_md5.is_empty() {
+        match manager
+            .send_request(client, reqwest::Method::GET, "/api/translations/snapshot", &snap_opts)
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let raw = resp.into_bytes();
+                match verify_downloaded_md5(&raw, &target_md5) {
+                    Ok(verified_md5) => {
+                        return Ok(Some(FetchedTranslationPayload {
+                            bytes: raw,
+                            verified_md5,
+                            target_version,
+                            updated_at: meta.updated_at,
+                        }));
+                    }
+                    Err(e) => {
+                        last_error = format!("/api/translations/snapshot failed checksum: {}", e);
+                    }
+                }
+            }
+            Ok(resp) => {
+                last_error = format!("/api/translations/snapshot returned status {}", resp.status());
+            }
+            Err(e) => {
+                last_error = format!("Request to /api/translations/snapshot failed: {}", e);
+            }
+        }
+    } else {
+        // Without MD5, keep snapshot tied to the exact same endpoint as meta_resp.
+        match manager
+            .send_request_to_endpoint(
+                client,
+                &meta_endpoint,
+                reqwest::Method::GET,
+                "/api/translations/snapshot",
+                &snap_opts,
+            )
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let raw = resp.into_bytes();
+                let verified_md5 = verify_downloaded_md5(&raw, "")?;
+                return Ok(Some(FetchedTranslationPayload {
+                    bytes: raw,
+                    verified_md5,
+                    target_version,
+                    updated_at: meta.updated_at,
+                }));
+            }
+            Ok(resp) => {
+                last_error = format!(
+                    "{}/api/translations/snapshot returned status {}",
+                    meta_endpoint,
+                    resp.status()
+                );
+            }
+            Err(e) => {
+                last_error = format!(
+                    "Request to {}/api/translations/snapshot failed: {}",
+                    meta_endpoint, e
+                );
+            }
+        }
+
+        // Fall back to other configured endpoints by fetching a fresh coherent meta + snapshot pair.
+        for other_ep in manager.endpoints() {
+            if other_ep == &meta_endpoint {
+                continue;
+            }
+            let other_meta_resp = match manager
+                .send_request_to_endpoint(
+                    client,
+                    other_ep,
+                    reqwest::Method::GET,
+                    "/api/translations/meta",
+                    &meta_opts,
+                )
+                .await
+            {
+                Ok(r) if r.status().is_success() => r,
+                Ok(r) => {
+                    last_error = format!("{}/api/translations/meta returned status {}", other_ep, r.status());
+                    continue;
+                }
+                Err(e) => {
+                    last_error = format!("Request to {}/api/translations/meta failed: {}", other_ep, e);
+                    continue;
+                }
+            };
+
+            let other_meta: BackendTranslationMetaResponse = match other_meta_resp.json() {
+                Ok(m) => m,
+                Err(e) => {
+                    last_error = format!("Invalid translation meta JSON from {}: {}", other_ep, e);
+                    continue;
+                }
+            };
+            let other_version = other_meta.snapshot_version.clone().unwrap_or_default();
+            let other_md5 = other_meta
+                .md5
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let other_candidates = collect_explicit_translation_candidates(&other_meta);
+
+            if let Some((bytes, verified_md5)) = try_download_translation_candidates(
+                manager,
+                client,
+                &other_candidates,
+                &other_md5,
+                &mut last_error,
+            )
+            .await
+            {
+                manager.record_failover_to_endpoint(other_ep).await;
+                return Ok(Some(FetchedTranslationPayload {
+                    bytes,
+                    verified_md5,
+                    target_version: other_version,
+                    updated_at: other_meta.updated_at,
+                }));
+            }
+
+            match manager
+                .send_request_to_endpoint(
+                    client,
+                    other_ep,
+                    reqwest::Method::GET,
+                    "/api/translations/snapshot",
+                    &snap_opts,
+                )
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let raw = resp.into_bytes();
+                    match verify_downloaded_md5(&raw, &other_md5) {
+                        Ok(verified_md5) => {
+                            manager.record_failover_to_endpoint(other_ep).await;
+                            return Ok(Some(FetchedTranslationPayload {
+                                bytes: raw,
+                                verified_md5,
+                                target_version: other_version,
+                                updated_at: other_meta.updated_at,
+                            }));
+                        }
+                        Err(e) => {
+                            last_error = format!(
+                                "{}/api/translations/snapshot failed checksum: {}",
+                                other_ep, e
+                            );
+                        }
+                    }
+                }
+                Ok(resp) => {
+                    last_error = format!(
+                        "{}/api/translations/snapshot returned status {}",
+                        other_ep,
+                        resp.status()
+                    );
+                }
+                Err(e) => {
+                    last_error = format!(
+                        "Request to {}/api/translations/snapshot failed: {}",
+                        other_ep, e
+                    );
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "Failed to download valid translation package from all candidate sources: {}",
+        last_error
+    ))
+}
+
+/// Sync latest consensus translations package from upstream/backend and write to local SQLite db.
+#[tauri::command]
+pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<TranslationDbStats, String> {
+    let (local_version, local_md5, needs_cfpa_cleanup) = tokio::task::spawn_blocking(|| {
+        let db = TranslationDb::open_default()?;
+        Ok::<_, String>((
+            db.get_meta("snapshot_version").unwrap_or_default(),
+            db.get_meta("snapshot_md5").unwrap_or_default(),
+            db.get_meta("cleanup_cfpa_info_v1").as_deref() != Some("1"),
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let force = force_full.unwrap_or(false);
+    let Some(fetched) = fetch_translation_snapshot_with_manager(
+        crate::core::backend::global(),
+        get_http_client(),
+        &local_version,
+        &local_md5,
+        needs_cfpa_cleanup,
+        force,
+    )
+    .await?
+    else {
+        return get_translation_db_stats().await;
+    };
+
+    let bytes = fetched.bytes;
+    let verified_md5 = fetched.verified_md5;
+    let target_version = fetched.target_version;
+    let meta_updated_at = fetched.updated_at;
 
     let entries = tokio::task::spawn_blocking(move || decode_snapshot_bytes(&bytes))
         .await
@@ -1368,7 +1636,7 @@ pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<
     } else {
         chrono::Utc::now().format("v%Y.%m.%d").to_string()
     };
-    let updated_to_save = meta.updated_at.max(now_unix_secs());
+    let updated_to_save = meta_updated_at.max(now_unix_secs());
 
     tokio::task::spawn_blocking(move || {
         let db = TranslationDb::open_default()?;
@@ -2343,5 +2611,119 @@ mod tests {
                 .zh_short_name,
             "旧版模组"
         );
+    }
+
+    #[tokio::test]
+    async fn test_translation_sync_fallback_snapshot_fails_over_coherently_without_md5() {
+        let mut server_a = mockito::Server::new_async().await;
+        let mut server_b = mockito::Server::new_async().await;
+
+        let _ping_a = server_a.mock("GET", "/ping").with_status(200).create_async().await;
+        let _ping_b = server_b.mock("GET", "/ping").with_status(503).create_async().await;
+
+        // Server A returns meta v1 (no MD5, no explicit URLs), then fails on /snapshot.
+        let _meta_a = server_a
+            .mock("GET", "/api/translations/meta")
+            .with_status(200)
+            .with_body(r#"{"snapshotVersion":"v-from-a","updatedAt":1000}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let _snap_a = server_a
+            .mock("GET", "/api/translations/snapshot")
+            .with_status(502)
+            .expect(1)
+            .create_async()
+            .await;
+
+        // Server B has coherent v2 meta + snapshot; must NOT pair v-from-a with B's snapshot!
+        let _meta_b = server_b
+            .mock("GET", "/api/translations/meta")
+            .with_status(200)
+            .with_body(r#"{"snapshotVersion":"v-from-b","updatedAt":2000}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let _snap_b = server_b
+            .mock("GET", "/api/translations/snapshot")
+            .with_status(200)
+            .with_body(r#"[]"#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let manager = crate::core::backend::BackendEndpointManager::new(vec![
+            server_a.url(),
+            server_b.url(),
+        ]);
+        let fetched = fetch_translation_snapshot_with_manager(
+            &manager,
+            get_http_client(),
+            "",
+            "",
+            false,
+            false,
+        )
+        .await
+        .expect("should fail over to server B coherently")
+        .expect("payload should be downloaded");
+
+        assert_eq!(fetched.target_version, "v-from-b");
+        assert_eq!(fetched.updated_at, 2000);
+        assert_eq!(fetched.bytes, b"[]");
+    }
+
+    #[tokio::test]
+    async fn test_translation_sync_signs_snapshot_url_pointing_to_primary_when_fallback_active() {
+        let mut primary = mockito::Server::new_async().await;
+        let mut fallback = mockito::Server::new_async().await;
+
+        // Probe selects fallback because primary /ping returns 503.
+        let _ping_primary = primary.mock("GET", "/ping").with_status(503).create_async().await;
+        let _ping_fallback = fallback.mock("GET", "/ping").with_status(200).create_async().await;
+
+        let snap_url_on_primary = format!("{}/api/translations/snapshot?v=9", primary.url());
+        let meta_body = serde_json::json!({
+            "snapshotVersion": "v9",
+            "snapshotUrl": snap_url_on_primary,
+            "updatedAt": 9000
+        })
+        .to_string();
+
+        let _meta_fallback = fallback
+            .mock("GET", "/api/translations/meta")
+            .with_status(200)
+            .with_body(meta_body)
+            .expect(1)
+            .create_async()
+            .await;
+        let snap_primary_signed = primary
+            .mock("GET", "/api/translations/snapshot?v=9")
+            .match_header("x-launcher-time", mockito::Matcher::Any)
+            .match_header("x-launcher-signature", mockito::Matcher::Any)
+            .with_status(200)
+            .with_body(r#"[]"#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let manager = crate::core::backend::BackendEndpointManager::new(vec![
+            primary.url(),
+            fallback.url(),
+        ]);
+        let fetched = fetch_translation_snapshot_with_manager(
+            &manager,
+            get_http_client(),
+            "",
+            "",
+            false,
+            false,
+        )
+        .await
+        .expect("should sign snapshot_url pointing to primary even when fallback is active")
+        .expect("payload should be downloaded");
+
+        assert_eq!(fetched.target_version, "v9");
+        snap_primary_signed.assert_async().await;
     }
 }

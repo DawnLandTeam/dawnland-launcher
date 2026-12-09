@@ -73,7 +73,7 @@ async fn send_microsoft_backend_post(
     path: &str,
     body: Option<&str>,
     extra_headers: &[(&str, &str)],
-) -> Result<reqwest::Response, crate::core::backend::BackendRequestError> {
+) -> Result<crate::core::backend::BackendResponse, crate::core::backend::BackendRequestError> {
     let opts = crate::core::backend::BackendRequestOptions {
         body,
         signed: true,
@@ -155,7 +155,7 @@ pub async fn start_microsoft_login() -> Result<LoginInitResponse, AppError> {
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = response.text_lossy().into_owned();
         return Err(DawnlandError::Unknown(format!(
             "Device code request failed: {} - {}",
             status, body
@@ -165,7 +165,6 @@ pub async fn start_microsoft_login() -> Result<LoginInitResponse, AppError> {
 
     let raw_text = response
         .text()
-        .await
         .map_err(|e| format!("Failed to read response: {e}"))?;
     tracing::debug!("Received device code response from backend");
 
@@ -208,7 +207,6 @@ async fn poll_for_token(device_code: &str) -> Result<(String, String), AppError>
 
         let raw_text = response
             .text()
-            .await
             .map_err(|e| format!("Failed to read token response: {e}"))?;
 
         #[derive(Deserialize)]
@@ -921,7 +919,6 @@ async fn refresh_ms_oauth_device_code(refresh_token: &str) -> Result<(String, St
 
     let raw_text = response
         .text()
-        .await
         .map_err(|e| format!("Failed to read device-code refresh response: {e}"))?;
 
     parse_oauth_refresh_response(&raw_text, refresh_token)

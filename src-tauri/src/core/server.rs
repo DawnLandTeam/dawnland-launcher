@@ -91,12 +91,12 @@ pub async fn get_servers(
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = response.text_lossy();
         tracing::error!("Server API error: {} - {}", status, body);
         return Err(format!("Server API error: {}", status));
     }
 
-    let result: ServerListResponse = crate::core::utils::parse_json_response(response).await?;
+    let result: ServerListResponse = response.json()?;
 
     tracing::debug!(
         "Fetched {} servers (page {}/{})",
@@ -131,12 +131,12 @@ pub async fn get_recommended_servers() -> Result<Vec<Server>, String> {
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = response.text_lossy();
         tracing::error!("Server API error: {} - {}", status, crate::logger::redact::truncate_for_log(&body, 512));
         return Err(format!("Server API error: {}", status));
     }
 
-    let result: Vec<Server> = crate::core::utils::parse_json_response(response).await?;
+    let result: Vec<Server> = response.json()?;
 
     tracing::debug!("Fetched {} recommended servers", result.len());
     Ok(result)
@@ -164,14 +164,13 @@ pub async fn get_filter_options() -> Result<FilterOptionsResponse, String> {
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = response.text_lossy();
         tracing::error!("Filter options API error: {} - {}", status, crate::logger::redact::truncate_for_log(&body, 512));
         return Err(format!("Filter options API error: {}", status));
     }
 
     let result: FilterOptionsResponse = response
         .json()
-        .await
         .map_err(|e| format!("Failed to parse filter options response: {}", e))?;
 
     tracing::debug!(
@@ -218,7 +217,6 @@ pub async fn get_server(id: String) -> Result<Server, String> {
 
     let result: ApiResponse<Server> = response
         .json()
-        .await
         .map_err(|e| format!("Failed to parse server response: {}", e))?;
 
     Ok(result.data)
@@ -260,10 +258,7 @@ pub async fn download_pack_file(
     }
 
     // Get the file bytes
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed to read pack file content: {}", e))?;
+    let bytes = response.into_bytes();
 
     // Ensure parent directory exists
     if let Some(parent) = std::path::Path::new(&destination_path).parent() {
@@ -500,11 +495,11 @@ async fn fetch_client_config_with_manager(
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = response.text_lossy();
         return Err(extract_api_error(status, &body));
     }
 
-    crate::core::utils::parse_json_response(response).await
+    response.json()
 }
 
 async fn fetch_client_config_with_base(
@@ -545,11 +540,11 @@ async fn fetch_launcher_announcement_with_manager(
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = response.text_lossy();
         return Err(extract_api_error(status, &body));
     }
 
-    crate::core::utils::parse_json_response(response).await
+    response.json()
 }
 
 async fn fetch_launcher_announcement_with_base(
@@ -639,11 +634,11 @@ async fn check_launcher_update_with_manager(
     }
 
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = response.text_lossy();
         return Err(extract_api_error(status, &body));
     }
 
-    let raw: RawLauncherUpdateResponse = crate::core::utils::parse_json_response(response).await?;
+    let raw: RawLauncherUpdateResponse = response.json()?;
     let Some(version) = raw.version.filter(|v| !v.is_empty()) else {
         return Ok(None);
     };

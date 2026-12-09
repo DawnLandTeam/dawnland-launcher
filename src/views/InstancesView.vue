@@ -19,7 +19,7 @@ import InstanceIcon from "../components/InstanceIcon.vue";
 import { useFileDrop } from "../composables/useFileDrop";
 import { type InstanceItem, isInstanceBusy, getInstanceStatusLabel } from "../types";
 import { createLogger } from "../utils/logger";
-import { getPrimaryBackendUrl } from "../utils/backend";
+import { resolveActiveBackendUrl } from "../utils/backend";
 
 const logger = createLogger("InstancesView");
 
@@ -168,7 +168,7 @@ function openSettings(instance: InstanceItem) {
 // ---------------------------------------------------------------------------
 async function shareModpack(instance: InstanceItem) {
   if (!instance.modpackProjectId || !instance.modpackVersion || !instance.modpackType) return;
-  const backendUrl = getPrimaryBackendUrl();
+  const backendUrl = await resolveActiveBackendUrl();
   if (!backendUrl) {
     logger.error('Cannot share modpack: VITE_WEB_BACKEND_URL is not configured.');
     toast.error(t('instances.share.missingBackendUrl', 'Backend URL is not configured, cannot generate share link.'));

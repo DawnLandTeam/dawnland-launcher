@@ -13,7 +13,7 @@ import { trackEvent } from "../utils/analytics";
 import { runningInstances, launchingInstances, jvmSpawnedInstances } from "../composables/useLaunchState";
 import { useInstances } from "../composables/useInstances";
 import { createLogger } from "../utils/logger";
-import { getPrimaryBackendUrl } from "../utils/backend";
+import { resolveActiveBackendUrl } from "../utils/backend";
 
 const logger = createLogger("ServersView");
 
@@ -564,21 +564,13 @@ async function installClient(server: ServerInfo) {
     queryParams.version_id = server.packVersionId;
   } else if (server.packFileName) {
     // Local zip pack
-    let backendUrl = getPrimaryBackendUrl();
-    try {
-      const resolvedUrl = await invoke<string>('get_active_backend_url');
-      if (resolvedUrl) {
-        backendUrl = resolvedUrl;
-      }
-    } catch (err) {
-      logger.warn('Failed to resolve active backend URL, using fallback:', err);
-    }
+    const backendUrl = await resolveActiveBackendUrl();
     if (!backendUrl) {
       logger.error('Cannot download server pack: backend URL is not configured.');
       showAlert(t('servers.messages.missingBackendUrl', 'Backend API URL is not configured.'));
       return;
     }
-    queryParams.online_url = `${backendUrl}/api/servers/${server.id}/pack`;
+    queryParams.online_url = `/api/servers/${server.id}/pack`;
     queryParams.pack_file_name = server.packFileName;
   }
   

@@ -987,6 +987,44 @@ impl ExecutableTask for InstallModpackTask {
     }
 }
 
+fn spawn_online_pack_monitor(
+    ctx_zip: TaskContext,
+    downloaded: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    total: std::sync::Arc<std::sync::atomic::AtomicU64>,
+) -> tokio::task::JoinHandle<()> {
+    use tracing::Instrument;
+    tokio::spawn(
+        async move {
+            let mut tracker = crate::downloader::SpeedTracker::new(0);
+            loop {
+                tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+                if ctx_zip.is_cancelled() {
+                    break;
+                }
+                let dl = downloaded.load(std::sync::atomic::Ordering::Relaxed);
+                let total_size = total.load(std::sync::atomic::Ordering::Relaxed);
+                let speed = tracker.update(dl);
+
+                let mb = dl as f64 / 1024.0 / 1024.0;
+                let t_mb = total_size as f64 / 1024.0 / 1024.0;
+                ctx_zip
+                    .update_progress(
+                        dl,
+                        total_size,
+                        &format!("Downloading archive... {:.1} MB / {:.1} MB", mb, t_mb),
+                    )
+                    .await;
+                ctx_zip.update_download_metrics(speed, 1).await;
+
+                if total_size > 0 && dl >= total_size {
+                    break;
+                }
+            }
+        }
+        .instrument(tracing::Span::current()),
+    )
+}
+
 pub struct InstallOnlineModpackOptions {
     pub url: String,
     pub instance_name: String,
@@ -1073,72 +1111,106 @@ impl ExecutableTask for InstallOnlineModpackTask {
             .update_progress(0, 100, "Downloading modpack archive...")
             .await;
 
-        // Get initial headers to know total_size for skip and progress bar
         let client = crate::core::utils::get_http_client().clone();
-        let response = client.get(url).send().await.map_err(|e| {
-            TaskError::ExecutionError(format!("Failed to start download: {}", e))
-        })?;
+        let backend_pack_path = if url.starts_with('/') {
+            Some(url.clone())
+        } else {
+            crate::core::backend::global()
+                .match_backend_path(url)
+                .map(|(_, path)| path)
+        };
 
-        if !response.status().is_success() {
-            return Err(TaskError::ExecutionError(format!(
-                "Download failed: {}",
-                response.status()
-            )));
-        }
-
-        let total_size = response.content_length().unwrap_or(0);
-        drop(response); // we just wanted the headers
-
-        let mut skip_download = false;
-        if total_size > 0 && temp_zip_path.exists() {
-            if let Ok(metadata) = tokio::fs::metadata(&temp_zip_path).await {
-                if metadata.len() == total_size {
-                    tracing::info!(
-                        "Found existing online modpack zip for task {}, skipping download",
-                        ctx.id
-                    );
-                    skip_download = true;
-                }
-            }
-        }
-
-        if !skip_download {
+        if let Some(backend_path) = backend_pack_path {
             check_not_running!();
-            let mut task = crate::downloader::DownloadTask::new(
-                url.clone(),
-                temp_zip_path.to_string_lossy().to_string(),
-                None,
-                None,
-            );
-            task.expected_size = if total_size > 0 { Some(total_size) } else { None };
 
+            let total_size_atomic = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             let global_downloaded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let monitor_ctx = ctx_zip.clone();
-            let monitor_dl = global_downloaded.clone();
-            
-            let monitor = tokio::spawn(async move {
-                let mut tracker = crate::downloader::SpeedTracker::new(0);
-                loop {
-                    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-                    if monitor_ctx.is_cancelled() { break; }
-                    let dl = monitor_dl.load(std::sync::atomic::Ordering::Relaxed);
-                    let speed = tracker.update(dl);
-                    
-                    let mb = dl as f64 / 1024.0 / 1024.0;
-                    let t_mb = total_size as f64 / 1024.0 / 1024.0;
-                    monitor_ctx.update_progress(dl, total_size, &format!("Downloading archive... {:.1} MB / {:.1} MB", mb, t_mb)).await;
-                    monitor_ctx.update_download_metrics(speed, 1).await;
-                    
-                    if dl >= total_size && total_size > 0 { break; }
-                }
-            });
+            let monitor = spawn_online_pack_monitor(
+                ctx_zip.clone(),
+                global_downloaded.clone(),
+                total_size_atomic.clone(),
+            );
 
-            if let Err(e) = crate::downloader::download::download_file_task(task, client, &ctx_zip, &global_downloaded).await {
-                monitor.abort();
-                let _ = tokio::fs::remove_file(&temp_zip_path).await;
-                return Err(TaskError::ExecutionError(e));
-            }
+            let dl_res = crate::core::backend::global()
+                .download_to_file(
+                    &client,
+                    &backend_path,
+                    &temp_zip_path,
+                    true,
+                    |dl, total| {
+                        total_size_atomic.store(total, std::sync::atomic::Ordering::Relaxed);
+                        global_downloaded.store(dl, std::sync::atomic::Ordering::Relaxed);
+                    },
+                    || ctx_zip.is_cancelled(),
+                )
+                .await;
             monitor.abort();
+            if let Err(e) = dl_res {
+                let _ = tokio::fs::remove_file(&temp_zip_path).await;
+                return Err(TaskError::ExecutionError(e.to_string()));
+            }
+        } else {
+            // Get initial headers to know total_size for skip and progress bar
+            let response = client.get(url).send().await.map_err(|e| {
+                TaskError::ExecutionError(format!("Failed to start download: {}", e))
+            })?;
+
+            if !response.status().is_success() {
+                return Err(TaskError::ExecutionError(format!(
+                    "Download failed: {}",
+                    response.status()
+                )));
+            }
+
+            let total_size = response.content_length().unwrap_or(0);
+            drop(response); // we just wanted the headers
+
+            let mut skip_download = false;
+            if total_size > 0 && temp_zip_path.exists() {
+                if let Ok(metadata) = tokio::fs::metadata(&temp_zip_path).await {
+                    if metadata.len() == total_size {
+                        tracing::info!(
+                            "Found existing online modpack zip for task {}, skipping download",
+                            ctx.id
+                        );
+                        skip_download = true;
+                    }
+                }
+            }
+
+            if !skip_download {
+                check_not_running!();
+                let mut task = crate::downloader::DownloadTask::new(
+                    url.clone(),
+                    temp_zip_path.to_string_lossy().to_string(),
+                    None,
+                    None,
+                );
+                task.expected_size = if total_size > 0 { Some(total_size) } else { None };
+
+                let total_size_atomic =
+                    std::sync::Arc::new(std::sync::atomic::AtomicU64::new(total_size));
+                let global_downloaded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let monitor = spawn_online_pack_monitor(
+                    ctx_zip.clone(),
+                    global_downloaded.clone(),
+                    total_size_atomic,
+                );
+
+                if let Err(e) = crate::downloader::download::download_file_task(
+                    task,
+                    client,
+                    &ctx_zip,
+                    &global_downloaded,
+                )
+                .await
+                {
+                    monitor.abort();
+                    let _ = tokio::fs::remove_file(&temp_zip_path).await;
+                    return Err(TaskError::ExecutionError(e));
+                }
+                monitor.abort();
+            }
         }
 
         ctx_zip
