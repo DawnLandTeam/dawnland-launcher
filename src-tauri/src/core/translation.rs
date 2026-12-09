@@ -141,13 +141,6 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn get_web_backend_url() -> String {
-    option_env!("VITE_WEB_BACKEND_URL")
-        .unwrap_or("http://localhost:3030")
-        .trim_end_matches('/')
-        .to_string()
-}
-
 pub struct TranslationDb {
     db_path: PathBuf,
 }
@@ -1230,15 +1223,20 @@ pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<
         updated_at: i64,
     }
 
-    let backend_url = get_web_backend_url();
-    let meta_url = format!("{}/api/translations/meta", backend_url);
     let client = get_http_client();
 
-    let meta_resp = secure_request(client, reqwest::Method::GET, &meta_url, "")
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| format!("Failed to reach translation server: {}", e))?;
+    let meta_resp = crate::core::backend::send_backend_request(
+        client,
+        reqwest::Method::GET,
+        "/api/translations/meta",
+        &crate::core::backend::BackendRequestOptions {
+            signed: true,
+            timeout: Some(std::time::Duration::from_secs(10)),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|e| format!("Failed to reach translation server: {}", e))?;
 
     if !meta_resp.status().is_success() {
         return Err(format!("Translation meta API returned {}", meta_resp.status()));
@@ -1300,6 +1298,7 @@ pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<
             candidates.push(snap_clean.to_string());
         }
     }
+    let backend_url = crate::core::backend::active_backend_url().await;
     let fallback_backend_url = format!("{}/api/translations/snapshot", backend_url);
     if !candidates.contains(&fallback_backend_url) {
         candidates.push(fallback_backend_url);

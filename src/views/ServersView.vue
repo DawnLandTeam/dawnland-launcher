@@ -563,7 +563,15 @@ async function installClient(server: ServerInfo) {
     queryParams.version_id = server.packVersionId;
   } else if (server.packFileName) {
     // Local zip pack
-    const backendUrl = import.meta.env.VITE_WEB_BACKEND_URL || 'http://localhost:3030';
+    let backendUrl = import.meta.env.VITE_WEB_BACKEND_URL || 'https://api.dlml.app';
+    try {
+      const resolvedUrl = await invoke<string>('get_active_backend_url');
+      if (resolvedUrl) {
+        backendUrl = resolvedUrl;
+      }
+    } catch (err) {
+      logger.warn('Failed to resolve active backend URL, using fallback:', err);
+    }
     queryParams.online_url = `${backendUrl}/api/servers/${server.id}/pack`;
     queryParams.pack_file_name = server.packFileName;
   }

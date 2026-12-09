@@ -40,7 +40,7 @@ const copyIp = async () => {
 const shareServer = async () => {
   if (!props.server?.id) return;
   const rawLink = `dlml://server/view?id=${encodeURIComponent(props.server.id)}`;
-  const backendUrl = import.meta.env.VITE_WEB_BACKEND_URL || 'https://api.dawnland.cn';
+  const backendUrl = import.meta.env.VITE_WEB_BACKEND_URL || 'https://api.dlml.app';
   const b64 = btoa(unescape(encodeURIComponent(rawLink)));
   const link = `${backendUrl}/link?b64=${b64}`;
   

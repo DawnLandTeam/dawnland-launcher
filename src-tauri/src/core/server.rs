@@ -14,23 +14,14 @@ fn extract_api_error(status: reqwest::StatusCode, body: &str) -> String {
     format!("{} - An unexpected error occurred.", status)
 }
 
-/// Get the web backend URL from environment or use default.
-fn get_web_backend_url() -> String {
-    option_env!("VITE_WEB_BACKEND_URL")
-        .unwrap_or("http://localhost:3030")
-        .to_string()
-}
-
 /// Server API path prefix on the web backend.
 const SERVER_API_PATH: &str = "/api/servers";
 
-/// Build the full URL to the web backend server API with query parameters.
-pub fn build_server_url(path: &str, query_params: Option<&str>) -> String {
-    let backend_url = get_web_backend_url();
-    let base = format!("{}{}", backend_url, SERVER_API_PATH);
+/// Build the server API path with optional query parameters.
+fn build_server_path(path: &str, query_params: Option<&str>) -> String {
     match query_params {
-        Some(q) => format!("{}{}?{}", base, path, q),
-        None => format!("{}{}", base, path),
+        Some(q) => format!("{}{}?{}", SERVER_API_PATH, path, q),
+        None => format!("{}{}", SERVER_API_PATH, path),
     }
 }
 
@@ -81,15 +72,22 @@ pub async fn get_servers(
     }
     let query_string = query_parts.join("&");
 
-    let url = build_server_url("", Some(&query_string));
-    tracing::debug!("Server API URL: {}", url);
+    let path = build_server_path("", Some(&query_string));
+    tracing::debug!("Server API path: {}", path);
 
     let client = crate::core::utils::get_http_client().clone();
-    let response = crate::core::security::secure_request(&client, reqwest::Method::GET, &url, "")
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch servers: {}", e))?;
+    let response = crate::core::backend::send_backend_request(
+        &client,
+        reqwest::Method::GET,
+        &path,
+        &crate::core::backend::BackendRequestOptions {
+            signed: true,
+            extra_headers: &[("Accept", "application/json")],
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|e| format!("Failed to fetch servers: {}", e))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -114,15 +112,22 @@ pub async fn get_servers(
 pub async fn get_recommended_servers() -> Result<Vec<Server>, String> {
     tracing::debug!("Fetching recommended servers");
 
-    let url = build_server_url("/recommended", None);
-    tracing::debug!("Server API URL: {}", url);
+    let path = build_server_path("/recommended", None);
+    tracing::debug!("Server API path: {}", path);
 
     let client = crate::core::utils::get_http_client().clone();
-    let response = crate::core::security::secure_request(&client, reqwest::Method::GET, &url, "")
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch recommended servers: {}", e))?;
+    let response = crate::core::backend::send_backend_request(
+        &client,
+        reqwest::Method::GET,
+        &path,
+        &crate::core::backend::BackendRequestOptions {
+            signed: true,
+            extra_headers: &[("Accept", "application/json")],
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|e| format!("Failed to fetch recommended servers: {}", e))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -142,13 +147,20 @@ pub async fn get_recommended_servers() -> Result<Vec<Server>, String> {
 pub async fn get_filter_options() -> Result<FilterOptionsResponse, String> {
     tracing::debug!("Fetching server filter options");
 
-    let url = build_server_url("/filter-options", None);
+    let path = build_server_path("/filter-options", None);
     let client = crate::core::utils::get_http_client().clone();
-    let response = crate::core::security::secure_request(&client, reqwest::Method::GET, &url, "")
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch filter options: {}", e))?;
+    let response = crate::core::backend::send_backend_request(
+        &client,
+        reqwest::Method::GET,
+        &path,
+        &crate::core::backend::BackendRequestOptions {
+            signed: true,
+            extra_headers: &[("Accept", "application/json")],
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|e| format!("Failed to fetch filter options: {}", e))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -176,13 +188,20 @@ pub async fn get_filter_options() -> Result<FilterOptionsResponse, String> {
 pub async fn get_server(id: String) -> Result<Server, String> {
     tracing::debug!("Fetching server {} from web backend", id);
 
-    let url = build_server_url(&format!("/{}", id), None);
+    let path = build_server_path(&format!("/{}", id), None);
     let client = crate::core::utils::get_http_client().clone();
-    let response = crate::core::security::secure_request(&client, reqwest::Method::GET, &url, "")
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch server: {}", e))?;
+    let response = crate::core::backend::send_backend_request(
+        &client,
+        reqwest::Method::GET,
+        &path,
+        &crate::core::backend::BackendRequestOptions {
+            signed: true,
+            extra_headers: &[("Accept", "application/json")],
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|e| format!("Failed to fetch server: {}", e))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -217,13 +236,20 @@ pub async fn download_pack_file(
         destination_path
     );
 
-    let url = build_server_url(&format!("/{}/pack", server_id), None);
+    let path = build_server_path(&format!("/{}/pack", server_id), None);
 
     let client = crate::core::utils::get_http_client().clone();
-    let response = crate::core::security::secure_request(&client, reqwest::Method::GET, &url, "")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to download pack file: {}", e))?;
+    let response = crate::core::backend::send_backend_request(
+        &client,
+        reqwest::Method::GET,
+        &path,
+        &crate::core::backend::BackendRequestOptions {
+            signed: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|e| format!("Failed to download pack file: {}", e))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -454,14 +480,21 @@ fn get_update_target_os() -> &'static str {
     }
 }
 
-async fn fetch_client_config_with_base(
+async fn fetch_client_config_with_manager(
     client: &reqwest::Client,
-    base_url: &str,
+    manager: &crate::core::backend::BackendEndpointManager,
 ) -> Result<ClientConfigResponse, String> {
-    let url = format!("{}/api/client-config", base_url.trim_end_matches('/'));
-    let response = crate::core::security::secure_request(client, reqwest::Method::GET, &url, "")
-        .header("Accept", "application/json")
-        .send()
+    let response = manager
+        .send_request(
+            client,
+            reqwest::Method::GET,
+            "/api/client-config",
+            &crate::core::backend::BackendRequestOptions {
+                signed: true,
+                extra_headers: &[("Accept", "application/json")],
+                ..Default::default()
+            },
+        )
         .await
         .map_err(|e| format!("Failed to fetch client config: {}", e))?;
 
@@ -474,24 +507,39 @@ async fn fetch_client_config_with_base(
     crate::core::utils::parse_json_response(response).await
 }
 
+async fn fetch_client_config_with_base(
+    client: &reqwest::Client,
+    base_url: &str,
+) -> Result<ClientConfigResponse, String> {
+    let manager = crate::core::backend::BackendEndpointManager::new(vec![base_url.to_string()]);
+    fetch_client_config_with_manager(client, &manager).await
+}
+
 /// Fetch public client configuration (such as CurseForge API key) from the Go web backend.
 #[tauri::command]
 pub async fn fetch_client_config() -> Result<ClientConfigResponse, String> {
-    fetch_client_config_with_base(crate::core::utils::get_http_client(), &get_web_backend_url())
-        .await
+    fetch_client_config_with_manager(
+        crate::core::utils::get_http_client(),
+        crate::core::backend::global(),
+    )
+    .await
 }
 
-async fn fetch_launcher_announcement_with_base(
+async fn fetch_launcher_announcement_with_manager(
     client: &reqwest::Client,
-    base_url: &str,
+    manager: &crate::core::backend::BackendEndpointManager,
 ) -> Result<LauncherAnnouncementResponse, String> {
-    let url = format!(
-        "{}/api/launcher/announcement",
-        base_url.trim_end_matches('/')
-    );
-    let response = crate::core::security::secure_request(client, reqwest::Method::GET, &url, "")
-        .header("Accept", "application/json")
-        .send()
+    let response = manager
+        .send_request(
+            client,
+            reqwest::Method::GET,
+            "/api/launcher/announcement",
+            &crate::core::backend::BackendRequestOptions {
+                signed: true,
+                extra_headers: &[("Accept", "application/json")],
+                ..Default::default()
+            },
+        )
         .await
         .map_err(|e| format!("Failed to fetch launcher announcement: {}", e))?;
 
@@ -504,12 +552,20 @@ async fn fetch_launcher_announcement_with_base(
     crate::core::utils::parse_json_response(response).await
 }
 
+async fn fetch_launcher_announcement_with_base(
+    client: &reqwest::Client,
+    base_url: &str,
+) -> Result<LauncherAnnouncementResponse, String> {
+    let manager = crate::core::backend::BackendEndpointManager::new(vec![base_url.to_string()]);
+    fetch_launcher_announcement_with_manager(client, &manager).await
+}
+
 /// Fetch active launcher announcements from the Go web backend.
 #[tauri::command]
 pub async fn fetch_launcher_announcement() -> Result<LauncherAnnouncementResponse, String> {
-    fetch_launcher_announcement_with_base(
+    fetch_launcher_announcement_with_manager(
         crate::core::utils::get_http_client(),
-        &get_web_backend_url(),
+        crate::core::backend::global(),
     )
     .await
 }
@@ -547,9 +603,9 @@ pub fn is_launcher_update_allowed(
     candidate.cmp_precedence(&current) == std::cmp::Ordering::Greater
 }
 
-async fn check_launcher_update_with_base(
+async fn check_launcher_update_with_manager(
     client: &reqwest::Client,
-    base_url: &str,
+    manager: &crate::core::backend::BackendEndpointManager,
     target_os: &str,
     current_version: &str,
     channel: Option<&str>,
@@ -559,18 +615,21 @@ async fn check_launcher_update_with_base(
     } else {
         ""
     };
-    let url = format!(
-        "{}/api/launcher/update/{}/{}{}",
-        base_url.trim_end_matches('/'),
-        target_os,
-        current_version,
-        query
+    let path = format!(
+        "/api/launcher/update/{}/{}{}",
+        target_os, current_version, query
     );
 
-    let response = client
-        .get(&url)
-        .header("Accept", "application/json")
-        .send()
+    let response = manager
+        .send_request(
+            client,
+            reqwest::Method::GET,
+            &path,
+            &crate::core::backend::BackendRequestOptions {
+                extra_headers: &[("Accept", "application/json")],
+                ..Default::default()
+            },
+        )
         .await
         .map_err(|e| format!("Failed to check launcher update: {}", e))?;
 
@@ -613,6 +672,17 @@ async fn check_launcher_update_with_base(
     }))
 }
 
+async fn check_launcher_update_with_base(
+    client: &reqwest::Client,
+    base_url: &str,
+    target_os: &str,
+    current_version: &str,
+    channel: Option<&str>,
+) -> Result<Option<LauncherUpdateInfo>, String> {
+    let manager = crate::core::backend::BackendEndpointManager::new(vec![base_url.to_string()]);
+    check_launcher_update_with_manager(client, &manager, target_os, current_version, channel).await
+}
+
 /// Check for launcher updates via the Go web backend.
 #[tauri::command]
 pub async fn check_launcher_update(
@@ -620,9 +690,9 @@ pub async fn check_launcher_update(
     channel: Option<String>,
 ) -> Result<Option<LauncherUpdateInfo>, String> {
     let current_version = app.package_info().version.to_string();
-    check_launcher_update_with_base(
+    check_launcher_update_with_manager(
         crate::core::utils::get_http_client(),
-        &get_web_backend_url(),
+        crate::core::backend::global(),
         get_update_target_os(),
         &current_version,
         channel.as_deref(),

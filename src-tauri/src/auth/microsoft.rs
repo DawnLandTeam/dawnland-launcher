@@ -59,13 +59,6 @@ fn http_client() -> reqwest::Client {
         .clone()
 }
 
-#[cfg(not(test))]
-fn get_web_backend_url() -> String {
-    option_env!("VITE_WEB_BACKEND_URL")
-        .unwrap_or("http://localhost:3030")
-        .to_string()
-}
-
 #[cfg(test)]
 pub static MOCK_SERVER_URL: std::sync::LazyLock<std::sync::RwLock<String>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new("".to_string()));
@@ -75,9 +68,30 @@ fn get_mock_server_url() -> String {
     MOCK_SERVER_URL.read().unwrap().clone()
 }
 
-#[cfg(test)]
-fn get_web_backend_url() -> String {
-    get_mock_server_url()
+async fn send_microsoft_backend_post(
+    client: &reqwest::Client,
+    path: &str,
+    body: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> Result<reqwest::Response, reqwest::Error> {
+    let opts = crate::core::backend::BackendRequestOptions {
+        body,
+        signed: true,
+        extra_headers,
+        timeout: None,
+    };
+    #[cfg(not(test))]
+    {
+        crate::core::backend::send_backend_request(client, reqwest::Method::POST, path, &opts).await
+    }
+    #[cfg(test)]
+    {
+        let manager =
+            crate::core::backend::BackendEndpointManager::new(vec![get_mock_server_url()]);
+        manager
+            .send_request(client, reqwest::Method::POST, path, &opts)
+            .await
+    }
 }
 
 #[cfg(not(test))]
@@ -134,12 +148,10 @@ fn get_oauth_token_url() -> String {
 pub async fn start_microsoft_login() -> Result<LoginInitResponse, AppError> {
     let client = http_client();
 
-    let url = format!("{}/api/microsoft/devicecode", get_web_backend_url());
-
-    let response = crate::core::security::secure_request(&client, reqwest::Method::POST, &url, "")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to request device code: {e:?}"))?;
+    let response =
+        send_microsoft_backend_post(&client, "/api/microsoft/devicecode", None, &[])
+            .await
+            .map_err(|e| format!("Failed to request device code: {e:?}"))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -184,16 +196,15 @@ async fn poll_for_token(device_code: &str) -> Result<(String, String), AppError>
     loop {
         let payload = TokenPayload { device_code };
 
-        let url = format!("{}/api/microsoft/token", get_web_backend_url());
-
         let body_str = serde_json::to_string(&payload).unwrap_or_default();
-        let response =
-            crate::core::security::secure_request(&client, reqwest::Method::POST, &url, &body_str)
-                .header("Content-Type", "application/json")
-                .body(body_str)
-                .send()
-                .await
-                .map_err(|e| format!("Token request failed: {e:?}"))?;
+        let response = send_microsoft_backend_post(
+            &client,
+            "/api/microsoft/token",
+            Some(&body_str),
+            &[("Content-Type", "application/json")],
+        )
+        .await
+        .map_err(|e| format!("Token request failed: {e:?}"))?;
 
         let raw_text = response
             .text()
@@ -892,15 +903,16 @@ async fn refresh_ms_oauth_device_code(refresh_token: &str) -> Result<(String, St
     }
 
     let client = http_client();
-    let url = format!("{}/api/microsoft/refresh", get_web_backend_url());
     let body_str = serde_json::to_string(&BackendRefreshPayload { refresh_token }).unwrap_or_default();
 
-    let response = crate::core::security::secure_request(&client, reqwest::Method::POST, &url, &body_str)
-        .header("Content-Type", "application/json")
-        .body(body_str)
-        .send()
-        .await
-        .map_err(DawnlandError::Network)?;
+    let response = send_microsoft_backend_post(
+        &client,
+        "/api/microsoft/refresh",
+        Some(&body_str),
+        &[("Content-Type", "application/json")],
+    )
+    .await
+    .map_err(DawnlandError::Network)?;
 
     let raw_text = response
         .text()
