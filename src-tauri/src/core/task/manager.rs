@@ -513,7 +513,11 @@ impl TaskManager {
                             }
                         }
                         if task.status.is_active()
-                            && task.task_type.instance_id().as_deref() == Some(instance_id)
+                            && task
+                                .task_type
+                                .instance_id()
+                                .as_deref()
+                                .is_some_and(|id| id.eq_ignore_ascii_case(instance_id))
                         {
                             running = true;
                             break;
@@ -803,18 +807,12 @@ impl TaskManager {
                                                 Arc::ptr_eq(&h.cancel_token, &task_token)
                                             });
 
-                                        let has_other_active_worker = manager
-                                            .active_tasks
-                                            .read()
-                                            .await
-                                            .iter()
-                                            .any(|(tid, h)| {
-                                                tid != &id_clone
-                                                    && h.instance_id.as_deref().is_some_and(|id| {
-                                                        id.eq_ignore_ascii_case(&instance_id)
-                                                    })
-                                                    && !h.cancel_token.is_cancelled()
-                                            });
+                                        let has_other_active_worker =
+                                            has_other_active_worker_for_instance(
+                                                &*manager.active_tasks.read().await,
+                                                &id_clone,
+                                                &instance_id,
+                                            );
 
                                         if startup_guard.is_some()
                                             && is_still_current
@@ -914,16 +912,11 @@ impl TaskManager {
                                     .is_some_and(|h| Arc::ptr_eq(&h.cancel_token, &task_token));
 
                                 // Verify that no other active non-cancelled worker is operating on the same instance
-                                let has_other_active_worker = manager
-                                    .active_tasks
-                                    .read()
-                                    .await
-                                    .iter()
-                                    .any(|(tid, h)| {
-                                        tid != &id_clone
-                                            && h.instance_id.as_deref() == Some(&instance_id)
-                                            && !h.cancel_token.is_cancelled()
-                                    });
+                                let has_other_active_worker = has_other_active_worker_for_instance(
+                                    &*manager.active_tasks.read().await,
+                                    &id_clone,
+                                    &instance_id,
+                                );
 
                                 let should_cleanup_instance = if _startup_guard.is_none() {
                                     tracing::warn!(
@@ -1045,16 +1038,12 @@ impl TaskManager {
                         if task_type.is_core_installation() || task_type.is_update() {
                             if let Some(instance_id) = task_type.instance_id() {
                                 if crate::core::fs_utils::is_safe_single_name(&instance_id) {
-                                    let has_other_active_worker = manager
-                                        .active_tasks
-                                        .read()
-                                        .await
-                                        .iter()
-                                        .any(|(tid, h)| {
-                                            tid != &id_clone
-                                                && h.instance_id.as_deref() == Some(&instance_id)
-                                                && !h.cancel_token.is_cancelled()
-                                        });
+                                    let has_other_active_worker =
+                                        has_other_active_worker_for_instance(
+                                            &*manager.active_tasks.read().await,
+                                            &id_clone,
+                                            &instance_id,
+                                        );
 
                                     if !has_other_active_worker {
                                         spawn_guard.mark_done();
@@ -1355,6 +1344,20 @@ async fn finalize_force_cancelled_instance_dir(
     } else {
         CancelledOkCleanupOutcome::Unchanged
     }
+}
+
+fn has_other_active_worker_for_instance(
+    active_tasks: &HashMap<String, Arc<TaskWorkerHandle>>,
+    exclude_task_id: &str,
+    instance_id: &str,
+) -> bool {
+    active_tasks.iter().any(|(tid, h)| {
+        tid != exclude_task_id
+            && h.instance_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(instance_id))
+            && !h.cancel_token.is_cancelled()
+    })
 }
 
 fn try_reserve_instance_startup(
@@ -1676,7 +1679,10 @@ async fn recover_stale_configs_in_root(
         // Check if there is an active in-memory task targeting this instance
         let has_active_memory_task = active_tasks_guard.iter().any(|(_task_id, handle)| {
             !handle.cancel_token.is_cancelled()
-                && handle.instance_id.as_deref() == Some(&instance_id)
+                && handle
+                    .instance_id
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&instance_id))
         });
 
         if has_active_memory_task {
@@ -1741,7 +1747,10 @@ async fn recover_stale_configs_in_root(
             let mut related_tasks: Vec<&TaskState> = tasks
                 .iter()
                 .filter(|t| {
-                    t.task_type.instance_id().as_deref() == Some(&instance_id)
+                    t.task_type
+                        .instance_id()
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(&instance_id))
                         && (t.task_type.is_core_installation() || t.task_type.is_update())
                 })
                 .collect();
@@ -3425,6 +3434,165 @@ mod tests {
         assert_eq!(
             crate::core::launcher::read_instance_status_if_present(&upd_dir).await,
             Some(crate::core::launcher::InstanceStatus::Ready)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_case_insensitive_worker_guard_and_recovery_task_matching() {
+        let temp = tempdir().expect("tempdir");
+        let versions_dir = temp.path().join("versions");
+        tokio::fs::create_dir_all(&versions_dir).await.unwrap();
+
+        let make_worker_handle = |task_id: &str, inst: &str, cancelled: bool| {
+            let task_type = TaskType::InstallModpack {
+                zip_path: "pack.zip".into(),
+                instance_name: inst.to_string(),
+                is_update: false,
+                project_id: None,
+                server_id: None,
+                pack_version_id: None,
+                pack_file_name: None,
+            };
+            let state = Arc::new(RwLock::new(TaskState::new(
+                task_id.to_string(),
+                task_type.clone(),
+            )));
+            let cancel_token = Arc::new(CancellationToken::new());
+            if cancelled {
+                cancel_token.cancel();
+            }
+            let (_done_tx, done_rx) = tokio::sync::watch::channel(false);
+            Arc::new(TaskWorkerHandle {
+                cancel_token,
+                done_rx,
+                instance_id: Some(inst.to_string()),
+                task_type,
+                state,
+            })
+        };
+
+        // 1. Active non-cancelled worker with case-variant instance_id is detected as conflicting;
+        // self task_id and cancelled handles are ignored.
+        let active_worker_map = HashMap::from([
+            (
+                "task-active-lower".to_string(),
+                make_worker_handle("task-active-lower", "mypack", false),
+            ),
+            (
+                "task-cancelled-other".to_string(),
+                make_worker_handle("task-cancelled-other", "OtherPack", true),
+            ),
+        ]);
+        assert!(has_other_active_worker_for_instance(
+            &active_worker_map,
+            "task-failed-mixed",
+            "MyPack"
+        ));
+        assert!(!has_other_active_worker_for_instance(
+            &active_worker_map,
+            "task-active-lower",
+            "MyPack"
+        ));
+        assert!(!has_other_active_worker_for_instance(
+            &active_worker_map,
+            "task-failed-other",
+            "otherpack"
+        ));
+
+        // 2. Startup recovery preserves InstallFailed & Installing directories when DB task records
+        // differ only in ASCII case, and leaves directories untouched when an active case-variant
+        // in-memory worker is present.
+        let db = TaskDatabase::new(temp.path().join("tasks.db"))
+            .await
+            .expect("open db");
+
+        let failed_dir = versions_dir.join("MyPack");
+        tokio::fs::create_dir_all(&failed_dir).await.unwrap();
+        crate::core::launcher::write_instance_config_atomic(
+            &failed_dir.join("dlml.json"),
+            &crate::core::launcher::InstanceConfig {
+                status: crate::core::launcher::InstanceStatus::InstallFailed,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut failed_task_lower = TaskState::new(
+            "failed-lower".to_string(),
+            TaskType::InstallModpack {
+                zip_path: "pack.zip".into(),
+                instance_name: "mypack".to_string(),
+                is_update: false,
+                project_id: None,
+                server_id: None,
+                pack_version_id: None,
+                pack_file_name: None,
+            },
+        );
+        failed_task_lower.status = TaskStatus::Failed;
+        db.save_task(&failed_task_lower).await.unwrap();
+
+        let installing_dir = versions_dir.join("MyOtherPack");
+        tokio::fs::create_dir_all(&installing_dir).await.unwrap();
+        crate::core::launcher::write_instance_config_atomic(
+            &installing_dir.join("dlml.json"),
+            &crate::core::launcher::InstanceConfig {
+                status: crate::core::launcher::InstanceStatus::Installing,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut failed_other_lower = TaskState::new(
+            "failed-other-lower".to_string(),
+            TaskType::InstallModpack {
+                zip_path: "pack.zip".into(),
+                instance_name: "myotherpack".to_string(),
+                is_update: false,
+                project_id: None,
+                server_id: None,
+                pack_version_id: None,
+                pack_file_name: None,
+            },
+        );
+        failed_other_lower.status = TaskStatus::Failed;
+        db.save_task(&failed_other_lower).await.unwrap();
+
+        let active_dir = versions_dir.join("ActivePack");
+        tokio::fs::create_dir_all(&active_dir).await.unwrap();
+        crate::core::launcher::write_instance_config_atomic(
+            &active_dir.join("dlml.json"),
+            &crate::core::launcher::InstanceConfig {
+                status: crate::core::launcher::InstanceStatus::Installing,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let active_tasks = RwLock::new(HashMap::from([(
+            "active-lower".to_string(),
+            make_worker_handle("active-lower", "activepack", false),
+        )]));
+
+        recover_stale_instances_internal(&versions_dir, &db, &active_tasks).await;
+
+        assert!(tokio::fs::try_exists(&failed_dir).await.unwrap());
+        assert_eq!(
+            crate::core::launcher::read_instance_status_if_present(&failed_dir).await,
+            Some(crate::core::launcher::InstanceStatus::InstallFailed)
+        );
+
+        assert!(tokio::fs::try_exists(&installing_dir).await.unwrap());
+        assert_eq!(
+            crate::core::launcher::read_instance_status_if_present(&installing_dir).await,
+            Some(crate::core::launcher::InstanceStatus::InstallFailed)
+        );
+
+        assert!(tokio::fs::try_exists(&active_dir).await.unwrap());
+        assert_eq!(
+            crate::core::launcher::read_instance_status_if_present(&active_dir).await,
+            Some(crate::core::launcher::InstanceStatus::Installing)
         );
     }
 }
