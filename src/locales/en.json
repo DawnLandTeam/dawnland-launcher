@@ -558,7 +558,8 @@
     "instanceExists": "Instance with name '{instanceName}' already exists",
     "invalidImageFormat": "Unsupported or corrupted image file. Please choose a PNG, JPG, WebP, or GIF image.",
     "imageTooLarge": "The selected image exceeds the 20 MB size limit.",
-    "imageDimensionsTooLarge": "The selected image resolution or animation frame count is too large. Please use a smaller image."
+    "imageDimensionsTooLarge": "The selected image resolution or animation frame count is too large. Please use a smaller image.",
+    "instanceInstallFailed": "This instance failed to install and is incomplete. Please retry the installation in the Task Center or reinstall it."
   },
   "settings": {
     "title": "Settings",

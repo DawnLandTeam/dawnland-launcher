@@ -1441,6 +1441,16 @@ pub async fn apply_resource_renames(
 
     let inst_lock = get_instance_lock(&instance_id);
     let _inst_guard = inst_lock.lock().await;
+    if let Some(status) =
+        crate::core::launcher::read_instance_status_if_present(&instance_dir).await
+    {
+        if status.is_install_failed() {
+            return Err("Cannot modify instance because its installation failed".to_string());
+        }
+        if status.is_busy() {
+            return Err("Instance is currently installing or updating".to_string());
+        }
+    }
     let _manifest_guard = MANIFEST_LOCK.lock().await;
 
     let settings = get_launcher_settings().await;

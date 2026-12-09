@@ -2215,14 +2215,15 @@ fn clean_libraries_recursive(
 }
 
 #[cfg(test)]
+pub(crate) static CACHE_TEST_MUTEX: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::launcher::InstanceStatus;
     use crate::models::instance::{AssetCategory, AssetRecord, AssetSourceType};
     use tempfile::tempdir;
-
-    static CACHE_TEST_MUTEX: LazyLock<tokio::sync::Mutex<()>> =
-        LazyLock::new(|| tokio::sync::Mutex::new(()));
 
     fn build_test_paths(root: &Path) -> CachePaths {
         CachePaths {

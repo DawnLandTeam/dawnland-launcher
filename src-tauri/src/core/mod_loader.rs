@@ -317,7 +317,13 @@ where
             }
             let _ = crate::core::launcher::update_instance_config_if(
                 rollback.instance_dir,
-                |c| c.effective_status().is_busy(),
+                |c| {
+                    matches!(
+                        c.effective_status(),
+                        crate::core::launcher::InstanceStatus::Updating
+                            | crate::core::launcher::InstanceStatus::CancellingUpdate
+                    )
+                },
                 |c| c.set_status(crate::core::launcher::InstanceStatus::Ready),
             )
             .await;
@@ -398,6 +404,61 @@ pub async fn spawn_loader_install_task(
     }
 }
 
+async fn ensure_disk_status_allows_loader_modification(
+    instance_id: &str,
+    instance_dir: &Path,
+) -> Result<(), AppError> {
+    if let Some(status) =
+        crate::core::launcher::read_instance_status_if_present(instance_dir).await
+    {
+        if status.is_install_failed() {
+            return Err(DawnlandError::Unknown(format!(
+                "Cannot modify instance '{}' because its installation failed",
+                instance_id
+            ))
+            .into());
+        }
+        if status.is_busy() {
+            return Err(DawnlandError::Unknown(format!(
+                "Instance '{}' is currently busy",
+                instance_id
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
+async fn prepare_instance_loader_modification(
+    app: &AppHandle,
+    task_manager: &TaskManager,
+    instance_id: &str,
+    instance_dir: &Path,
+) -> Result<crate::core::task::manager::InstanceStartupGuard, AppError> {
+    let Some(startup_guard) = task_manager.try_start_instance_install(instance_id) else {
+        return Err(DawnlandError::Unknown(format!("CONFLICTING_TASK:{}", instance_id)).into());
+    };
+    if let Some(running_state) = app.try_state::<crate::core::launcher::RunningInstances>() {
+        if running_state.is_instance_running(instance_id).await {
+            return Err(DawnlandError::Unknown("GAME_IS_RUNNING".to_string()).into());
+        }
+    }
+    if task_manager.is_instance_busy(instance_id).await {
+        return Err(DawnlandError::Unknown(format!("Instance '{}' is currently busy", instance_id)).into());
+    }
+    {
+        let instance_lock = crate::core::drop_install::get_instance_lock(instance_id);
+        let _guard = instance_lock.lock().await;
+        if let Some(running_state) = app.try_state::<crate::core::launcher::RunningInstances>() {
+            if running_state.is_instance_running(instance_id).await {
+                return Err(DawnlandError::Unknown("GAME_IS_RUNNING".to_string()).into());
+            }
+        }
+        ensure_disk_status_allows_loader_modification(instance_id, instance_dir).await?;
+    }
+    Ok(startup_guard)
+}
+
 /// Install a mod loader onto an existing vanilla instance
 #[tauri::command]
 pub async fn install_instance_loader(
@@ -411,9 +472,9 @@ pub async fn install_instance_loader(
     let mc_version = resolve_instance_mc_version(&instance_id, &instance_dir, mc_version).await?;
 
     let task_manager = app.state::<TaskManager>().inner().clone();
-    if task_manager.is_instance_busy(&instance_id).await {
-        return Err(DawnlandError::Unknown(format!("Instance '{}' is currently busy", instance_id)).into());
-    }
+    let _startup_guard =
+        prepare_instance_loader_modification(&app, &task_manager, &instance_id, &instance_dir)
+            .await?;
 
     let task_type = TaskType::InstallLoaderToInstance {
         instance_id: instance_id.clone(),
@@ -448,9 +509,9 @@ pub async fn switch_instance_loader_version(
     let mc_version = resolve_instance_mc_version(&instance_id, &instance_dir, mc_version).await?;
 
     let task_manager = app.state::<TaskManager>().inner().clone();
-    if task_manager.is_instance_busy(&instance_id).await {
-        return Err(DawnlandError::Unknown(format!("Instance '{}' is currently busy", instance_id)).into());
-    }
+    let _startup_guard =
+        prepare_instance_loader_modification(&app, &task_manager, &instance_id, &instance_dir)
+            .await?;
 
     let info = get_instance_loader_info(instance_id.clone(), Some(mc_version.clone())).await.ok();
     let old_version = info.and_then(|i| i.loader_version);
@@ -488,9 +549,9 @@ pub async fn uninstall_instance_loader(
     let mc_version = resolve_instance_mc_version(&instance_id, &instance_dir, mc_version).await?;
 
     let task_manager = app.state::<TaskManager>().inner().clone();
-    if task_manager.is_instance_busy(&instance_id).await {
-        return Err(DawnlandError::Unknown(format!("Instance '{}' is currently busy", instance_id)).into());
-    }
+    let _startup_guard =
+        prepare_instance_loader_modification(&app, &task_manager, &instance_id, &instance_dir)
+            .await?;
 
     let info = get_instance_loader_info(instance_id.clone(), Some(mc_version.clone())).await?;
     let old_loader = info.loader_type;
@@ -635,6 +696,12 @@ impl ExecutableTask for UninstallInstanceLoaderTask {
             return Err(TaskError::ExecutionError(format!("Instance '{}' does not exist", instance_id)));
         }
 
+        if let Some(running_state) = ctx.app_handle.try_state::<crate::core::launcher::RunningInstances>() {
+            if running_state.is_instance_running(instance_id).await {
+                return Err(TaskError::ExecutionError("GAME_IS_RUNNING".to_string()));
+            }
+        }
+
         let json_path = instance_dir.join(format!("{}.json", instance_id));
         let config_path = instance_dir.join("dlml.json");
 
@@ -662,13 +729,28 @@ impl ExecutableTask for UninstallInstanceLoaderTask {
                 let _ = crate::core::fs_utils::copy_file_atomic(&config_bak, &config_path).await;
                 let _ = tokio::fs::remove_file(&config_bak).await;
             }
-            let _ = crate::core::launcher::update_instance_config(&instance_dir, |c| {
-                c.set_status(crate::core::launcher::InstanceStatus::Ready);
-            }).await;
+            let _ = crate::core::launcher::update_instance_config_if(
+                &instance_dir,
+                |c| {
+                    matches!(
+                        c.effective_status(),
+                        crate::core::launcher::InstanceStatus::Updating
+                            | crate::core::launcher::InstanceStatus::CancellingUpdate
+                    )
+                },
+                |c| {
+                    c.set_status(crate::core::launcher::InstanceStatus::Ready);
+                },
+            )
+            .await;
         };
 
         // Mark instance as Updating
-        let _ = crate::core::launcher::InstanceConfig::ensure_updating(&instance_dir).await;
+        if let Err(e) = crate::core::launcher::InstanceConfig::ensure_updating(&instance_dir).await {
+            let _ = tokio::fs::remove_file(&json_bak).await;
+            let _ = tokio::fs::remove_file(&config_bak).await;
+            return Err(TaskError::ExecutionError(e));
+        }
 
         // 2. Reconstruct vanilla version profile JSON
         ctx.update_progress(20, 100, "Restoring vanilla profile...").await;
@@ -1184,5 +1266,94 @@ mod tests {
         assert!(!restored_assets.assets["mods/already.jar.disable"].enabled);
 
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_loader_modification_rejects_install_failed_and_busy_statuses() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        // 1. InstallFailed -> rejected and status preserved
+        let failed_dir = temp.path().join("failed_pack");
+        tokio::fs::create_dir_all(&failed_dir).await.unwrap();
+        crate::core::launcher::write_instance_config_atomic(
+            &failed_dir.join("dlml.json"),
+            &crate::core::launcher::InstanceConfig {
+                status: crate::core::launcher::InstanceStatus::InstallFailed,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let err = ensure_disk_status_allows_loader_modification("failed_pack", &failed_dir)
+            .await
+            .expect_err("InstallFailed must reject loader modification");
+        assert!(
+            err.message.contains("installation failed"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert_eq!(
+            crate::core::launcher::read_instance_status_if_present(&failed_dir).await,
+            Some(crate::core::launcher::InstanceStatus::InstallFailed)
+        );
+
+        // 2. All busy statuses -> rejected
+        for (name, busy_status) in [
+            ("busy_installing", crate::core::launcher::InstanceStatus::Installing),
+            ("busy_updating", crate::core::launcher::InstanceStatus::Updating),
+            (
+                "busy_cancelling_install",
+                crate::core::launcher::InstanceStatus::CancellingInstall,
+            ),
+            (
+                "busy_cancelling_update",
+                crate::core::launcher::InstanceStatus::CancellingUpdate,
+            ),
+        ] {
+            let dir = temp.path().join(name);
+            tokio::fs::create_dir_all(&dir).await.unwrap();
+            crate::core::launcher::write_instance_config_atomic(
+                &dir.join("dlml.json"),
+                &crate::core::launcher::InstanceConfig {
+                    status: busy_status,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let err = ensure_disk_status_allows_loader_modification(name, &dir)
+                .await
+                .expect_err("busy status must reject loader modification");
+            assert!(
+                err.message.contains("currently busy"),
+                "unexpected error for {}: {}",
+                name,
+                err.message
+            );
+        }
+
+        // 3. Ready -> allowed
+        let ready_dir = temp.path().join("ready_pack");
+        tokio::fs::create_dir_all(&ready_dir).await.unwrap();
+        crate::core::launcher::write_instance_config_atomic(
+            &ready_dir.join("dlml.json"),
+            &crate::core::launcher::InstanceConfig {
+                status: crate::core::launcher::InstanceStatus::Ready,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        ensure_disk_status_allows_loader_modification("ready_pack", &ready_dir)
+            .await
+            .expect("Ready instance should allow loader modification");
+
+        // 4. External-launcher directory (no dlml.json) -> allowed without creating dlml.json
+        let external_dir = temp.path().join("external_pack");
+        tokio::fs::create_dir_all(&external_dir).await.unwrap();
+        ensure_disk_status_allows_loader_modification("external_pack", &external_dir)
+            .await
+            .expect("external instance should allow loader modification");
+        assert!(!external_dir.join("dlml.json").exists());
     }
 }

@@ -11,6 +11,7 @@ const STATIC_ERROR_CODE_KEYS: Record<string, string> = {
   INVALID_IMAGE_FORMAT: 'errors.invalidImageFormat',
   IMAGE_TOO_LARGE: 'errors.imageTooLarge',
   IMAGE_DIMENSIONS_TOO_LARGE: 'errors.imageDimensionsTooLarge',
+  INSTANCE_INSTALL_FAILED: 'errors.instanceInstallFailed',
 };
 
 function translateErrorCode(code: string): string | null {
@@ -61,6 +62,9 @@ function translateKnownMessagePattern(msg: string): string | null {
   }
   if (msg.includes('Failed to write launcher settings') && msg.includes('os error 5')) {
     return translate('errors.settingsAccessDenied');
+  }
+  if (msg === 'INSTANCE_INSTALL_FAILED' || msg.includes('INSTANCE_INSTALL_FAILED')) {
+    return translate('errors.instanceInstallFailed');
   }
   if (msg.startsWith("Instance with name '") && msg.includes("' already exists")) {
     const instanceName = msg.split("'")[1];

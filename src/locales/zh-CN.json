@@ -558,7 +558,8 @@
     "instanceExists": "名称为 '{instanceName}' 的实例已存在",
     "invalidImageFormat": "不支持的图片格式或文件已损坏，请选择 PNG、JPG、WebP 或 GIF 图片。",
     "imageTooLarge": "所选图片超过 20 MB 大小上限，请压缩后再试。",
-    "imageDimensionsTooLarge": "所选图片分辨率或动画帧数过大，请缩小尺寸后重试。"
+    "imageDimensionsTooLarge": "所选图片分辨率或动画帧数过大，请缩小尺寸后重试。",
+    "instanceInstallFailed": "该实例安装失败且文件不完整，无法启动。请在任务中心重试安装，或重新安装该实例。"
   },
   "settings": {
     "title": "设置",

@@ -211,7 +211,7 @@ impl<'a> InstanceTaskContext<'a> {
     pub fn is_starting(&self, id: &str) -> bool {
         self.starting_instances
             .and_then(|s| s.read().ok())
-            .map(|set| set.contains(id))
+            .map(|set| set.iter().any(|existing| existing.eq_ignore_ascii_case(id)))
             .unwrap_or(false)
     }
 
