@@ -142,14 +142,16 @@ jobs:
         run: pnpm install
 
       - name: Validate required backend API URL
-        shell: bash
         env:
           VITE_WEB_BACKEND_URL: ${{ vars.VITE_WEB_BACKEND_URL }}
         run: |
-          if [ -z "$(echo "${VITE_WEB_BACKEND_URL:-}" | tr -d '[:space:]')" ]; then
-            echo "::error::Missing required repository variable VITE_WEB_BACKEND_URL."
-            exit 1
-          fi
+          node -e "
+          const url = (process.env.VITE_WEB_BACKEND_URL || '').trim();
+          if (url.length === 0) {
+            console.log('::error::Missing required variable VITE_WEB_BACKEND_URL.');
+            process.exit(1);
+          }
+          "
 
       - name: Build Tauri App
         env:
