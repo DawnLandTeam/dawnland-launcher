@@ -73,7 +73,7 @@ async fn send_microsoft_backend_post(
     path: &str,
     body: Option<&str>,
     extra_headers: &[(&str, &str)],
-) -> Result<reqwest::Response, reqwest::Error> {
+) -> Result<reqwest::Response, crate::core::backend::BackendRequestError> {
     let opts = crate::core::backend::BackendRequestOptions {
         body,
         signed: true,
@@ -912,7 +912,12 @@ async fn refresh_ms_oauth_device_code(refresh_token: &str) -> Result<(String, St
         &[("Content-Type", "application/json")],
     )
     .await
-    .map_err(DawnlandError::Network)?;
+    .map_err(|e| match e {
+        crate::core::backend::BackendRequestError::Network(err) => DawnlandError::Network(err),
+        crate::core::backend::BackendRequestError::NotConfigured => {
+            DawnlandError::Unknown(e.to_string())
+        }
+    })?;
 
     let raw_text = response
         .text()

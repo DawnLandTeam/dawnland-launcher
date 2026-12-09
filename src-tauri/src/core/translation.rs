@@ -1299,9 +1299,11 @@ pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<
         }
     }
     let backend_url = crate::core::backend::active_backend_url().await;
-    let fallback_backend_url = format!("{}/api/translations/snapshot", backend_url);
-    if !candidates.contains(&fallback_backend_url) {
-        candidates.push(fallback_backend_url);
+    if let Some(ref base) = backend_url {
+        let fallback_backend_url = format!("{}/api/translations/snapshot", base);
+        if !candidates.contains(&fallback_backend_url) {
+            candidates.push(fallback_backend_url);
+        }
     }
 
     let mut downloaded_payload: Option<(Vec<u8>, String)> = None;
@@ -1313,7 +1315,10 @@ pub async fn sync_translations_from_backend(force_full: Option<bool>) -> Result<
             url = %candidate_url,
             "Downloading consensus dictionary"
         );
-        let req = if candidate_url.starts_with(&backend_url) {
+        let req = if backend_url
+            .as_deref()
+            .is_some_and(|base| candidate_url.starts_with(base))
+        {
             secure_request(client, reqwest::Method::GET, &candidate_url, "")
         } else {
             client.get(&candidate_url)

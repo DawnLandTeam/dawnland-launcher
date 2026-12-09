@@ -1,11 +1,43 @@
+use std::fmt;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 use tracing::Instrument;
 
-const DEFAULT_BACKEND_URL: &str = "http://localhost:3030";
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_SWITCH_COOLDOWN: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+pub enum BackendRequestError {
+    NotConfigured,
+    Network(reqwest::Error),
+}
+
+impl fmt::Display for BackendRequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotConfigured => {
+                write!(f, "Backend API URL is not configured (missing VITE_WEB_BACKEND_URL)")
+            }
+            Self::Network(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for BackendRequestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotConfigured => None,
+            Self::Network(err) => Some(err),
+        }
+    }
+}
+
+impl From<reqwest::Error> for BackendRequestError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Network(err)
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct BackendRequestOptions<'a> {
@@ -49,9 +81,6 @@ pub fn parse_backend_endpoints(primary: Option<&str>, fallback: Option<&str>) ->
     let mut endpoints = Vec::new();
     push_normalized_endpoints(primary, &mut endpoints);
     push_normalized_endpoints(fallback, &mut endpoints);
-    if endpoints.is_empty() {
-        endpoints.push(DEFAULT_BACKEND_URL.to_string());
-    }
     endpoints
 }
 
@@ -62,9 +91,6 @@ fn normalize_endpoint_list(endpoints: Vec<String>) -> Vec<String> {
         if !clean.is_empty() && !normalized.iter().any(|existing| existing == clean) {
             normalized.push(clean.to_string());
         }
-    }
-    if normalized.is_empty() {
-        normalized.push(DEFAULT_BACKEND_URL.to_string());
     }
     normalized
 }
@@ -94,7 +120,19 @@ impl BackendEndpointManager {
 
     /// Races `GET /ping` across all configured endpoints once and picks the fastest healthy one.
     pub async fn ensure_probed(&self, client: &reqwest::Client) {
-        if self.endpoints.len() <= 1 {
+        if self.endpoints.is_empty() {
+            let mut state = self.state.write().await;
+            if !state.probed {
+                state.probed = true;
+                tracing::error!(
+                    target: "dawnland_launcher_lib::backend",
+                    "No backend API endpoints configured; set VITE_WEB_BACKEND_URL"
+                );
+            }
+            return;
+        }
+
+        if self.endpoints.len() == 1 {
             let mut state = self.state.write().await;
             state.probed = true;
             return;
@@ -156,15 +194,18 @@ impl BackendEndpointManager {
         }
     }
 
-    pub async fn active_url(&self, client: &reqwest::Client) -> String {
+    pub async fn active_url(&self, client: &reqwest::Client) -> Option<String> {
         self.ensure_probed(client).await;
+        if self.endpoints.is_empty() {
+            return None;
+        }
         let idx = self
             .state
             .read()
             .await
             .active_index
-            .min(self.endpoints.len().saturating_sub(1));
-        self.endpoints[idx].clone()
+            .min(self.endpoints.len() - 1);
+        Some(self.endpoints[idx].clone())
     }
 
     async fn record_failover(&self, new_index: usize) {
@@ -226,7 +267,11 @@ impl BackendEndpointManager {
         method: reqwest::Method,
         path_and_query: &str,
         options: &BackendRequestOptions<'_>,
-    ) -> Result<reqwest::Response, reqwest::Error> {
+    ) -> Result<reqwest::Response, BackendRequestError> {
+        if self.endpoints.is_empty() {
+            return Err(BackendRequestError::NotConfigured);
+        }
+
         self.ensure_probed(client).await;
 
         let initial_active = self
@@ -234,7 +279,7 @@ impl BackendEndpointManager {
             .read()
             .await
             .active_index
-            .min(self.endpoints.len().saturating_sub(1));
+            .min(self.endpoints.len() - 1);
 
         let mut candidates = Vec::with_capacity(self.endpoints.len());
         candidates.push(initial_active);
@@ -281,24 +326,41 @@ impl BackendEndpointManager {
                         "Backend request failed; failing over to next endpoint"
                     );
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err(BackendRequestError::Network(err)),
             }
         }
 
         self.send_once(client, initial_active, method, &normalized_path, options)
             .await
+            .map_err(BackendRequestError::Network)
     }
 }
 
 static GLOBAL_BACKEND: OnceLock<BackendEndpointManager> = OnceLock::new();
 
+#[cfg(debug_assertions)]
+fn resolve_global_endpoints() -> Vec<String> {
+    let primary = std::env::var("VITE_WEB_BACKEND_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| option_env!("VITE_WEB_BACKEND_URL").map(String::from));
+    let fallback = std::env::var("VITE_WEB_BACKEND_FALLBACK_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| option_env!("VITE_WEB_BACKEND_FALLBACK_URL").map(String::from));
+    parse_backend_endpoints(primary.as_deref(), fallback.as_deref())
+}
+
+#[cfg(not(debug_assertions))]
+fn resolve_global_endpoints() -> Vec<String> {
+    parse_backend_endpoints(
+        option_env!("VITE_WEB_BACKEND_URL"),
+        option_env!("VITE_WEB_BACKEND_FALLBACK_URL"),
+    )
+}
+
 pub fn global() -> &'static BackendEndpointManager {
-    GLOBAL_BACKEND.get_or_init(|| {
-        BackendEndpointManager::new(parse_backend_endpoints(
-            option_env!("VITE_WEB_BACKEND_URL"),
-            option_env!("VITE_WEB_BACKEND_FALLBACK_URL"),
-        ))
-    })
+    GLOBAL_BACKEND.get_or_init(|| BackendEndpointManager::new(resolve_global_endpoints()))
 }
 
 pub async fn warm_up_backend_endpoint() {
@@ -307,7 +369,7 @@ pub async fn warm_up_backend_endpoint() {
         .await;
 }
 
-pub async fn active_backend_url() -> String {
+pub async fn active_backend_url() -> Option<String> {
     global()
         .active_url(crate::core::utils::get_http_client())
         .await
@@ -318,7 +380,7 @@ pub async fn send_backend_request(
     method: reqwest::Method,
     path_and_query: &str,
     options: &BackendRequestOptions<'_>,
-) -> Result<reqwest::Response, reqwest::Error> {
+) -> Result<reqwest::Response, BackendRequestError> {
     global()
         .send_request(client, method, path_and_query, options)
         .await
@@ -326,7 +388,9 @@ pub async fn send_backend_request(
 
 #[tauri::command]
 pub async fn get_active_backend_url() -> Result<String, String> {
-    Ok(active_backend_url().await)
+    active_backend_url()
+        .await
+        .ok_or_else(|| BackendRequestError::NotConfigured.to_string())
 }
 
 #[cfg(test)]
@@ -339,12 +403,12 @@ mod tests {
     fn test_parse_backend_endpoints_primary_and_fallback() {
         assert_eq!(
             parse_backend_endpoints(
-                Some("https://api.dlml.app/"),
-                Some("https://api.dawnland.cn/")
+                Some("https://primary.example.com/"),
+                Some("https://fallback.example.com/")
             ),
             vec![
-                "https://api.dlml.app".to_string(),
-                "https://api.dawnland.cn".to_string()
+                "https://primary.example.com".to_string(),
+                "https://fallback.example.com".to_string()
             ]
         );
 
@@ -362,8 +426,25 @@ mod tests {
 
         assert_eq!(
             parse_backend_endpoints(None, Some("   ")),
-            vec!["http://localhost:3030".to_string()]
+            Vec::<String>::new()
         );
+    }
+
+    #[tokio::test]
+    async fn test_unconfigured_manager_returns_not_configured_error() {
+        let manager = BackendEndpointManager::new(vec![]);
+        assert_eq!(manager.active_url(get_http_client()).await, None);
+
+        let err = manager
+            .send_request(
+                get_http_client(),
+                reqwest::Method::GET,
+                "/api/client-config",
+                &BackendRequestOptions::default(),
+            )
+            .await
+            .expect_err("empty endpoint manager should fail explicitly");
+        assert!(matches!(err, BackendRequestError::NotConfigured));
     }
 
     #[tokio::test]
@@ -385,7 +466,7 @@ mod tests {
 
         let manager = BackendEndpointManager::new(vec![server_a.url(), server_b.url()]);
         let active = manager.active_url(get_http_client()).await;
-        assert_eq!(active, server_b.url());
+        assert_eq!(active, Some(server_b.url()));
 
         mock_a.assert_async().await;
         mock_b.assert_async().await;
@@ -438,7 +519,7 @@ mod tests {
             .await
             .expect("first request should fail over to backup");
         assert_eq!(resp1.status(), reqwest::StatusCode::OK);
-        assert_eq!(manager.active_url(get_http_client()).await, backup.url());
+        assert_eq!(manager.active_url(get_http_client()).await, Some(backup.url()));
 
         // Second request should go directly to backup without hitting primary again.
         let resp2 = manager
@@ -497,7 +578,7 @@ mod tests {
             .expect("403 response should be returned without failover");
 
         assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
-        assert_eq!(manager.active_url(get_http_client()).await, primary.url());
+        assert_eq!(manager.active_url(get_http_client()).await, Some(primary.url()));
         mock_primary_403.assert_async().await;
         mock_backup_never.assert_async().await;
     }
@@ -527,7 +608,7 @@ mod tests {
             .await;
 
         let manager = BackendEndpointManager::new(vec![primary.url(), backup.url()]);
-        assert_eq!(manager.active_url(get_http_client()).await, primary.url());
+        assert_eq!(manager.active_url(get_http_client()).await, Some(primary.url()));
 
         // Shut down primary mid-session to simulate sudden connection refusal.
         drop(primary);
@@ -543,7 +624,7 @@ mod tests {
             .expect("connection error should fail over to backup");
 
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        assert_eq!(manager.active_url(get_http_client()).await, backup.url());
+        assert_eq!(manager.active_url(get_http_client()).await, Some(backup.url()));
         mock_backup.assert_async().await;
     }
 

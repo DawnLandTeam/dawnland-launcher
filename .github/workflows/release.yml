@@ -141,6 +141,16 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install
 
+      - name: Validate required backend API URL
+        shell: bash
+        env:
+          VITE_WEB_BACKEND_URL: ${{ vars.VITE_WEB_BACKEND_URL }}
+        run: |
+          if [ -z "$(echo "${VITE_WEB_BACKEND_URL:-}" | tr -d '[:space:]')" ]; then
+            echo "::error::Missing required repository variable VITE_WEB_BACKEND_URL."
+            exit 1
+          fi
+
       - name: Build Tauri App
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
