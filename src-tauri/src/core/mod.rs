@@ -1,3 +1,4 @@
+pub mod backend;
 pub mod background;
 pub mod cache;
 pub mod crash_history;

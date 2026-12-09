@@ -19,6 +19,7 @@ import InstanceIcon from "../components/InstanceIcon.vue";
 import { useFileDrop } from "../composables/useFileDrop";
 import { type InstanceItem, isInstanceBusy, getInstanceStatusLabel } from "../types";
 import { createLogger } from "../utils/logger";
+import { resolveActiveBackendUrl } from "../utils/backend";
 
 const logger = createLogger("InstancesView");
 
@@ -167,8 +168,13 @@ function openSettings(instance: InstanceItem) {
 // ---------------------------------------------------------------------------
 async function shareModpack(instance: InstanceItem) {
   if (!instance.modpackProjectId || !instance.modpackVersion || !instance.modpackType) return;
+  const backendUrl = await resolveActiveBackendUrl();
+  if (!backendUrl) {
+    logger.error('Cannot share modpack: VITE_WEB_BACKEND_URL is not configured.');
+    toast.error(t('instances.share.missingBackendUrl', 'Backend URL is not configured, cannot generate share link.'));
+    return;
+  }
   const rawLink = `dlml://modpack/install?id=${encodeURIComponent(instance.modpackProjectId)}&source=${encodeURIComponent(instance.modpackType.toLowerCase())}&version_id=${encodeURIComponent(instance.modpackVersion)}&name=${encodeURIComponent(instance.name)}`;
-  const backendUrl = import.meta.env.VITE_WEB_BACKEND_URL || 'https://api.dawnland.cn';
   const b64 = btoa(unescape(encodeURIComponent(rawLink)));
   const link = `${backendUrl}/link?b64=${b64}`;
   

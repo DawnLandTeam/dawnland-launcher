@@ -12,6 +12,7 @@ const emit = defineEmits(['update:open']);
 import { useI18n } from 'vue-i18n';
 import { toast } from '../composables/useToast';
 import { createLogger } from '../utils/logger';
+import { resolveActiveBackendUrl } from '../utils/backend';
 const logger = createLogger('ServerDetailsModal');
 const { t } = useI18n();
 
@@ -39,8 +40,13 @@ const copyIp = async () => {
 
 const shareServer = async () => {
   if (!props.server?.id) return;
+  const backendUrl = await resolveActiveBackendUrl();
+  if (!backendUrl) {
+    logger.error('Cannot share server: VITE_WEB_BACKEND_URL is not configured.');
+    toast.error(t('servers.details.missingBackendUrl', '后端地址未配置，无法生成分享链接。'));
+    return;
+  }
   const rawLink = `dlml://server/view?id=${encodeURIComponent(props.server.id)}`;
-  const backendUrl = import.meta.env.VITE_WEB_BACKEND_URL || 'https://api.dawnland.cn';
   const b64 = btoa(unescape(encodeURIComponent(rawLink)));
   const link = `${backendUrl}/link?b64=${b64}`;
   

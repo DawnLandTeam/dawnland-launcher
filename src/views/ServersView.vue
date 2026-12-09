@@ -13,6 +13,7 @@ import { trackEvent } from "../utils/analytics";
 import { runningInstances, launchingInstances, jvmSpawnedInstances } from "../composables/useLaunchState";
 import { useInstances } from "../composables/useInstances";
 import { createLogger } from "../utils/logger";
+import { resolveActiveBackendUrl } from "../utils/backend";
 
 const logger = createLogger("ServersView");
 
@@ -563,8 +564,13 @@ async function installClient(server: ServerInfo) {
     queryParams.version_id = server.packVersionId;
   } else if (server.packFileName) {
     // Local zip pack
-    const backendUrl = import.meta.env.VITE_WEB_BACKEND_URL || 'http://localhost:3030';
-    queryParams.online_url = `${backendUrl}/api/servers/${server.id}/pack`;
+    const backendUrl = await resolveActiveBackendUrl();
+    if (!backendUrl) {
+      logger.error('Cannot download server pack: backend URL is not configured.');
+      showAlert(t('servers.messages.missingBackendUrl', 'Backend API URL is not configured.'));
+      return;
+    }
+    queryParams.online_url = `/api/servers/${server.id}/pack`;
     queryParams.pack_file_name = server.packFileName;
   }
   

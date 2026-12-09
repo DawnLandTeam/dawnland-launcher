@@ -276,6 +276,16 @@ pub fn run() {
 
             crate::core::cache::trigger_startup_gc(app_handle_for_gc);
 
+            {
+                use tracing::Instrument;
+                tokio::spawn(
+                    async move {
+                        core::backend::warm_up_backend_endpoint().await;
+                    }
+                    .instrument(tracing::Span::current()),
+                );
+            }
+
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(target_os = "windows")]
                 configure_webview2_settings(&window);
@@ -494,6 +504,7 @@ pub fn run() {
             core::server::download_pack_file,
             core::server::install_server_modpack,
             core::server::get_filter_options,
+            core::backend::get_active_backend_url,
             core::server::fetch_client_config,
             core::server::fetch_launcher_announcement,
             core::server::check_launcher_update,

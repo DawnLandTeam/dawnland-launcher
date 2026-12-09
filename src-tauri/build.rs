@@ -45,6 +45,8 @@ fn write_windows_manifest() -> std::io::Result<PathBuf> {
 fn main() {
     println!("cargo:rerun-if-env-changed=APTABASE_KEY");
     println!("cargo:rerun-if-env-changed=APTABASE_URL");
+    println!("cargo:rerun-if-env-changed=VITE_WEB_BACKEND_URL");
+    println!("cargo:rerun-if-env-changed=VITE_WEB_BACKEND_FALLBACK_URL");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
