@@ -1,30 +1,55 @@
-# 🌅 Dawnland Launcher
+# 🌅 Dawnland Launcher (DLML)
 
-[中文](README_zh.md) | [Official Website](https://dlml.app)
+[简体中文](README_zh.md) | [Official Website](https://dlml.app/en/) | [Documentation Wiki](https://dlml.app/wiki/en/) | [Releases](https://github.com/DawnLandTeam/dawnland-launcher/releases) | [Discord](https://discord.gg/XCD7YDMF8E)
 
-Dawnland Launcher is a high-performance cross-platform game launcher built with **Tauri v2 + Vue 3 + TypeScript**, designed specifically for Minecraft players and related game ecosystems.
+**Dawnland Launcher (DLML)** is a fast, lightweight, open-source Minecraft launcher built with **Rust + Tauri v2 + Vue 3 + TypeScript**. Designed to eliminate Electron memory bloat, it brings native performance, **local & cloud AI crash diagnostics**, automated JVM tuning, and seamless CurseForge / Modrinth modpack management to **Windows** and **Linux**.
+
+---
 
 ## ✨ Core Features
 
-- **🚀 Extremely Fast and Lightweight**: Built on Rust & Tauri, memory footprint is far lower than Electron, opens in seconds.
-- **🔄 Incremental Hot Updates**: Built-in seamless incremental update mechanism based on Tauri Updater, accelerated by Cloudflare R2 nodes for seconds-level updates in mainland China.
-- **💻 Cross-Platform Support**: Supports Windows (x64/arm64), ~~macOS~~, and Linux.
-- **🤖 Automated Build**: Configured with a complete GitHub Actions CI/CD pipeline, automatically compiling, signing, and publishing upon code commit.
-- **🔐 Secure Authentication**: Deeply integrated with Microsoft OAuth login mechanism and official authentication.
-- **🎨 Modern UI**: Fluid responsive frontend interface driven by Vue 3 + Vite.
+- **⚡ Rust & Tauri v2 Native Speed**: Built on Tokio async concurrency with a minimal memory footprint, rapid startup, and Cloudflare R2 incremental delta updates via Tauri Updater.
+- **🤖 AI Crash Diagnostics (Local & Cloud)**: Automatically captures crash reports (`crash-reports` & `latest.log`), redacts private user paths and tokens in Rust, and pinpoints conflicting mods using either **built-in offline `llama.cpp` GGUF models** or **OpenAI-compatible cloud LLMs**.
+- **🚀 High-Concurrency Download Engine**: Parallel asset & library fetching with SHA-1 checksum validation, resumable transfers, and mirror switching.
+- **🧩 CurseForge & Modrinth Ecosystem**: Search, browse, and drag-and-drop install `.zip` (CurseForge) and `.mrpack` (Modrinth) modpacks with automatic dependency resolution, `overrides` handling, **duplicate mod detection**, and **mod localization helpers**.
+- **☕ Smart Java & JVM Auto-Tuner**: Full-disk JDK scanning, one-click portable Java 8 / 17 / 21 deployment, and per-instance heap (`-Xms` / `-Xmx`) & G1GC tuning.
+- **📦 Pure Instance Isolation**: Dedicated `mods/`, `config/`, and `saves/` folders per profile while sharing immutable `assets/` and `libraries/` globally.
+- **🔐 Multi-Account Security & Server Lobby**: Native Microsoft OAuth 2.0 PKCE authentication, offline profiles, Authlib-Injector (e.g., LittleSkin) support, and an integrated multiplayer server lobby.
+
+---
+
+## 💻 Platform Support
+
+| Platform | Status | Distribution |
+| :--- | :--- | :--- |
+| **Windows (x64)** | ✅ Supported | `.exe` / `.msi` installers ([Releases](https://github.com/DawnLandTeam/dawnland-launcher/releases)) |
+| **Linux (x86_64)** | ✅ Supported | `.AppImage` ([Linux Setup Guide](https://dlml.app/wiki/en/guides/linux-minecraft-guide)) |
+| **macOS** | 🗓️ Planned | Build from source via [Building Guide](https://dlml.app/wiki/en/building) |
+
+---
+
+## 📚 Documentation & Troubleshooting Guides
+
+- [AI Crash Log Guide: Find Conflicting Mods with Local & Cloud AI](https://dlml.app/wiki/en/guides/crash-ai-troubleshooting)
+- [Fixing Minecraft Java 17 / 21 Errors & Tuning JVM Memory](https://dlml.app/wiki/en/guides/java-jvm-tuning)
+- [CurseForge (.zip) & Modrinth (.mrpack) Import and Dependency Guide](https://dlml.app/wiki/en/guides/modpack-import-guide)
+- [Running Minecraft Natively on Linux: Dependencies & Performance Tips](https://dlml.app/wiki/en/guides/linux-minecraft-guide)
+
+---
 
 ## 📦 Project Architecture
 
-Some modules of this project need to run in conjunction with supporting backend services.
-The backend service is written in Go (Gin + GORM), mainly responsible for providing version detection, server modules, and R2 accelerated node distribution.
+Some online features (server discovery lobby, version feeds, and R2 delta update distribution) operate with a companion backend service written in **Go (Gin + GORM)**. Inside the desktop app, Rust owns all filesystem, network, and process operations, while Vue 3 acts purely as a typed presentation layer over Tauri IPC events.
+
+---
 
 ## 🛠️ Local Development Guide
 
 ### 1. Environment Preparation
-Make sure your computer has the following dependencies installed:
+Make sure your machine has the following dependencies installed:
 - **Node.js** (v20 LTS or above recommended)
 - **pnpm** (`npm install -g pnpm`)
-- **Rust** and its compilation environment ([rustup](https://rustup.rs/))
+- **Rust** stable toolchain ([rustup](https://rustup.rs/))
 - *(Windows)* C++ compilation toolchain (Visual Studio Build Tools)
 - *(Linux)* `libwebkit2gtk-4.1-dev`, `build-essential`, `curl`, `wget`, `file`, `libxdo-dev`, `libssl-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`
 
@@ -42,7 +67,9 @@ pnpm tauri dev
 ```bash
 pnpm tauri build
 ```
-The compiled artifacts will be generated in the `src-tauri/target/release/bundle/` directory (including the portable `.exe` and installer `.msi`).
+Compiled artifacts are generated in `src-tauri/target/release/bundle/`.
+
+---
 
 ## 📝 License
 
