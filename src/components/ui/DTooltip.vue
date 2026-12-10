@@ -105,6 +105,20 @@ const hide = () => {
   isPositioned.value = false;
 };
 
+const handleFocusIn = (event: FocusEvent) => {
+  const target = event.target as HTMLElement | null;
+  if (target) {
+    try {
+      if (!target.matches(':focus-visible')) {
+        return;
+      }
+    } catch {
+      // Fallback in environments where :focus-visible selector is unsupported
+    }
+  }
+  show();
+};
+
 const handleWindowUpdate = () => {
   if (isVisible.value) {
     calculatePosition();
@@ -129,7 +143,8 @@ onUnmounted(() => {
     class="inline-flex items-center"
     @mouseenter="show"
     @mouseleave="hide"
-    @focusin="show"
+    @mousedown="hide"
+    @focusin="handleFocusIn"
     @focusout="hide"
   >
     <slot />
@@ -149,7 +164,7 @@ onUnmounted(() => {
         ref="tooltipRef"
         role="tooltip"
         :class="[
-          'fixed z-[9999] pointer-events-none rounded-lg px-3 py-2 text-xs font-normal leading-relaxed text-zinc-100 dark:text-zinc-100 bg-zinc-900/95 dark:bg-zinc-800/95 backdrop-blur-md border border-white/10 dark:border-white/10 shadow-xl break-words',
+          'fixed z-[100000] pointer-events-none rounded-lg px-3 py-2 text-xs font-normal leading-relaxed text-neutral-800 dark:text-zinc-100 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md border border-black/10 dark:border-white/10 shadow-lg dark:shadow-xl break-words',
           maxWidth,
           isPositioned ? 'opacity-100' : 'opacity-0'
         ]"

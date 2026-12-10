@@ -29,7 +29,10 @@
     "servers": "Servers",
     "accounts": "Accounts",
     "settings": "Settings",
-    "downloads": "Downloads"
+    "downloads": "Downloads",
+    "taskCenter": "Task Center",
+    "switchToLight": "Switch to Light Mode",
+    "switchToDark": "Switch to Dark Mode"
   },
   "home": {
     "playTime": "{hours}h played",
@@ -1033,7 +1036,9 @@
   "titlebar": {
     "minimize": "Minimize",
     "maximize": "Maximize",
-    "close": "Close"
+    "close": "Close",
+    "announcements": "Announcements",
+    "notifications": "Notifications"
   },
   "modpacks": {
     "searchPlaceholder": "Search modpack name...",
@@ -1320,5 +1325,11 @@
     "modpackConfirm": "Install Now",
     "serverConfirm": "Join Now",
     "authlibConfirm": "Add Server"
+  },
+  "announcements": {
+    "title": "Announcements",
+    "refresh": "Refresh Announcements",
+    "empty": "No announcements",
+    "loadFailed": "Failed to load announcements. Please try again."
   }
 }

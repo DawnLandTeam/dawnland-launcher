@@ -29,7 +29,10 @@
     "servers": "服务器",
     "accounts": "账号",
     "settings": "设置",
-    "downloads": "下载中心"
+    "downloads": "下载中心",
+    "taskCenter": "任务中心",
+    "switchToLight": "切换到亮色模式",
+    "switchToDark": "切换到暗色模式"
   },
   "home": {
     "playTime": "游玩 {hours} 小时",
@@ -1033,7 +1036,9 @@
   "titlebar": {
     "minimize": "最小化",
     "maximize": "最大化",
-    "close": "关闭"
+    "close": "关闭",
+    "announcements": "系统公告",
+    "notifications": "通知中心"
   },
   "modpacks": {
     "searchPlaceholder": "搜索整合包名称...",
@@ -1320,5 +1325,11 @@
     "modpackConfirm": "立即安装",
     "serverConfirm": "立即连接",
     "authlibConfirm": "立即添加"
+  },
+  "announcements": {
+    "title": "系统公告",
+    "refresh": "刷新公告",
+    "empty": "暂无公告",
+    "loadFailed": "获取公告失败，请稍后重试"
   }
 }

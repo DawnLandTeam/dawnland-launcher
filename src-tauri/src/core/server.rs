@@ -445,6 +445,87 @@ pub struct LauncherAnnouncementResponse {
     pub announcements: Vec<String>,
 }
 
+const READ_ANNOUNCEMENTS_FILENAME: &str = "read_announcements.json";
+const MAX_STORED_READ_ANNOUNCEMENTS: usize = 100;
+
+static READ_ANNOUNCEMENTS_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadAnnouncementsStore {
+    #[serde(default)]
+    pub read_announcements: Vec<String>,
+}
+
+fn get_read_announcements_path() -> std::path::PathBuf {
+    crate::core::mojang::get_dawnland_dir().join(READ_ANNOUNCEMENTS_FILENAME)
+}
+
+fn normalize_read_announcements(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut deduped = Vec::new();
+    for item in items {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            deduped.push(trimmed.to_string());
+        }
+    }
+    if deduped.len() > MAX_STORED_READ_ANNOUNCEMENTS {
+        let excess = deduped.len() - MAX_STORED_READ_ANNOUNCEMENTS;
+        deduped.drain(..excess);
+    }
+    deduped
+}
+
+async fn load_read_announcements_from_path(path: &std::path::Path) -> Result<Vec<String>, String> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(content) => match serde_json::from_str::<ReadAnnouncementsStore>(&content) {
+            Ok(store) => Ok(normalize_read_announcements(store.read_announcements)),
+            Err(err) => {
+                tracing::warn!(
+                    "Corrupt read announcements file at {}, ignoring: {}",
+                    crate::logger::redact::redact_user_paths(&path.to_string_lossy()),
+                    err
+                );
+                Ok(Vec::new())
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => {
+            tracing::warn!(
+                "Failed to read announcements state at {}: {}",
+                crate::logger::redact::redact_user_paths(&path.to_string_lossy()),
+                err
+            );
+            Err(format!("Failed to read announcements state: {}", err))
+        }
+    }
+}
+
+async fn save_read_announcements_to_path(
+    path: &std::path::Path,
+    announcements: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let _guard = READ_ANNOUNCEMENTS_LOCK.lock().await;
+    let existing = load_read_announcements_from_path(path)
+        .await
+        .unwrap_or_default();
+    let merged = normalize_read_announcements(existing.into_iter().chain(announcements));
+    let store = ReadAnnouncementsStore {
+        read_announcements: merged.clone(),
+    };
+    let json = serde_json::to_string_pretty(&store)
+        .map_err(|e| format!("Failed to serialize read announcements: {}", e))?;
+    crate::core::fs_utils::write_file_atomic(path, json.as_bytes())
+        .await
+        .map_err(|e| format!("Failed to save read announcements: {}", e))?;
+    Ok(merged)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct RawUpdatePlatform {
     url: Option<String>,
@@ -563,6 +644,20 @@ pub async fn fetch_launcher_announcement() -> Result<LauncherAnnouncementRespons
         crate::core::backend::global(),
     )
     .await
+}
+
+/// Load persisted read announcement texts from `.dawnland/read_announcements.json`.
+#[tauri::command]
+pub async fn get_read_announcements() -> Result<Vec<String>, String> {
+    let path = get_read_announcements_path();
+    load_read_announcements_from_path(&path).await
+}
+
+/// Persist newly read announcement texts into `.dawnland/read_announcements.json`.
+#[tauri::command]
+pub async fn mark_announcements_read(announcements: Vec<String>) -> Result<Vec<String>, String> {
+    let path = get_read_announcements_path();
+    save_read_announcements_to_path(&path, announcements).await
 }
 
 /// Parse a launcher version string into strict SemVer 2.0.0 after trimming whitespace
@@ -1042,5 +1137,74 @@ mod tests {
             Some("0.1.6-rc.4")
         );
         mock_upgrade_rc.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_read_announcements_missing_file_returns_empty() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path = dir.path().join(".dawnland").join(READ_ANNOUNCEMENTS_FILENAME);
+
+        let loaded = load_read_announcements_from_path(&path)
+            .await
+            .expect("missing file should succeed with empty vec");
+        assert!(loaded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_read_announcements_save_merges_dedups_and_caps_at_limit() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path = dir.path().join(".dawnland").join(READ_ANNOUNCEMENTS_FILENAME);
+
+        let initial: Vec<String> = (1..=95).map(|i| format!("  Notice {}  ", i)).collect();
+        let saved_first = save_read_announcements_to_path(&path, initial)
+            .await
+            .expect("first save should succeed");
+        assert_eq!(saved_first.len(), 95);
+        assert!(path.exists());
+
+        // Add duplicates, empty strings, and 10 brand new entries (total 105 -> capped to last 100)
+        let mut second = vec![
+            "".to_string(),
+            "   ".to_string(),
+            "Notice 1".to_string(),
+            "Notice 50".to_string(),
+        ];
+        second.extend((96..=105).map(|i| format!("Notice {}", i)));
+
+        let saved_second = save_read_announcements_to_path(&path, second)
+            .await
+            .expect("second save should succeed");
+        assert_eq!(saved_second.len(), MAX_STORED_READ_ANNOUNCEMENTS);
+        assert_eq!(saved_second.first().map(String::as_str), Some("Notice 6"));
+        assert_eq!(saved_second.last().map(String::as_str), Some("Notice 105"));
+
+        let reloaded = load_read_announcements_from_path(&path)
+            .await
+            .expect("reload should succeed");
+        assert_eq!(reloaded, saved_second);
+    }
+
+    #[tokio::test]
+    async fn test_read_announcements_corrupt_json_degrades_gracefully() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let dawnland_dir = dir.path().join(".dawnland");
+        tokio::fs::create_dir_all(&dawnland_dir)
+            .await
+            .expect("create .dawnland dir");
+        let path = dawnland_dir.join(READ_ANNOUNCEMENTS_FILENAME);
+
+        tokio::fs::write(&path, b"{not valid json")
+            .await
+            .expect("write corrupt json");
+
+        let loaded = load_read_announcements_from_path(&path)
+            .await
+            .expect("corrupt json should fall back to empty vec");
+        assert!(loaded.is_empty());
+
+        let saved = save_read_announcements_to_path(&path, vec!["Recovered".to_string()])
+            .await
+            .expect("save after corrupt json should recover");
+        assert_eq!(saved, vec!["Recovered".to_string()]);
     }
 }

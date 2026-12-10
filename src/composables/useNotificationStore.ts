@@ -31,6 +31,10 @@ export const useNotificationStore = () => {
     }
   };
 
+  const closeCenter = () => {
+    isCenterOpen.value = false;
+  };
+
   const addNotification = (payload: Omit<NotificationMessage, 'timestamp' | 'status' | 'id'> & { id?: string | number, status?: 'unread' | 'read' }) => {
     const id = payload.id ?? `notif_${nextId++}`;
     
@@ -171,6 +175,7 @@ export const useNotificationStore = () => {
     clearExpired,
     markAllAsRead,
     toggleCenter,
+    closeCenter,
     dismissPopup,
     success,
     error,
