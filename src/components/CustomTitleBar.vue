@@ -1,12 +1,26 @@
 <script setup lang="ts">
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Minus, X, Bell } from "@lucide/vue";
+import { Minus, X, Bell, Megaphone } from "@lucide/vue";
+import { useI18n } from "vue-i18n";
 import { notificationStore } from "../composables/useNotificationStore";
+import { announcementStore } from "../composables/useAnnouncementStore";
 import { createLogger } from "../utils/logger";
+import DTooltip from "./ui/DTooltip.vue";
 
 const logger = createLogger("CustomTitleBar");
+const { t } = useI18n();
 
 const appWindow = getCurrentWindow();
+
+function handleToggleAnnouncements(): void {
+  notificationStore.closeCenter();
+  announcementStore.toggleCenter();
+}
+
+function handleToggleNotifications(): void {
+  announcementStore.closeCenter();
+  notificationStore.toggleCenter();
+}
 
 async function minimize(): Promise<void> {
   await appWindow.minimize();
@@ -50,8 +64,7 @@ async function onMouseMove(): Promise<void> {
 
 <template>
   <header
-    class="region-drag flex h-8 shrink-0 select-none items-center justify-between px-3 w-full bg-white/10 dark:bg-black/20 backdrop-blur-md border-b border-white/10"
-    style="position: relative; z-index: 99999;"
+    class="region-drag relative z-[99999] flex h-8 shrink-0 select-none items-center justify-between px-3 w-full bg-white/10 dark:bg-black/20 backdrop-blur-md border-b border-white/20 dark:border-white/10 transition-colors"
     @mousedown="onMouseDown"
     @mouseup="onMouseUp"
     @mouseleave="onMouseLeave"
@@ -60,43 +73,69 @@ async function onMouseMove(): Promise<void> {
   >
     <!-- Left: App title - prevent events to allow drag on parent -->
     <div
-      class="text-xs font-medium pointer-events-none select-none"
-      style="color: #a3a3a3;"
+      class="text-xs font-medium pointer-events-none select-none text-neutral-800 dark:text-zinc-300"
     >
       Dawnland Launcher
     </div>
 
     <!-- Right: Window controls - enable pointer events for button clicks and prevent drag -->
     <div class="flex items-center pointer-events-auto" @mousedown.stop @dblclick.stop>
-      <button
-        class="notification-toggle relative inline-flex h-8 w-10 items-center justify-center transition-colors hover:bg-neutral-700 hover:text-neutral-200"
-        :class="notificationStore.isCenterOpen.value ? 'bg-neutral-700 text-neutral-200' : ''"
-        style="color: #a3a3a3;"
-        @click="notificationStore.toggleCenter()"
-      >
-        <Bell :size="14" />
-        <span 
-          v-if="notificationStore.unreadCount.value > 0" 
-          class="absolute top-2 right-2.5 flex h-1.5 w-1.5"
+      <DTooltip :content="t('titlebar.announcements')" placement="bottom">
+        <button
+          type="button"
+          class="announcement-toggle relative inline-flex h-8 w-10 items-center justify-center transition-colors text-neutral-800 hover:bg-black/10 hover:text-black dark:text-zinc-300 dark:hover:bg-white/10 dark:hover:text-white"
+          :class="announcementStore.isCenterOpen.value ? 'bg-black/10 text-black dark:bg-white/10 dark:text-white' : ''"
+          :aria-label="t('titlebar.announcements')"
+          @click="handleToggleAnnouncements"
         >
-          <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-400 opacity-75"></span>
-          <span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-red-500"></span>
-        </span>
-      </button>
-      <button
-        class="inline-flex h-8 w-10 items-center justify-center transition-colors hover:bg-neutral-700 hover:text-neutral-200"
-        style="color: #a3a3a3;"
-        @click="minimize"
-      >
-        <Minus :size="14" />
-      </button>
-      <button
-        class="inline-flex h-8 w-10 items-center justify-center transition-colors hover:bg-red-600 hover:text-white"
-        style="color: #a3a3a3;"
-        @click="close"
-      >
-        <X :size="14" />
-      </button>
+          <Megaphone :size="14" />
+          <span
+            v-if="announcementStore.hasUnread.value"
+            class="absolute top-2 right-2.5 flex h-1.5 w-1.5"
+          >
+            <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-400 opacity-75"></span>
+            <span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-red-500"></span>
+          </span>
+        </button>
+      </DTooltip>
+      <DTooltip :content="t('titlebar.notifications')" placement="bottom">
+        <button
+          type="button"
+          class="notification-toggle relative inline-flex h-8 w-10 items-center justify-center transition-colors text-neutral-800 hover:bg-black/10 hover:text-black dark:text-zinc-300 dark:hover:bg-white/10 dark:hover:text-white"
+          :class="notificationStore.isCenterOpen.value ? 'bg-black/10 text-black dark:bg-white/10 dark:text-white' : ''"
+          :aria-label="t('titlebar.notifications')"
+          @click="handleToggleNotifications"
+        >
+          <Bell :size="14" />
+          <span 
+            v-if="notificationStore.unreadCount.value > 0" 
+            class="absolute top-2 right-2.5 flex h-1.5 w-1.5"
+          >
+            <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-400 opacity-75"></span>
+            <span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-red-500"></span>
+          </span>
+        </button>
+      </DTooltip>
+      <DTooltip :content="t('titlebar.minimize')" placement="bottom">
+        <button
+          type="button"
+          class="inline-flex h-8 w-10 items-center justify-center transition-colors text-neutral-800 hover:bg-black/10 hover:text-black dark:text-zinc-300 dark:hover:bg-white/10 dark:hover:text-white"
+          :aria-label="t('titlebar.minimize')"
+          @click="minimize"
+        >
+          <Minus :size="14" />
+        </button>
+      </DTooltip>
+      <DTooltip :content="t('titlebar.close')" placement="bottom">
+        <button
+          type="button"
+          class="inline-flex h-8 w-10 items-center justify-center transition-colors text-neutral-800 hover:bg-red-600 hover:text-white dark:text-zinc-300 dark:hover:bg-red-600 dark:hover:text-white"
+          :aria-label="t('titlebar.close')"
+          @click="close"
+        >
+          <X :size="14" />
+        </button>
+      </DTooltip>
     </div>
   </header>
 </template>

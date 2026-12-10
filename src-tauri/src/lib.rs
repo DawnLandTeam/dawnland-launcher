@@ -507,6 +507,8 @@ pub fn run() {
             core::backend::get_active_backend_url,
             core::server::fetch_client_config,
             core::server::fetch_launcher_announcement,
+            core::server::get_read_announcements,
+            core::server::mark_announcements_read,
             core::server::check_launcher_update,
             core::ping::ping_server,
             // Task commands

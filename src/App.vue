@@ -17,6 +17,7 @@ import { useLogStore } from "./composables/useLogStore";
 import TaskCenter from "./components/TaskCenter.vue";
 import TaskDetailModal from "./components/TaskDetailModal.vue";
 import NotificationCenter from "./components/NotificationCenter.vue";
+import AnnouncementCenter from "./components/AnnouncementCenter.vue";
 import Toaster from "./components/Toaster.vue";
 import DropInstallOverlay from "./components/DropInstallOverlay.vue";
 import DeepLinkReceiveModal, { type DeepLinkData } from "./components/DeepLinkReceiveModal.vue";
@@ -27,6 +28,7 @@ import { trackEvent, sanitizeTrackingUrl, getErrorType } from "./utils/analytics
 import { normalizeUpdateChannel, isLauncherUpdateAllowed } from "./utils/updateChannel";
 import { initGlobalLaunchState } from "./composables/useLaunchState";
 import { initBackgroundSettings } from "./composables/useBackgroundSettings";
+import { announcementStore } from "./composables/useAnnouncementStore";
 
 // isUpdateModalOpen managed globally in useUpdate
 // updateInfo managed globally in useUpdate
@@ -45,6 +47,7 @@ onMounted(async () => {
   // Show window immediately to prevent blank startup if subsequent awaits fail
   getCurrentWindow().show().catch(err => logger.error("Failed to show window:", err));
   void initBackgroundSettings();
+  void announcementStore.fetchAnnouncements();
 
   // Check Privacy Policy & initial UI language sync
   try {
@@ -275,6 +278,7 @@ onUnmounted(() => {
   <TaskCenter />
   <TaskDetailModal />
   <NotificationCenter />
+  <AnnouncementCenter />
   <DeepLinkReceiveModal v-model:open="showDeepLinkModal" :data="incomingLinkData" @confirm="handleDeepLinkConfirm" />
   <Toaster />
   <DropInstallOverlay />

@@ -132,8 +132,6 @@ const repairProgressPercentage = computed(() => {
 });
 
 // ---------------------------------------------------------------------------
-const announcements = ref<string[]>([]);
-
 // Computed
 // ---------------------------------------------------------------------------
 const selectedInstance = computed(() => {
@@ -243,16 +241,6 @@ onMounted(async () => {
   await loadInstances();
   await loadAccounts();
   await fetchAllStats();
-
-// Fetch announcement
-  try {
-    const data = await invoke<{ announcements?: string[] }>("fetch_launcher_announcement");
-    if (data?.announcements && data.announcements.length > 0) {
-      announcements.value = data.announcements;
-    }
-  } catch (err) {
-    logger.error("Failed to fetch announcement:", err);
-  }
 
   // Listen for accounts changes from other pages (e.g., AccountsView)
   listen("accounts-updated", async () => {
@@ -866,29 +854,6 @@ function loaderBadgeClass(loaderType: string): string {
 
 <template>
   <div class="relative flex h-full flex-col overflow-hidden">
-
-    <!-- Marquee Notice Bar -->
-    <div class="relative z-10 w-full overflow-hidden bg-gradient-to-r from-blue-600/80 via-purple-600/80 to-pink-600/80 py-2 backdrop-blur-sm border-b border-white/10 shadow-sm">
-      <div class="whitespace-nowrap" :class="{'animate-marquee': announcements.length > 1}">
-        <span class="inline-block px-8 text-white font-medium">
-          <template v-if="announcements.length === 0">
-            {{ $t('home.marquee') }}
-          </template>
-          <template v-else>
-            <span v-for="(announcement, index) in announcements" :key="index">
-              {{ announcement }}
-              <span v-if="index < announcements.length - 1"> · </span>
-            </span>
-            <!-- Duplicate for seamless looping only if there are multiple announcements -->
-            <span v-if="announcements.length > 1">
-              <span v-for="(announcement, index) in announcements" :key="'dup-'+index">
-                · {{ announcement }}
-              </span>
-            </span>
-          </template>
-        </span>
-      </div>
-    </div>
 
     <!-- Main Content Area -->
     <div class="relative z-10 flex-1 flex flex-col p-4 md:p-8 overflow-hidden">
