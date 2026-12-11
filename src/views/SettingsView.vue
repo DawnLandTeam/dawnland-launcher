@@ -1426,6 +1426,30 @@ watch(selectedLogFile, (name) => {
             </label>
           </div>
 
+          <!-- Instance Inheritance -->
+          <div class="flex items-center justify-between pt-3 border-t border-black/5 dark:border-white/5">
+            <span class="text-sm font-medium flex items-center gap-1.5 text-foreground">
+              <Package :size="16" class="text-primary shrink-0" />
+              {{ $t('settings.general.inheritanceTitle') }}
+              <DTooltip :content="$t('settings.general.inheritanceDesc')">
+                <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
+                  <CircleHelp :size="14" />
+                </span>
+              </DTooltip>
+            </span>
+            <label class="relative inline-flex items-center cursor-pointer">
+              <span class="sr-only">{{ $t('settings.general.inheritanceTitle') }}</span>
+              <input
+                data-testid="settings-instance-inheritance-toggle"
+                type="checkbox"
+                v-model="enableInstanceInheritance"
+                @change="saveLauncherSettings"
+                class="sr-only peer"
+              >
+              <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
+            </label>
+          </div>
+
           <!-- Cache Auto-Clean Details -->
           <div v-if="enableGlobalModCache" class="space-y-3 pt-3 border-t border-black/5 dark:border-white/5">
             <div class="flex items-center justify-between gap-4">

@@ -440,7 +440,7 @@ describe('SettingsView - Feature Governance & Experimental Gating', () => {
     return wrapper;
   }
 
-  it('renders 7 sidebar tabs including experimental and omits authlib and instance inheritance', async () => {
+  it('renders 7 sidebar tabs including experimental and keeps advanced toggles collapsed by default', async () => {
     const wrapper = mountSettings();
     await flushPromises();
 
@@ -467,7 +467,20 @@ describe('SettingsView - Feature Governance & Experimental Gating', () => {
     expect(advancedContent.exists()).toBe(true);
     expect(advancedContent.text()).toContain('最大并发下载数');
     expect(advancedContent.text()).toContain('JVM 智能调优');
+    expect(advancedContent.text()).toContain('实例隔离继承模式');
     expect(advancedContent.text()).toContain('自动清理无引用缓存');
+
+    await wrapper.find('[data-testid="settings-instance-inheritance-toggle"]').setValue(true);
+    await flushPromises();
+
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith(
+      'save_launcher_settings',
+      expect.objectContaining({
+        settings: expect.objectContaining({
+          enableInstanceInheritance: true,
+        }),
+      }),
+    );
   });
 
   it('gates embedded LLM behind Experimental switch and expands inline experimental configs when toggled', async () => {
