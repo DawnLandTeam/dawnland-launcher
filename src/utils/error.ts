@@ -16,7 +16,7 @@ const STATIC_ERROR_CODE_KEYS: Record<string, string> = {
 
 function translateErrorCode(code: string): string | null {
   if (code === 'MICROSOFT_REAUTH_REQUIRED') {
-    return translate('errors.microsoftReauthRequired', '微软账号已过期，请重新登录。');
+    return translate('errors.microsoftReauthRequired');
   }
   const translationKey = STATIC_ERROR_CODE_KEYS[code];
   return translationKey ? translate(translationKey) : null;
@@ -54,7 +54,7 @@ function extractRawErrorMessage(err: unknown): { code?: string; message: string 
 
 function translateKnownMessagePattern(msg: string): string | null {
   if (msg === 'MICROSOFT_REAUTH_REQUIRED') {
-    return translate('errors.microsoftReauthRequired', '微软账号身份已过期，请重新登录。');
+    return translate('errors.microsoftReauthRequired');
   }
   if (msg.startsWith('Database error: CONFLICTING_TASK:')) {
     const taskName = msg.replace('Database error: CONFLICTING_TASK:', '').trim();

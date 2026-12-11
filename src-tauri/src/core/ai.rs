@@ -1,4 +1,4 @@
-use crate::core::settings::{get_launcher_settings_sync, AiProviderType};
+use crate::core::settings::{get_launcher_settings_sync, AiProviderType, LauncherSettings};
 use crate::core::mojang::get_dawnland_dir;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -84,6 +84,11 @@ pub struct ModelDownloadTarget {
 
 #[tauri::command]
 pub async fn download_model(targets: Vec<ModelDownloadTarget>, main_filename: String, app: AppHandle) -> Result<(), AppError> {
+    if !get_launcher_settings_sync().experimental.enable_embedded_llm {
+        return Err(AppError::from(
+            "Embedded LLM is an experimental feature and is currently disabled.".to_string(),
+        ));
+    }
     let models_dir = get_models_dir();
     tokio::fs::create_dir_all(&models_dir).await.map_err(|e| AppError::from(e.to_string()))?;
     
@@ -127,6 +132,11 @@ pub async fn download_model(targets: Vec<ModelDownloadTarget>, main_filename: St
 
 #[tauri::command]
 pub async fn download_engine(app: AppHandle) -> Result<(), AppError> {
+    if !get_launcher_settings_sync().experimental.enable_embedded_llm {
+        return Err(AppError::from(
+            "Embedded LLM is an experimental feature and is currently disabled.".to_string(),
+        ));
+    }
     let engine_dir = get_engine_dir();
     tokio::fs::create_dir_all(&engine_dir).await.map_err(|e| AppError::from(e.to_string()))?;
     
@@ -170,12 +180,12 @@ pub async fn download_engine(app: AppHandle) -> Result<(), AppError> {
         tracing::info!("Trying to download engine directly from GitHub");
         if let Err(e) = run_batch_download(vec![task], app.clone(), cancel_flag).await {
             tracing::error!("Failed to download AI engine: {}", e);
-            let _ = app.emit("engine-download-error", format!("引擎下载失败 (Engine download failed): {}", e));
+            let _ = app.emit("engine-download-error", format!("Engine download failed: {}", e));
         } else {
             tracing::info!("Engine downloaded, extracting...");
             if let Err(e) = crate::core::modpack::extract_zip(&zip_path, &engine_dir).await {
                 tracing::error!("Failed to extract engine: {}", e);
-                let _ = app.emit("engine-download-error", format!("引擎解压失败: {}", e));
+                let _ = app.emit("engine-download-error", format!("Failed to extract AI engine: {}", e));
             } else {
                 let _ = tokio::fs::remove_file(&zip_path).await;
                 tracing::info!("Engine downloaded and extracted successfully");
@@ -334,7 +344,7 @@ pub async fn start_llama_engine(model_name: &str) -> Result<u16, String> {
     
         if !ready {
             let _ = child.kill().await;
-            return Err("AI 引擎启动超时 (可能模型过大加载缓慢，或内存不足)。".to_string());
+            return Err("AI engine startup timed out (model may be too large or system memory insufficient).".to_string());
         }
 
         *engine_lock = Some((child, port));
@@ -530,15 +540,43 @@ fn parse_stream_line(line: &str) -> StreamParseResult {
     StreamParseResult::None
 }
 
+pub fn effective_ai_provider(settings: &LauncherSettings) -> AiProviderType {
+    if settings.ai_config.provider_type == AiProviderType::EmbeddedLlm
+        && !settings.experimental.enable_embedded_llm
+    {
+        AiProviderType::RemoteApi
+    } else {
+        settings.ai_config.provider_type.clone()
+    }
+}
+
 #[tauri::command]
 pub async fn analyze_crash(crash_log: String, language: Option<String>, context_type: Option<String>, app: AppHandle) -> Result<String, AppError> {
     let settings = get_launcher_settings_sync();
+    let provider = effective_ai_provider(&settings);
     let ai_config = settings.ai_config;
     
-    let (base_url, api_key, model) = match ai_config.provider_type {
+    let (base_url, api_key, model) = match provider {
         AiProviderType::RemoteApi => {
-            let url = ai_config.remote_base_url.unwrap_or_else(|| "https://api.openai.com/v1".to_string());
-            let key = ai_config.remote_api_key.unwrap_or_default();
+            let trimmed_url = ai_config
+                .remote_base_url
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("");
+            let trimmed_key = ai_config
+                .remote_api_key
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("");
+            if trimmed_url.is_empty() && trimmed_key.is_empty() {
+                return Err(AppError::from("AI_REMOTE_NOT_CONFIGURED".to_string()));
+            }
+            let url = if trimmed_url.is_empty() {
+                "https://api.openai.com/v1".to_string()
+            } else {
+                trimmed_url.to_string()
+            };
+            let key = trimmed_key.to_string();
             let model_name = ai_config.remote_model.unwrap_or_else(|| "gpt-3.5-turbo".to_string());
             (url, key, model_name)
         }
@@ -726,7 +764,7 @@ pub async fn analyze_crash(crash_log: String, language: Option<String>, context_
     }
 
     // For embedded, stop the engine after analysis completes.
-    if ai_config.provider_type == AiProviderType::EmbeddedLlm {
+    if provider == AiProviderType::EmbeddedLlm {
         stop_llama_engine().await;
     }
 
@@ -740,4 +778,22 @@ pub async fn analyze_crash(crash_log: String, language: Option<String>, context_
     let _ = app.emit("ai-analysis-completed", &full_content);
 
     Ok(full_content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_effective_ai_provider_respects_experimental_gate() {
+        let mut settings = LauncherSettings::default();
+        assert_eq!(effective_ai_provider(&settings), AiProviderType::RemoteApi);
+
+        settings.ai_config.provider_type = AiProviderType::EmbeddedLlm;
+        settings.experimental.enable_embedded_llm = false;
+        assert_eq!(effective_ai_provider(&settings), AiProviderType::RemoteApi);
+
+        settings.experimental.enable_embedded_llm = true;
+        assert_eq!(effective_ai_provider(&settings), AiProviderType::EmbeddedLlm);
+    }
 }

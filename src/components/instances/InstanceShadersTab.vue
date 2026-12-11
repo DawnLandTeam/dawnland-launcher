@@ -20,15 +20,18 @@
         </DInput>
 
         <DButton
+          v-if="autoRenameEnabled"
           variant="outline"
           @click="showRenameModal = true"
-          :disabled="!resourceNamingSettings.enableOnlineTranslation"
-          :title="!resourceNamingSettings.enableOnlineTranslation
-            ? $t('instances.resourceNaming.disabledTip', '已在设置中关闭译名与重命名功能')
-            : $t('instances.resourceNaming.batchRenameBtnTip', '按设置重命名或还原原始文件名')"
+          :title="$t('instances.resourceNaming.batchRenameBtnTip')"
         >
           <FolderSync class="w-4 h-4 mr-1.5" />
-          {{ $t('instances.resourceNaming.batchRenameBtn', '整理文件名') }}
+          {{ $t('instances.resourceNaming.batchRenameBtn') }}
+        </DButton>
+
+        <DButton variant="outline" @click="showPresetModal = true">
+          <Layers class="w-4 h-4 mr-1.5" />
+          {{ $t('instances.applyPreset') }}
         </DButton>
         
         <DButton variant="outline" @click="loadAssets" class="px-3" :disabled="loading">
@@ -82,7 +85,7 @@
               variant="ghost"
               size="sm"
               class="px-2"
-              :title="$t('instances.resourceNaming.editTranslationTitle', '自定义中文译名')"
+              :title="$t('instances.resourceNaming.editTranslationTitle')"
               @click="openEditTranslation(asset)"
             >
               <Languages class="w-4 h-4 text-muted-foreground" />
@@ -135,6 +138,14 @@
       @update:open="showEditTranslationModal = $event"
       @saved="loadAssets"
     />
+
+    <InstancePresetModal
+      :open="showPresetModal"
+      :instance-id="instanceId"
+      category="shaders"
+      @update:open="showPresetModal = $event"
+      @applied="loadAssets"
+    />
   </div>
 </template>
 
@@ -144,12 +155,13 @@ import { useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { Sparkles, Search, Download, Trash2, FolderArchive, Folder, RefreshCw, FolderSync, Languages } from '@lucide/vue';
+import { Sparkles, Search, Download, Trash2, FolderArchive, Folder, RefreshCw, FolderSync, Languages, Layers } from '@lucide/vue';
 import { AlertDialog, AlertDialogTitle, AlertDialogDescription } from '../ui/alert-dialog';
 import DInput from '../ui/DInput.vue';
 import DButton from '../ui/DButton.vue';
 import ResourceRenameModal from './ResourceRenameModal.vue';
 import ResourceTranslationEditModal, { type TranslationEditTarget } from './ResourceTranslationEditModal.vue';
+import InstancePresetModal from './InstancePresetModal.vue';
 import { formatResourceDisplay, useResourceNaming } from '../../composables/useResourceNaming';
 import { toast } from '../../composables/useToast';
 import { getErrorMessage } from '../../utils/error';
@@ -166,8 +178,9 @@ const props = defineProps<{
 
 const router = useRouter();
 const { t } = useI18n();
-const { resourceNamingSettings, refreshResourceNamingSettings } = useResourceNaming();
+const { resourceNamingSettings, autoRenameEnabled, refreshResourceNamingSettings } = useResourceNaming();
 const showRenameModal = ref(false);
+const showPresetModal = ref(false);
 const showEditTranslationModal = ref(false);
 const editingTranslationTarget = ref<TranslationEditTarget | null>(null);
 

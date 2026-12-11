@@ -1,6 +1,6 @@
 <template>
-  <div class="flex-1 h-full w-full flex flex-col min-h-0 bg-white/40 dark:bg-zinc-900/40">
-    <div class="px-6 py-4 border-b border-neutral-200/50 dark:border-zinc-800/50 flex-shrink-0 flex items-center justify-between">
+  <div :class="embedded ? 'flex-1 min-h-0 flex flex-col' : 'flex-1 h-full w-full flex flex-col min-h-0 bg-white/40 dark:bg-zinc-900/40'">
+    <div v-if="!embedded" class="px-6 py-4 border-b border-neutral-200/50 dark:border-zinc-800/50 flex-shrink-0 flex items-center justify-between">
       <h3 class="text-lg font-semibold flex items-center gap-2">
         <Package class="w-5 h-5 text-primary" />
         {{ $t('instances.localDatapacksTitle', 'Local Datapacks Management') }}
@@ -32,15 +32,14 @@
         </DInput>
 
         <DButton
+          v-if="autoRenameEnabled"
           variant="outline"
           @click="showRenameModal = true"
-          :disabled="!selectedWorld || !resourceNamingSettings.enableOnlineTranslation"
-          :title="!resourceNamingSettings.enableOnlineTranslation
-            ? $t('instances.resourceNaming.disabledTip', '已在设置中关闭译名与重命名功能')
-            : $t('instances.resourceNaming.batchRenameBtnTip', '按设置重命名或还原原始文件名')"
+          :disabled="!selectedWorld"
+          :title="$t('instances.resourceNaming.batchRenameBtnTip')"
         >
           <FolderSync class="w-4 h-4 mr-1.5" />
-          {{ $t('instances.resourceNaming.batchRenameBtn', '整理文件名') }}
+          {{ $t('instances.resourceNaming.batchRenameBtn') }}
         </DButton>
         
         <DButton variant="primary" @click="handleDownloadMore" :disabled="!selectedWorld">
@@ -92,7 +91,7 @@
               variant="ghost"
               size="sm"
               class="px-2"
-              :title="$t('instances.resourceNaming.editTranslationTitle', '自定义中文译名')"
+              :title="$t('instances.resourceNaming.editTranslationTitle')"
               @click="openEditTranslation(pack)"
             >
               <Languages class="w-4 h-4 text-muted-foreground" />
@@ -173,11 +172,13 @@ import { RESOURCE_NAMING_UPDATED_EVENT, type LocalDatapackItem } from '../../typ
 
 const props = defineProps<{
   instanceId: string;
+  initialWorld?: string;
+  embedded?: boolean;
 }>();
 
 const router = useRouter();
 const { t } = useI18n();
-const { resourceNamingSettings, refreshResourceNamingSettings } = useResourceNaming();
+const { resourceNamingSettings, autoRenameEnabled, refreshResourceNamingSettings } = useResourceNaming();
 const showRenameModal = ref(false);
 const showEditTranslationModal = ref(false);
 const editingTranslationTarget = ref<TranslationEditTarget | null>(null);
@@ -251,7 +252,9 @@ async function loadWorlds() {
     }
     worldOptions.value = saves.map(save => ({ label: save, value: save }));
     if (worldOptions.value.length > 0) {
-      if (!selectedWorld.value || !saves.includes(selectedWorld.value)) {
+      if (props.initialWorld && saves.includes(props.initialWorld)) {
+        selectedWorld.value = props.initialWorld;
+      } else if (!selectedWorld.value || !saves.includes(selectedWorld.value)) {
         selectedWorld.value = worldOptions.value[0].value;
       } else {
         // Even if the selected world name matches across instances, reload datapacks for the new instance
@@ -334,6 +337,15 @@ watch(selectedWorld, (val) => {
   setActiveDatapackWorld(val || null);
   loadDatapacks();
 });
+
+watch(
+  () => props.initialWorld,
+  (nextWorld) => {
+    if (nextWorld && worldOptions.value.some((w) => w.value === nextWorld)) {
+      selectedWorld.value = nextWorld;
+    }
+  },
+);
 
 function handleAssetsUpdated(event: Event) {
   const detail = (event as CustomEvent<InstanceAssetsUpdatedDetail>).detail;

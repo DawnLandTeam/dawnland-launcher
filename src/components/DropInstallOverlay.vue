@@ -140,7 +140,7 @@ function summarizeFileKinds(files: InspectedDropFile[]): string {
       parts.push(`${count} ${getKindLabel(kind)}`);
     }
   }
-  return parts.join('、');
+  return parts.join(', ');
 }
 
 const dragSummaryText = computed(() => {
@@ -461,7 +461,7 @@ async function executeImportAndNotify(
     }
   } catch (err: unknown) {
     const errorMsg = getErrorMessage(err);
-    if (errorMsg.includes('GAME_IS_RUNNING') || errorMsg.includes('正在运行')) {
+    if (errorMsg.includes('GAME_IS_RUNNING')) {
       toast.error(
         t('dropInstall.instanceRunningTitle', 'Game is running'),
         t('dropInstall.instanceRunningDesc', { instance: targetInstance?.name || instanceId }),

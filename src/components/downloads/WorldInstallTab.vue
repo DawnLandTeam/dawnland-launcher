@@ -593,7 +593,7 @@ onUnmounted(() => {
       <!-- Loading State (Initial Search) -->
       <div v-if="isSearching && searchResults.length === 0" class="py-20 flex flex-col items-center justify-center text-neutral-500 dark:text-zinc-400">
         <Loader2 class="h-10 w-10 animate-spin text-emerald-600 dark:text-emerald-500 mb-4 drop-shadow-sm" />
-        <p class="text-sm font-medium animate-pulse">{{ $t('install.loading', '鍔犺浇涓?..') }}</p>
+        <p class="text-sm font-medium animate-pulse">{{ $t('install.loading') }}</p>
       </div>
 
       <!-- Search Results -->

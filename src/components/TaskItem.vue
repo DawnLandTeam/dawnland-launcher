@@ -148,7 +148,7 @@ function handleNavigate(e: Event) {
           v-if="task.status === 'Failed' || task.status === 'Cancelled'"
           @click="handleRetry"
           class="p-1.5 rounded-md hover:bg-emerald-500/20 text-neutral-500 dark:text-neutral-400 hover:text-emerald-600 dark:hover:text-emerald-400"
-          title="Retry Task"
+          :title="$t('task.actions.retryTask', 'Retry Task')"
         >
           <RotateCcw class="w-4 h-4" />
         </button>
@@ -156,7 +156,7 @@ function handleNavigate(e: Event) {
           v-if="isCancelable"
           @click="handleCancel"
           class="p-1.5 rounded-md hover:bg-red-500/20 text-neutral-500 dark:text-neutral-400 hover:text-red-600 dark:hover:text-red-400"
-          title="Cancel Task"
+          :title="$t('task.cancel', 'Cancel Task')"
         >
           <X class="w-4 h-4" />
         </button>

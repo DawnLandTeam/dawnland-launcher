@@ -8,7 +8,7 @@ export default {
 import { ref, computed, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useI18n } from "vue-i18n";
-import { Settings, Puzzle, Package, Box, Globe, Sparkles, FolderArchive, ArrowLeft, RefreshCw, Share2, AlertTriangle, BarChart, Pencil } from "@lucide/vue";
+import { Settings, Puzzle, Box, Globe, Sparkles, ArrowLeft, RefreshCw, Share2, AlertTriangle, Pencil } from "@lucide/vue";
 import DSidebarTabs from "../components/ui/DSidebarTabs.vue";
 
 
@@ -24,14 +24,9 @@ import InstanceSettingsTab from "../components/instances/InstanceSettingsTab.vue
 import InstanceExportModal from "../components/instances/InstanceExportModal.vue";
 import InstanceRenameModal from "../components/instances/InstanceRenameModal.vue";
 import InstanceModsTab from "../components/instances/InstanceModsTab.vue";
-import InstanceDatapacksTab from "../components/instances/InstanceDatapacksTab.vue";
 import InstanceResourcepacksTab from "../components/instances/InstanceResourcepacksTab.vue";
 import InstanceWorldsTab from "../components/instances/InstanceWorldsTab.vue";
 import InstanceShadersTab from "../components/instances/InstanceShadersTab.vue";
-import InstanceModGroupTab from "../components/instances/InstanceModGroupTab.vue";
-import InstanceCustomShadersTab from "../components/instances/InstanceCustomShadersTab.vue";
-import InstanceCustomResourcepacksTab from "../components/instances/InstanceCustomResourcepacksTab.vue";
-import InstanceStatisticsTab from "../components/instances/InstanceStatisticsTab.vue";
 import ModpackInstallTab from "../components/downloads/ModpackInstallTab.vue";
 import CrashHistoryPanel from "../components/CrashHistoryPanel.vue";
 import { isInstanceBusy } from "../types";
@@ -69,18 +64,12 @@ useTaskStatusReload(async () => {
 });
 
 const tabs = [
-  { id: 'settings', name: 'instances.settings', icon: Settings }, // ungrouped
+  { id: 'settings', name: 'instances.settings', icon: Settings },
   { id: 'mods', name: 'instances.mods', icon: Puzzle, group: 'downloadsCenter.groups.game' },
   { id: 'resourcepacks', name: 'instances.resourcepacks', icon: Box, group: 'downloadsCenter.groups.game' },
-  { id: 'worlds', name: 'downloadsCenter.tabs.world', icon: Globe, group: 'downloadsCenter.groups.game' },
-  { id: 'datapacks', name: 'instances.datapacks', icon: Package, group: 'downloadsCenter.groups.game' },
   { id: 'shaders', name: 'downloadsCenter.tabs.shader', icon: Sparkles, group: 'downloadsCenter.groups.game' },
-  
-  { id: 'mod_group', name: 'instances.customModGroup', icon: FolderArchive, group: 'downloadsCenter.groups.custom' },
-  { id: 'custom_shaders', name: 'instances.customShaders', icon: Sparkles, group: 'downloadsCenter.groups.custom' },
-  { id: 'custom_resourcepacks', name: 'instances.customResourcepacks', icon: Box, group: 'downloadsCenter.groups.custom' },
+  { id: 'worlds', name: 'downloadsCenter.tabs.world', icon: Globe, group: 'downloadsCenter.groups.game' },
   { id: 'crash_history', name: 'instances.crashHistory', icon: AlertTriangle },
-  { id: 'statistics', name: 'instances.statistics', icon: BarChart },
 ];
 
 const showExportModal = ref(false);
@@ -148,21 +137,45 @@ const validTabIds = computed(() => {
   return ids;
 });
 
+const LEGACY_TAB_MAP: Record<string, string> = {
+  statistics: 'settings',
+  datapacks: 'worlds',
+  mod_group: 'mods',
+  custom_shaders: 'shaders',
+  custom_resourcepacks: 'resourcepacks',
+};
+
 const activeTab = ref('settings');
 const previousTab = ref('settings');
+const worldsInitialSubTab = ref<'worlds' | 'datapacks'>('worlds');
+const worldsInitialWorld = ref<string | undefined>(undefined);
 
 watch(() => route.query.tab, (newTab) => {
-  if (newTab && typeof newTab === 'string' && validTabIds.value.includes(newTab)) {
-    if (activeTab.value !== 'update_modpack' && newTab === 'update_modpack') {
-      previousTab.value = activeTab.value;
+  if (newTab && typeof newTab === 'string') {
+    const mapped = LEGACY_TAB_MAP[newTab] ?? newTab;
+    if (newTab === 'datapacks') {
+      worldsInitialSubTab.value = 'datapacks';
+      worldsInitialWorld.value = typeof route.query.world === 'string' ? route.query.world : undefined;
+    } else {
+      worldsInitialSubTab.value = 'worlds';
+      worldsInitialWorld.value = undefined;
     }
-    activeTab.value = newTab;
+    if (validTabIds.value.includes(mapped)) {
+      if (activeTab.value !== 'update_modpack' && mapped === 'update_modpack') {
+        previousTab.value = activeTab.value;
+      }
+      activeTab.value = mapped;
+    }
   }
 }, { immediate: true });
 
 function switchTab(tabId: string) {
   if (activeTab.value !== 'update_modpack' && tabId === 'update_modpack') {
     previousTab.value = activeTab.value;
+  }
+  if (tabId !== 'worlds') {
+    worldsInitialSubTab.value = 'worlds';
+    worldsInitialWorld.value = undefined;
   }
   activeTab.value = tabId;
   router.replace({ query: { ...route.query, tab: tabId } });
@@ -252,15 +265,15 @@ watch(instanceId, async (newId) => {
         <keep-alive>
           <InstanceSettingsTab v-if="activeTab === 'settings'" :instance-id="instanceId" :instance="currentInstance" />
           <InstanceModsTab v-else-if="activeTab === 'mods'" :instance-id="instanceId" :instance="currentInstance" />
-          <InstanceDatapacksTab v-else-if="activeTab === 'datapacks'" :instance-id="instanceId" />
           <InstanceResourcepacksTab v-else-if="activeTab === 'resourcepacks'" :instance-id="instanceId" />
-          <InstanceWorldsTab v-else-if="activeTab === 'worlds'" :instance-id="instanceId" />
           <InstanceShadersTab v-else-if="activeTab === 'shaders'" :instance-id="instanceId" />
-          <InstanceModGroupTab v-else-if="activeTab === 'mod_group'" :instance-id="instanceId" />
-          <InstanceCustomShadersTab v-else-if="activeTab === 'custom_shaders'" :instance-id="instanceId" />
-          <InstanceCustomResourcepacksTab v-else-if="activeTab === 'custom_resourcepacks'" :instance-id="instanceId" />
+          <InstanceWorldsTab
+            v-else-if="activeTab === 'worlds'"
+            :instance-id="instanceId"
+            :initial-sub-tab="worldsInitialSubTab"
+            :initial-world="worldsInitialWorld"
+          />
           <CrashHistoryPanel v-else-if="activeTab === 'crash_history'" :instance-id="instanceId" />
-          <InstanceStatisticsTab v-else-if="activeTab === 'statistics'" :instance-id="instanceId" />
           <ModpackInstallTab 
             v-else-if="activeTab === 'update_modpack'"
             :is-modal-update="true"

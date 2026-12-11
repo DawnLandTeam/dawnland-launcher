@@ -909,7 +909,7 @@ impl ExecutableTask for InstallModpackTask {
 
         // Apply active naming rules to override mods/packs installed by overrides/
         let post_settings = crate::core::settings::get_launcher_settings().await;
-        if post_settings.resource_naming.enable_online_translation
+        if post_settings.experimental.enable_auto_rename_resources
             && crate::core::settings::resolve_active_template(&post_settings) != "{stem}{ext}"
         {
             if let Ok(Ok(db)) = tokio::task::spawn_blocking(crate::core::translation::TranslationDb::open_default).await {
@@ -2061,6 +2061,10 @@ mod modpack_naming_tests {
         );
 
         let settings = crate::core::settings::LauncherSettings {
+            experimental: crate::core::settings::ExperimentalSettings {
+                enable_auto_rename_resources: true,
+                ..Default::default()
+            },
             resource_naming: ResourceNamingSettings {
                 filename_mode: FilenameFormatMode::Preset,
                 filename_preset: FilenamePreset::BracketPrefix,
@@ -2115,6 +2119,10 @@ mod modpack_naming_tests {
 
         // 1. Slashes and traversal in metadata are sanitized and result is a safe single filename
         let settings = LauncherSettings {
+            experimental: crate::core::settings::ExperimentalSettings {
+                enable_auto_rename_resources: true,
+                ..Default::default()
+            },
             resource_naming: ResourceNamingSettings {
                 filename_mode: FilenameFormatMode::Custom,
                 custom_template: "{zh}-{slug}-{stem}{ext}".to_string(),
@@ -2151,6 +2159,10 @@ mod modpack_naming_tests {
 
         // 2. Unsafe names that fail is_safe_single_name fall back to orig_filename
         let unsafe_settings = LauncherSettings {
+            experimental: crate::core::settings::ExperimentalSettings {
+                enable_auto_rename_resources: true,
+                ..Default::default()
+            },
             resource_naming: ResourceNamingSettings {
                 filename_mode: FilenameFormatMode::Custom,
                 custom_template: "CON.jar".to_string(),

@@ -1,13 +1,21 @@
 <template>
   <div class="flex-1 h-full w-full flex flex-col min-h-0 bg-white/40 dark:bg-zinc-900/40">
-    <div class="px-6 py-4 border-b border-neutral-200/50 dark:border-zinc-800/50 flex-shrink-0 flex items-center justify-between">
+    <div class="px-6 py-4 border-b border-neutral-200/50 dark:border-zinc-800/50 flex-shrink-0 flex items-center justify-between gap-4 flex-wrap">
       <h3 class="text-lg font-semibold flex items-center gap-2">
         <Globe class="w-5 h-5 text-primary" />
         {{ $t('downloadsCenter.tabs.world', 'Worlds') }}
       </h3>
+      <DToggleGroup
+        :model-value="activeSubTab"
+        :options="subTabOptions"
+        @update:model-value="handleSubTabChange"
+      />
     </div>
 
-    <div class="flex-1 overflow-y-auto overflow-x-hidden p-6 flex flex-col gap-4 minimal-scrollbar">
+    <div
+      v-if="activeSubTab === 'worlds'"
+      class="flex-1 overflow-y-auto overflow-x-hidden p-6 flex flex-col gap-4 minimal-scrollbar"
+    >
       <div class="flex items-center gap-3">
         <DInput
           v-model="searchQuery"
@@ -18,8 +26,6 @@
             <Search class="w-4 h-4 text-muted-foreground" />
           </template>
         </DInput>
-        
-        <!-- We don't have download more worlds yet, but let's keep the button disabled or redirect to an empty page if needed. Let's redirect to downloads? The downloads center doesn't have a world tab yet. So let's hide it for now -->
       </div>
 
       <div v-if="loading" class="flex justify-center items-center py-12">
@@ -52,6 +58,14 @@
           </div>
           
           <div class="flex items-center gap-2 flex-shrink-0">
+            <DButton
+              variant="outline"
+              size="sm"
+              @click="openWorldDatapacks(asset.filename)"
+            >
+              <Package class="w-3.5 h-3.5 mr-1.5" />
+              {{ $t('instances.manageDatapacks') }}
+            </DButton>
             <DButton 
               variant="danger" 
               size="sm" 
@@ -63,6 +77,14 @@
           </div>
         </div>
       </div>
+    </div>
+
+    <div v-else class="flex-1 min-h-0 flex flex-col">
+      <InstanceDatapacksTab
+        :instance-id="instanceId"
+        :initial-world="selectedDatapackWorld"
+        embedded
+      />
     </div>
 
     <!-- Delete Confirmation Alert Dialog -->
@@ -92,10 +114,12 @@
 import { ref, computed, watch, onMounted, onUnmounted, onActivated } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { invoke } from '@tauri-apps/api/core';
-import { Globe, Search, Trash2 } from '@lucide/vue';
+import { Globe, Search, Trash2, Package } from '@lucide/vue';
 import { AlertDialog, AlertDialogTitle, AlertDialogDescription } from '../ui/alert-dialog';
 import DInput from '../ui/DInput.vue';
 import DButton from '../ui/DButton.vue';
+import DToggleGroup from '../ui/DToggleGroup.vue';
+import InstanceDatapacksTab from './InstanceDatapacksTab.vue';
 import { toast } from '../../composables/useToast';
 import { getErrorMessage } from '../../utils/error';
 import { createLogger } from '../../utils/logger';
@@ -106,9 +130,48 @@ import type { InstanceAssetsUpdatedDetail } from '../../types/drop';
 
 const props = defineProps<{
   instanceId: string;
+  initialSubTab?: 'worlds' | 'datapacks';
+  initialWorld?: string;
 }>();
 
 const { t } = useI18n();
+
+const activeSubTab = ref<'worlds' | 'datapacks'>(props.initialSubTab ?? 'worlds');
+const selectedDatapackWorld = ref<string>(props.initialWorld ?? '');
+
+const subTabOptions = computed(() => [
+  { label: t('instances.worldsSubTab'), value: 'worlds' },
+  { label: t('instances.datapacksSubTab'), value: 'datapacks' },
+]);
+
+watch(
+  () => props.initialSubTab,
+  (nextTab) => {
+    if (nextTab === 'worlds' || nextTab === 'datapacks') {
+      activeSubTab.value = nextTab;
+    }
+  },
+);
+
+watch(
+  () => props.initialWorld,
+  (nextWorld) => {
+    if (nextWorld) {
+      selectedDatapackWorld.value = nextWorld;
+    }
+  },
+);
+
+function openWorldDatapacks(worldName: string) {
+  selectedDatapackWorld.value = worldName;
+  activeSubTab.value = 'datapacks';
+}
+
+function handleSubTabChange(val: string | number) {
+  if (val === 'worlds' || val === 'datapacks') {
+    activeSubTab.value = val;
+  }
+}
 
 interface LocalAssetItem {
   filename: string;

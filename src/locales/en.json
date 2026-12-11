@@ -21,7 +21,8 @@
     "ok": "OK",
     "inputRequired": "Please fill in the required field",
     "selectAll": "Select All",
-    "deselectAll": "Deselect All"
+    "deselectAll": "Deselect All",
+    "noMatchingOptions": "No matching options"
   },
   "sidebar": {
     "home": "Home",
@@ -95,6 +96,20 @@
     "customModGroup": "Mod Groups",
     "customShaders": "Shaders",
     "customResourcepacks": "Resource Packs",
+    "applyPreset": "Apply Preset",
+    "manageDatapacks": "Datapacks",
+    "worldsSubTab": "Worlds",
+    "datapacksSubTab": "Datapacks",
+    "presetResolve": {
+      "title": "Confirm Preset Application",
+      "desc": "Matched the following resources based on this instance's Minecraft version and loader.",
+      "matched": "Matched ({count})",
+      "unmatched": "No Compatible Version ({count})",
+      "noneMatched": "No resources matched. This preset may not be compatible with the current instance.",
+      "startDownload": "Start Download",
+      "taskAdded": "Preset application task added. Check Task Center for progress.",
+      "applyFailed": "Failed to apply preset: {error}"
+    },
     "rename": "Rename",
     "renameDialog": {
       "title": "Rename Instance",
@@ -150,7 +165,13 @@
       "editTranslationTitle": "Custom Display Name",
       "customZhLabel": "Localized Name / Alias",
       "customZhPlaceholder": "e.g. 机械动力 (Create)",
-      "customZhHint": "User overrides take highest priority and are never overwritten by automatic sync; brackets are stripped when renaming files."
+      "customZhHint": "User overrides take highest priority and are never overwritten by automatic sync; brackets are stripped when renaming files.",
+      "renameCompleted": "Renamed {count} item(s)",
+      "renameCompletedWithFailures": "Renamed {count} item(s), {failed} failed",
+      "missingZhFallback": "No translation found, kept original",
+      "unchanged": "No change needed",
+      "zhNameRequired": "Please enter a localized name",
+      "customZhSaved": "Custom translation saved"
     },
     "downloadMoreMods": "Download More Mods",
     "noLocalMods": "No mods installed for this instance",
@@ -178,18 +199,19 @@
     "deleteConfirm": "Are you sure you want to delete this?",
     "deleteConfirmDesc": "This action cannot be undone. The file will be permanently deleted.",
     "modGroup": "Mod Group",
-    "noCustomResourcepacks": "No global custom resourcepack presets found.",
-    "noCustomShaders": "No global custom shaderpack presets found.",
-    "noCustomMods": "No global custom mod presets found.",
-    "customResourcepacksHint": "You can place your favorite resourcepacks in the global_assets folder to quickly apply them to any instance.",
-    "customShadersHint": "You can place your favorite shaderpacks in the global_assets folder to quickly apply them to any instance.",
-    "customModsHint": "You can place your favorite mod presets in the global_assets folder to quickly apply them to any instance.",
+    "noCustomResourcepacks": "No resource pack presets yet.",
+    "noCustomShaders": "No shader presets yet.",
+    "noCustomMods": "No mod presets yet.",
+    "customResourcepacksHint": "Add resource packs to a preset from the Download Center to auto-match and download compatible versions for any MC version.",
+    "customShadersHint": "Add shaders to a preset from the Download Center to auto-match and download compatible versions for your instance version and loader.",
+    "customModsHint": "Add mods to a preset from the Download Center to auto-match and download compatible versions across different MC versions and mod loaders.",
+    "goToDownloadsForPresets": "Add Presets in Download Center",
     "applying": "Applying...",
     "applyToInstance": "Apply",
     "assetAppliedSuccess": "Resource applied to instance successfully",
-    "presetGroup": "Preset Group",
+    "presetGroup": "Online Preset",
     "singleAsset": "Single File",
-    "presetGroupHint": "Online preset pack",
+    "presetGroupHint": "Online preset · auto-matches version & loader",
     "deleteGlobalAssetConfirmDesc": "This action cannot be undone. The global preset file will be permanently deleted.",
     "editPreset": "Edit Preset",
     "removeFromPreset": "Remove",
@@ -493,7 +515,11 @@
       "noDescription": "No description provided",
       "authAuthlib": "Auth: Authlib",
       "custom": "Custom",
-      "authOffline": "Offline Mode"
+      "authOffline": "Offline Mode",
+      "missingBackendUrl": "Backend URL is not configured; cannot generate share link.",
+      "copyIpFailed": "Failed to copy IP to clipboard. Please check clipboard permissions.",
+      "copyLinkFailed": "Failed to copy link to clipboard. Please check clipboard permissions.",
+      "shareServer": "Share Server"
     },
     "publishError": "Failed to publish server: {error}"
   },
@@ -551,7 +577,14 @@
     "back": "Back",
     "saving": "Saving...",
     "confirmAdd": "Confirm Add",
-    "addAccount": "Add Account"
+    "addAccount": "Add Account",
+    "manageAuthlibServers": "Manage Auth Servers",
+    "authlibServersTitle": "Authlib Authentication Servers",
+    "authlibServerAdded": "Authentication server added",
+    "authlibServerRemoved": "Authentication server removed",
+    "skinClassic": "Steve (Classic)",
+    "skinSlim": "Alex (Slim)",
+    "copyCode": "Copy verification code"
   },
   "errors": {
     "conflictingTask": "Conflicting task is running: {taskName}",
@@ -562,7 +595,8 @@
     "invalidImageFormat": "Unsupported or corrupted image file. Please choose a PNG, JPG, WebP, or GIF image.",
     "imageTooLarge": "The selected image exceeds the 20 MB size limit.",
     "imageDimensionsTooLarge": "The selected image resolution or animation frame count is too large. Please use a smaller image.",
-    "instanceInstallFailed": "This instance failed to install and is incomplete. Please retry the installation in the Task Center or reinstall it."
+    "instanceInstallFailed": "This instance failed to install and is incomplete. Please retry the installation in the Task Center or reinstall it.",
+    "microsoftReauthRequired": "Your Microsoft session has expired. Please sign in again."
   },
   "settings": {
     "title": "Settings",
@@ -616,8 +650,19 @@
       "general": "General",
       "appearance": "Appearance",
       "java": "Java",
+      "experimental": "Experimental",
       "logs": "Log Center",
       "about": "About"
+    },
+    "experimental": {
+      "bannerTitle": "Experimental Features Notice",
+      "bannerDesc": "These features are either still maturing or modify files directly and are disabled by default. Turning a switch off disables its runtime behavior while preserving your saved configs and local model files.",
+      "embeddedLlmTitle": "Local Embedded AI Engine & Model Hub",
+      "embeddedLlmDesc": "Unlocks the built-in llama-server engine and local GGUF model downloads inside AI Settings for offline crash analysis (requires significant RAM/GPU).",
+      "goToAiLocal": "Configure Local Models in AI Settings",
+      "autoRenameTitle": "Disk Resource Auto-Rename & Naming Templates",
+      "autoRenameDesc": "Automatically renames newly downloaded or organized resource files on disk using custom naming rules. When disabled, UI localization still works without altering original filenames.",
+      "goToAiSettings": "Go to AI Settings"
     },
     "appearance": {
       "backgroundTitle": "Custom Launcher Background",
@@ -717,7 +762,11 @@
       "concurrentDownloadsTitle": "Max Concurrent Downloads",
       "concurrentDownloadsDesc": "Maximum number of simultaneous download tasks allowed",
       "telemetryTitle": "Telemetry Data Collection",
-      "telemetryDesc": "Allow collection of anonymous usage data to help us improve the launcher experience"
+      "telemetryDesc": "Allow collection of anonymous usage data to help us improve the launcher experience",
+      "translationDisplayTitle": "Chinese Translation Display",
+      "translationDisplayDesc": "Show community Chinese translations and support Chinese search in Download Center and local resource lists without renaming files on disk.",
+      "advancedTitle": "Advanced Settings",
+      "advancedDesc": "Concurrent downloads, Smart JVM Tuning, cache retention policies, and list display style"
     },
     "java": {
       "title": "Java Management",
@@ -780,7 +829,8 @@
       "recommendedForSystem": "Recommended",
       "memoryTight": "RAM Tight",
       "memoryInsufficient": "Insufficient RAM",
-      "minRamRequired": "Requires at least"
+      "minRamRequired": "Requires at least",
+      "embeddedHint": "Want offline local LLM inference? Enable it under Experimental settings."
     },
     "authlib": {
       "tab": "Authlib",
@@ -878,6 +928,8 @@
     "finish": "Finish",
     "cancelFailed": "Failed to cancel installation. Please try again.",
     "missingOnlineUrl": "Missing online modpack download URL",
+    "cancelInstall": "Cancel installation",
+    "changeVersion": "Change version",
     "missingZipPath": "Missing modpack archive file",
     "emptyInstanceName": "Please enter an instance name",
     "updateButton": "Update Modpack",
@@ -932,6 +984,8 @@
     "selectModVersion": "Please select a file version to download",
     "mcVersion": "MC Version",
     "fetchingVersions": "Fetching version list...",
+    "queryRestrictedTitle": "Filter Restricted",
+    "queryRestrictedDesc": "Select at least one mod loader when filtering by Minecraft version.",
     "modFileVersion": "File Version",
     "checkingDependencies": "Checking dependencies...",
     "detectedDependencies": "Detected Dependencies",
@@ -998,7 +1052,13 @@
       "retry": "Retry",
       "analyzing": "AI is analyzing deeply...",
       "analyze": "One-click AI Smart Analysis",
-      "noLogContext": "No crash log found for analysis."
+      "noLogContext": "No crash log found for analysis.",
+      "notConfiguredTitle": "AI Remote API Not Configured",
+      "notConfiguredDesc": "Remote API is the default diagnostic provider. Configure your Base URL or API key in AI Settings first.",
+      "goToAiSettings": "Configure AI",
+      "engineDownloading": "Downloading... ({pct}%)",
+      "engineDownloadError": "Engine download error: {error}",
+      "engineDownloadFailed": "Engine download failed: {error}"
     },
     "actions": {
       "searchMod": "Search Mod: {mod}",
@@ -1057,6 +1117,8 @@
     "noVersions": "No versions available for this modpack"
   },
   "task": {
+    "clearHistory": "Clear History",
+    "noHistory": "No task history",
     "goToPage": "Go to Task Page",
     "viewTask": "View Page",
     "actions": {
@@ -1331,5 +1393,10 @@
     "refresh": "Refresh Announcements",
     "empty": "No announcements",
     "loadFailed": "Failed to load announcements. Please try again."
+  },
+  "notifications": {
+    "title": "Notifications",
+    "clearRead": "Clear read notifications",
+    "empty": "No notifications"
   }
 }

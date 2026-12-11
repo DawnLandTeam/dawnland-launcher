@@ -6,7 +6,7 @@ import { open, save } from '@tauri-apps/plugin-dialog';
 import DInput from '../components/ui/DInput.vue';
 import DCombobox from "../components/ui/DCombobox.vue";
 import DSidebarTabs, { type SidebarTab } from '../components/ui/DSidebarTabs.vue';
-import { Loader2, Download, Coffee, Trash2, FolderOpen, Plus, Search, Package, Languages, Settings, Shield, Info, Bot, ScrollText, Edit, X, RefreshCw, Gauge, CircleHelp, Sparkles, Palette } from "@lucide/vue";
+import { Loader2, Download, Coffee, Trash2, FolderOpen, Plus, Search, Package, Languages, Settings, Shield, Info, Bot, ScrollText, Edit, X, RefreshCw, Gauge, CircleHelp, Sparkles, Palette, FlaskConical, ChevronDown, AlertTriangle } from "@lucide/vue";
 import AppearanceSettings from '../components/settings/AppearanceSettings.vue';
 import { useI18n } from 'vue-i18n';
 import DSelect from '../components/ui/DSelect.vue';
@@ -34,7 +34,7 @@ import { createLogger } from '../utils/logger';
 import { useRoute, useRouter } from "vue-router";
 import { getVersion } from "@tauri-apps/api/app";
 import { setUpdateAvailable, hasUpdateAvailable, openUpdateModal, type CustomUpdate } from "../composables/useUpdate";
-import { trackEvent, getErrorType, sanitizeTrackingUrl } from "../utils/analytics";
+import { trackEvent, getErrorType } from "../utils/analytics";
 import { getErrorMessage } from "../utils/error";
 import { normalizeUpdateChannel, isLauncherUpdateAllowed, type UpdateChannel } from "../utils/updateChannel";
 import { toast } from "../composables/useToast";
@@ -75,9 +75,7 @@ onMounted(async () => {
   trackEvent("Settings Viewed");
   await ensureAppVersionLoaded();
 
-  globalThis.addEventListener('authlib-servers-updated', loadAuthlibServers);
-
-  listen<any>('download-progress', (event) => {
+  listen<{ taskId: string; downloaded: number; total: number; speed: number; error?: string }>('download-progress', (event) => {
     const { taskId, downloaded, total, speed, error } = event.payload;
     const isSplit = taskId.includes('|');
     const mainId = isSplit ? taskId.split('|')[0] : taskId;
@@ -134,14 +132,12 @@ onUnmounted(() => {
     unlistenCacheGc();
     unlistenCacheGc = null;
   }
-  globalThis.removeEventListener('authlib-servers-updated', loadAuthlibServers);
 });
 
 onActivated(async () => {
   updateChannel.value = normalizeUpdateChannel(localStorage.getItem('updateChannel'));
   await loadSystemMemory();
   await loadLauncherSettings();
-  await loadAuthlibServers();
   await scanLocalJavas();
   await loadJavaDownloadPath();
   await loadAvailableJavas();
@@ -152,8 +148,8 @@ const tabs = [
   { id: 'general', name: 'settings.tabs.general', icon: Settings },
   { id: 'appearance', name: 'settings.tabs.appearance', icon: Palette },
   { id: 'java', name: 'settings.tabs.java', icon: Coffee },
-  { id: 'authlib', name: 'settings.authlib.tab', icon: Shield },
   { id: 'ai', name: 'settings.ai.tab', icon: Bot },
+  { id: 'experimental', name: 'settings.tabs.experimental', icon: FlaskConical },
   { id: 'logs', name: 'settings.tabs.logs', icon: ScrollText },
   { id: 'about', name: 'settings.tabs.about', icon: Info },
 ] as const;
@@ -174,6 +170,10 @@ const translatedTabs = computed<SidebarTab[]>(() => tabs.map(tab => ({
 watch(
   () => route.query.tab,
   (newTab) => {
+    if (newTab === 'authlib') {
+      router.replace('/accounts');
+      return;
+    }
     if (newTab) {
       if (isValidTabId(newTab)) {
         activeTab.value = newTab;
@@ -208,11 +208,6 @@ interface DownloadProgress {
   completed?: boolean;
 }
 
-interface AuthlibServer {
-  url: string;
-  name: string;
-}
-
 // Global settings
 
 const systemMemory = ref<SystemMemoryInfo>({ totalMb: 8192, recommendedMaxMb: 4096 });
@@ -236,6 +231,9 @@ const cacheRetentionPolicy = ref<CacheRetentionPolicy>('immediate');
 const autoCleanSharedAssets = ref(false);
 const lastGcReport = ref<CacheGcReport | null>(null);
 const enableJvmTuner = ref(true);
+const showAdvancedSettings = ref(false);
+const enableEmbeddedLlm = ref(false);
+const enableAutoRenameResources = ref(false);
 
 const cacheRetentionOptions = computed(() => [
   { label: t('settings.general.cacheRetentionImmediate'), value: 'immediate' },
@@ -295,10 +293,10 @@ const managementDisplayOptions = computed(() => [
 ]);
 
 const renameTargetOptions = computed(() => [
-  { label: t('instances.mods', '模组'), value: 'Mod' },
-  { label: t('instances.resourcepacks', '资源包'), value: 'ResourcePack' },
-  { label: t('downloadsCenter.tabs.shader', '光影'), value: 'ShaderPack' },
-  { label: t('downloadsCenter.tabs.datapack', '数据包'), value: 'Datapack' },
+  { label: t('instances.mods'), value: 'Mod' },
+  { label: t('instances.resourcepacks'), value: 'ResourcePack' },
+  { label: t('downloadsCenter.tabs.shader'), value: 'ShaderPack' },
+  { label: t('downloadsCenter.tabs.datapack'), value: 'Datapack' },
 ]);
 
 function effectivePreviewTemplate(): string {
@@ -430,8 +428,13 @@ const logRetentionDays = ref<number>(7);
 
 async function loadLauncherSettings() {
   try {
-    const settings = await invoke<LauncherSettings>('load_launcher_settings');
-    enableInstanceInheritance.value = settings.enableInstanceInheritance;
+    const settings = await invoke<LauncherSettings | undefined>('load_launcher_settings');
+    if (!settings) {
+      await loadTranslationStats();
+      await refreshTemplatePreview();
+      return;
+    }
+    enableInstanceInheritance.value = settings.enableInstanceInheritance ?? false;
     downloadSource.value = settings.downloadSource === 'bmclapi' ? 'bmclapi' : 'official';
     maxConcurrentDownloads.value = settings.maxConcurrentDownloads || 32;
     enableTelemetry.value = settings.enableTelemetry === true;
@@ -441,6 +444,8 @@ async function loadLauncherSettings() {
     cacheRetentionPolicy.value = settings.cacheRetentionPolicy ?? 'immediate';
     autoCleanSharedAssets.value = settings.autoCleanSharedAssets === true;
     enableJvmTuner.value = settings.enableJvmTuner ?? true;
+    enableEmbeddedLlm.value = settings.experimental?.enableEmbeddedLlm === true;
+    enableAutoRenameResources.value = settings.experimental?.enableAutoRenameResources === true;
     configuredLogLevel.value = settings.logLevel ?? null;
     logRetentionDays.value = settings.logRetentionDays ?? 7;
     if (settings.globalMaxMemory) {
@@ -465,13 +470,18 @@ async function loadLauncherSettings() {
       autoSyncTranslations.value = settings.resourceNaming.autoSyncTranslations ?? true;
     }
     if (settings.aiConfig) {
-      aiProviderType.value = settings.aiConfig.providerType === 'remoteApi' ? 'remoteApi' : 'embeddedLlm';
+      aiProviderType.value =
+        settings.aiConfig.providerType === 'embeddedLlm' && enableEmbeddedLlm.value
+          ? 'embeddedLlm'
+          : 'remoteApi';
       aiRemoteApiKey.value = settings.aiConfig.remoteApiKey || '';
       aiRemoteBaseUrl.value = settings.aiConfig.remoteBaseUrl || '';
       aiRemoteModel.value = settings.aiConfig.remoteModel || '';
       aiActiveEmbeddedModel.value = settings.aiConfig.activeEmbeddedModel || '';
       aiMaxRamUsage.value = settings.aiConfig.maxRamUsage || 4096;
       aiUnlockContextSize.value = settings.aiConfig.unlockContextSize || false;
+    } else {
+      aiProviderType.value = 'remoteApi';
     }
     await loadTranslationStats();
     await refreshTemplatePreview();
@@ -509,8 +519,12 @@ function buildLauncherSettingsSnapshot(): LauncherSettings {
     resourceNaming: naming,
     logLevel: configuredLogLevel.value,
     logRetentionDays: logRetentionDays.value,
+    experimental: {
+      enableEmbeddedLlm: enableEmbeddedLlm.value,
+      enableAutoRenameResources: enableAutoRenameResources.value,
+    },
     aiConfig: {
-      providerType: aiProviderType.value,
+      providerType: enableEmbeddedLlm.value ? aiProviderType.value : 'remoteApi',
       remoteApiKey: aiRemoteApiKey.value,
       remoteBaseUrl: aiRemoteBaseUrl.value,
       remoteModel: aiRemoteModel.value,
@@ -519,6 +533,19 @@ function buildLauncherSettingsSnapshot(): LauncherSettings {
       unlockContextSize: aiUnlockContextSize.value,
     },
   };
+}
+
+function handleEmbeddedLlmToggle() {
+  if (!enableEmbeddedLlm.value && aiProviderType.value === 'embeddedLlm') {
+    aiProviderType.value = 'remoteApi';
+  }
+  void saveLauncherSettings();
+}
+
+function goToEmbeddedAiConfig() {
+  aiProviderType.value = 'embeddedLlm';
+  activeTab.value = 'ai';
+  void saveLauncherSettings();
 }
 
 async function saveLauncherSettings() {
@@ -534,7 +561,10 @@ async function saveLauncherSettings() {
       await invoke('save_launcher_settings', {
         settings: snapshot,
       });
-      notifyResourceNamingUpdated(snapshot.resourceNaming);
+      notifyResourceNamingUpdated(
+        snapshot.resourceNaming,
+        snapshot.experimental?.enableAutoRenameResources ?? false,
+      );
     } while (hasPendingLauncherSettingsSave);
   } catch (e) {
     logger.error('Failed to save launcher settings:', e);
@@ -623,60 +653,6 @@ const availableJavaVersions = ref<number[]>([8, 11, 17, 21, 23]);
 const isFetchingJavaVersions = ref(false);
 const isFullDiskScanning = ref(false);
 const fullDiskScanPath = ref("");
-
-
-
-// Authlib state
-const authlibServers = ref<AuthlibServer[]>([]);
-const isFetchingAuthlibServers = ref(false);
-const newAuthlibUrl = ref("");
-const isAddingAuthlibServer = ref(false);
-
-async function loadAuthlibServers(): Promise<void> {
-  isFetchingAuthlibServers.value = true;
-  try {
-    const res = await invoke<AuthlibServer[]>("fetch_authlib_servers");
-    authlibServers.value = res || [];
-  } catch (err) {
-    logger.error("Failed to load authlib servers:", err);
-    authlibServers.value = [];
-  } finally {
-    isFetchingAuthlibServers.value = false;
-  }
-}
-
-async function addAuthlibServer(): Promise<void> {
-  if (!newAuthlibUrl.value.trim()) return;
-  isAddingAuthlibServer.value = true;
-  try {
-    const server = await invoke<AuthlibServer>("add_authlib_server", { url: newAuthlibUrl.value.trim() });
-    authlibServers.value = authlibServers.value.filter(s => s.url !== server.url);
-    authlibServers.value.push(server);
-    trackEvent("Authlib Added", { type: "manual_authlib", api: sanitizeTrackingUrl(newAuthlibUrl.value) });
-    newAuthlibUrl.value = "";
-  } catch (err) {
-    logger.error("Failed to add authlib server:", err);
-    trackEvent("Error Occurred", { 
-      context: "manual_authlib", 
-      error_type: getErrorType(err), 
-      api: sanitizeTrackingUrl(newAuthlibUrl.value) 
-    });
-    alert(`Failed to add Authlib Server: ${getErrorMessage(err)}`);
-  } finally {
-    isAddingAuthlibServer.value = false;
-  }
-}
-
-async function removeAuthlibServer(url: string): Promise<void> {
-  if (confirm("Are you sure you want to remove this authentication server?")) {
-    try {
-      await invoke("remove_authlib_server", { url });
-      authlibServers.value = authlibServers.value.filter(s => s.url !== url);
-    } catch (err) {
-      logger.error("Failed to remove authlib server:", err);
-    }
-  }
-}
 
 async function loadSystemMemory(): Promise<void> {
   try {
@@ -885,7 +861,7 @@ function changeLanguage(lang: string) {
 }
 
 // --- AI State ---
-const aiProviderType = ref<'remoteApi' | 'embeddedLlm'>('embeddedLlm');
+const aiProviderType = ref<'remoteApi' | 'embeddedLlm'>('remoteApi');
 const aiRemoteApiKey = ref('');
 const aiRemoteBaseUrl = ref('');
 const aiRemoteModel = ref('');
@@ -1222,54 +1198,91 @@ watch(selectedLogFile, (name) => {
         />
       </div>
 
-      <!-- Instance Inheritance Settings -->
-      <div class="relative z-30 rounded-lg border border-white/20 bg-white/60 p-4 dark:bg-zinc-900/60 backdrop-blur-md flex items-center justify-between shadow-sm">
+      <!-- Download Source Settings -->
+      <div class="relative z-40 rounded-lg border border-white/20 bg-white/60 p-4 dark:bg-zinc-900/60 backdrop-blur-md flex items-center justify-between shadow-sm">
         <div class="flex items-center gap-2.5">
-          <Package :size="18" class="text-primary shrink-0" />
+          <Download :size="18" class="text-primary shrink-0" />
           <h2 class="text-base font-semibold flex items-center gap-1.5 text-foreground">
-            {{ $t('settings.general.inheritanceTitle') }}
-            <DTooltip :content="$t('settings.general.inheritanceDesc')">
+            {{ $t('settings.general.downloadSourceTitle') }}
+            <DTooltip :content="$t('settings.general.downloadSourceDesc')">
               <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
                 <CircleHelp :size="15" />
               </span>
             </DTooltip>
           </h2>
         </div>
-        <label class="relative inline-flex items-center cursor-pointer">
-          <span class="sr-only">{{ $t('settings.general.inheritanceTitle') }}</span>
-          <input type="checkbox" v-model="enableInstanceInheritance" @change="saveLauncherSettings" class="sr-only peer">
-          <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
-        </label>
+        <DSelect 
+          v-model="downloadSource"
+          :options="downloadSourceOptions"
+          @update:model-value="saveLauncherSettings"
+          class="min-w-[140px]"
+        />
       </div>
 
-      <!-- Global Game Settings -->
-      <div class="relative z-25 rounded-lg border border-white/20 bg-white/60 p-4 dark:bg-zinc-900/60 backdrop-blur-md flex items-center justify-between gap-4 shadow-sm">
-        <div class="flex items-center gap-2.5">
-          <Settings class="w-[18px] h-[18px] text-primary shrink-0" />
+      <!-- Global Memory Settings -->
+      <div class="relative z-30 rounded-lg border border-white/20 bg-white/60 p-4 dark:bg-zinc-900/60 backdrop-blur-md shadow-sm">
+        <div class="flex items-center justify-between mb-3">
           <h2 class="text-base font-semibold flex items-center gap-1.5 text-foreground">
-            {{ $t('settings.general.globalGameSettingsTitle') }}
-            <DTooltip :content="$t('settings.general.globalGameSettingsDesc')">
+            {{ $t('settings.general.memoryTitle') }}
+            <DTooltip :content="$t('settings.general.recommended', { recommended: systemMemory.recommendedMaxMb })">
               <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
                 <CircleHelp :size="15" />
               </span>
             </DTooltip>
           </h2>
+          <span class="text-sm font-mono text-primary font-semibold">{{ defaultMaxMemory }} MB</span>
+        </div>
+        <div class="space-y-1.5">
+          <input
+            v-model.number="defaultMaxMemory"
+            type="range"
+            min="512"
+            :max="systemMemory.totalMb"
+            step="512"
+            class="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer dark:bg-zinc-800 accent-primary"
+            @change="saveLauncherSettings"
+          />
+          <div class="flex justify-between text-xs text-muted-foreground">
+            <span>512 MB</span>
+            <span>{{ $t('settings.general.system') }}: {{ systemMemory.totalMb }} MB</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Chinese Translation Display Settings -->
+      <div class="relative z-25 rounded-lg border border-white/20 bg-white/60 p-4 dark:bg-zinc-900/60 backdrop-blur-md flex items-center justify-between gap-4 shadow-sm">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <Languages :size="18" class="text-primary shrink-0" />
+          <div class="min-w-0">
+            <h2 class="text-base font-semibold flex items-center gap-1.5 text-foreground">
+              {{ $t('settings.general.translationDisplayTitle') }}
+              <DTooltip :content="$t('settings.general.translationDisplayDesc')">
+                <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
+                  <CircleHelp :size="15" />
+                </span>
+              </DTooltip>
+            </h2>
+            <p v-if="translationStats" class="text-xs text-muted-foreground mt-0.5">
+              {{ $t('settings.resourceNaming.dbStatsSummary', { total: translationStats.totalEntries, version: translationStats.snapshotVersion }) }}
+            </p>
+          </div>
         </div>
         <div class="flex items-center gap-3 shrink-0">
-          <DButton v-if="enableGlobalGameSettings" variant="outline" size="sm" @click="openGlobalGameSettings">
-            <Edit class="w-4 h-4 mr-1.5" />
-            {{ $t('settings.general.editGlobalGameSettings') }}
+          <DButton v-if="enableOnlineTranslation" variant="outline" size="sm" :disabled="isSyncingTranslations" @click="syncTranslationsNow">
+            <Loader2 v-if="isSyncingTranslations" class="w-3.5 h-3.5 mr-1.5 animate-spin" />
+            <RefreshCw v-else class="w-3.5 h-3.5 mr-1.5" />
+            {{ $t('settings.resourceNaming.syncDbBtn') }}
           </DButton>
           <label class="relative inline-flex items-center cursor-pointer">
-            <span class="sr-only">{{ $t('settings.general.globalGameSettingsTitle') }}</span>
-            <input type="checkbox" v-model="enableGlobalGameSettings" @change="saveLauncherSettings" class="sr-only peer">
+            <span class="sr-only">{{ $t('settings.general.translationDisplayTitle') }}</span>
+            <input type="checkbox" v-model="enableOnlineTranslation" @change="saveLauncherSettings" class="sr-only peer">
             <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
           </label>
         </div>
       </div>
 
       <!-- Global Mod Cache -->
-      <div class="relative z-24 rounded-lg border border-white/20 bg-white/60 p-4 dark:bg-zinc-900/60 backdrop-blur-md space-y-3.5 shadow-sm">
+      <div class="relative z-20 rounded-lg border border-white/20 bg-white/60 p-4 dark:bg-zinc-900/60 backdrop-blur-md space-y-2 shadow-sm">
         <div class="flex items-center justify-between gap-4">
           <div class="flex items-center gap-2.5">
             <RefreshCw class="w-[18px] h-[18px] text-primary shrink-0" />
@@ -1301,315 +1314,24 @@ watch(selectedLogFile, (name) => {
             </label>
           </div>
         </div>
-
-        <div
-          v-if="enableGlobalModCache"
-          class="pt-3 border-t border-black/5 dark:border-white/5 space-y-3"
+        <p
+          v-if="enableGlobalModCache && lastGcReport && lastGcReport.freedBytes > 0"
+          class="text-xs text-muted-foreground pt-1"
         >
-          <div class="flex items-center justify-between gap-4">
-            <span class="text-sm font-medium flex items-center gap-1.5 text-foreground">
-              {{ $t('settings.general.autoCleanCacheTitle') }}
-              <DTooltip :content="$t('settings.general.autoCleanCacheDesc')">
-                <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
-                  <CircleHelp :size="14" />
-                </span>
-              </DTooltip>
-            </span>
-            <label class="relative inline-flex items-center cursor-pointer shrink-0">
-              <span class="sr-only">{{ $t('settings.general.autoCleanCacheTitle') }}</span>
-              <input type="checkbox" v-model="autoCleanCache" @change="saveLauncherSettings" class="sr-only peer">
-              <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
-            </label>
-          </div>
-
-          <div class="flex items-center justify-between gap-4">
-            <span class="text-sm font-medium text-foreground">
-              {{ $t('settings.general.cacheRetentionPolicyTitle') }}
-            </span>
-            <DSelect
-              v-model="cacheRetentionPolicy"
-              :options="cacheRetentionOptions"
-              :disabled="!autoCleanCache"
-              @update:model-value="saveLauncherSettings"
-              class="min-w-[240px]"
-            />
-          </div>
-
-          <div class="flex items-center justify-between gap-4">
-            <span class="text-sm font-medium flex items-center gap-1.5 text-foreground">
-              {{ $t('settings.general.autoCleanSharedAssetsTitle') }}
-              <DTooltip :content="$t('settings.general.autoCleanSharedAssetsDesc')">
-                <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
-                  <CircleHelp :size="14" />
-                </span>
-              </DTooltip>
-            </span>
-            <label class="relative inline-flex items-center cursor-pointer shrink-0">
-              <span class="sr-only">{{ $t('settings.general.autoCleanSharedAssetsTitle') }}</span>
-              <input type="checkbox" v-model="autoCleanSharedAssets" @change="saveLauncherSettings" class="sr-only peer">
-              <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
-            </label>
-          </div>
-
-          <p
-            v-if="lastGcReport && lastGcReport.freedBytes > 0"
-            class="text-xs text-muted-foreground pt-1"
-          >
-            {{
-              $t('settings.general.lastCacheCleaned', {
-                size: formatBytes(lastGcReport.freedBytes, 2),
-                pools: lastGcReport.removedPoolObjects + lastGcReport.removedTmpFiles,
-                modCache: lastGcReport.removedModCacheEntries + lastGcReport.removedModIcons,
-                versions: lastGcReport.removedVersionCaches,
-                shared: lastGcReport.removedAssets + lastGcReport.removedLibraries,
-              })
-            }}
-          </p>
-        </div>
-      </div>
-
-      <!-- Smart JVM Tuning -->
-      <div class="relative z-23 rounded-lg border border-white/20 bg-white/60 p-4 dark:bg-zinc-900/60 backdrop-blur-md flex items-center justify-between shadow-sm">
-        <div class="flex items-center gap-2.5">
-          <Gauge :size="18" class="text-primary shrink-0" />
-          <h2 class="text-base font-semibold flex items-center gap-1.5 text-foreground">
-            {{ $t('settings.general.jvmTunerTitle') }}
-            <DTooltip :content="$t('settings.general.jvmTunerDesc')">
-              <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
-                <CircleHelp :size="15" />
-              </span>
-            </DTooltip>
-          </h2>
-        </div>
-        <label class="relative inline-flex items-center cursor-pointer">
-          <span class="sr-only">{{ $t('settings.general.jvmTunerTitle') }}</span>
-          <input type="checkbox" v-model="enableJvmTuner" @change="saveLauncherSettings" class="sr-only peer">
-          <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
-        </label>
-      </div>
-
-      <!-- Community Resource Naming & Display Settings -->
-      <div class="relative z-[21] rounded-lg border border-white/20 bg-white/60 p-4 dark:bg-zinc-900/60 backdrop-blur-md shadow-sm space-y-4">
-        <div class="flex items-center justify-between gap-4">
-          <div class="flex items-center gap-2.5">
-            <Languages :size="18" class="text-primary shrink-0" />
-            <div>
-              <h2 class="text-base font-semibold flex items-center gap-1.5 text-foreground">
-                {{ $t('settings.resourceNaming.sectionTitle', '社区资源命名与译名显示') }}
-                <DTooltip :content="$t('settings.resourceNaming.sectionDesc', '自动识别并应用社区公认中文译名，支持自定义下载文件名格式与本地列表显示方式。')">
-                  <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
-                    <CircleHelp :size="15" />
-                  </span>
-                </DTooltip>
-              </h2>
-              <p v-if="translationStats" class="text-xs text-muted-foreground mt-0.5">
-                {{ $t('settings.resourceNaming.dbStatsSummary', { total: translationStats.totalEntries, version: translationStats.snapshotVersion }) }}
-              </p>
-            </div>
-          </div>
-
-          <div class="flex items-center gap-3">
-            <DButton v-if="enableOnlineTranslation" variant="outline" size="sm" :disabled="isSyncingTranslations" @click="syncTranslationsNow">
-              <Loader2 v-if="isSyncingTranslations" class="w-3.5 h-3.5 mr-1.5 animate-spin" />
-              <RefreshCw v-else class="w-3.5 h-3.5 mr-1.5" />
-              {{ $t('settings.resourceNaming.syncDbBtn', '同步最新词库') }}
-            </DButton>
-
-            <div class="flex items-center gap-2">
-              <span class="text-xs font-medium select-none" :class="enableOnlineTranslation ? 'text-primary' : 'text-muted-foreground'">
-                {{ enableOnlineTranslation ? $t('settings.resourceNaming.toggleEnabledLabel', '自动重命名已开启') : $t('settings.resourceNaming.toggleDisabledLabel', '已停用') }}
-              </span>
-              <label class="relative inline-flex items-center cursor-pointer" :title="$t('settings.resourceNaming.toggleTitle', '开启或关闭自动重命名与中文译名功能')">
-                <span class="sr-only">{{ $t('settings.resourceNaming.toggleTitle', '开启或关闭自动重命名与中文译名功能') }}</span>
-                <input type="checkbox" v-model="enableOnlineTranslation" @change="saveLauncherSettings" class="sr-only peer">
-                <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
-              </label>
-            </div>
-          </div>
-        </div>
-
-        <!-- Auto-rename Feature Banner -->
-        <div
-          class="rounded-md px-3.5 py-2.5 text-xs flex items-start gap-2.5 transition-colors border"
-          :class="enableOnlineTranslation 
-            ? 'bg-primary/5 border-primary/20 text-foreground' 
-            : 'bg-muted/40 border-muted text-muted-foreground'"
-        >
-          <Sparkles v-if="enableOnlineTranslation" class="w-4 h-4 mt-0.5 shrink-0 text-primary" />
-          <Info v-else class="w-4 h-4 mt-0.5 shrink-0 text-muted-foreground" />
-          <div class="leading-relaxed">
-            <span v-if="enableOnlineTranslation">
-              <strong class="font-semibold text-primary mr-1">{{ $t('settings.resourceNaming.autoRenameActiveTitle', '自动重命名已开启：') }}</strong>
-              {{ $t('settings.resourceNaming.autoRenameTipEnabled', '新安装的模组、资源包、光影包、数据包及整合包中的对应资源落盘时，将自动按规则规范重命名（包含中文译名），并在实例内展示译名。') }}
-            </span>
-            <span v-else>
-              <strong class="font-semibold mr-1">{{ $t('settings.resourceNaming.autoRenameInactiveTitle', '自动重命名已关闭：') }}</strong>
-              {{ $t('settings.resourceNaming.autoRenameTipDisabled', '新安装资源及整合包将保留原始英文文件名；实例管理中的“整理文件名”批量修改等功能也将一并禁用。') }}
-            </span>
-          </div>
-        </div>
-
-        <template v-if="enableOnlineTranslation">
-        <!-- Filename Format Mode -->
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
-          <div class="space-y-1.5">
-            <span class="text-xs font-medium text-muted-foreground block">
-              {{ $t('settings.resourceNaming.formatModeLabel', '文件名重命名规则') }}
-            </span>
-            <DSelect
-              v-model="filenameMode"
-              :options="filenameModeOptions"
-              @update:model-value="saveLauncherSettings"
-            />
-          </div>
-
-          <div v-if="filenameMode === 'preset'" class="space-y-1.5">
-            <span class="text-xs font-medium text-muted-foreground block">
-              {{ $t('settings.resourceNaming.presetLabel', '预设文件名格式') }}
-            </span>
-            <DSelect
-              v-model="filenamePreset"
-              :options="filenamePresetOptions"
-              @update:model-value="saveLauncherSettings"
-            />
-          </div>
-
-          <div v-else-if="filenameMode === 'auto'" class="space-y-1.5">
-            <span class="text-xs font-medium text-muted-foreground block">
-              {{ $t('settings.resourceNaming.autoEffectiveLabel', '当前自动生效规则') }}
-            </span>
-            <div class="h-10 px-3 rounded-md border border-neutral-200 dark:border-zinc-800 bg-neutral-50/70 dark:bg-zinc-900/70 flex items-center text-xs font-mono text-foreground">
-              {{ effectivePreviewTemplate() }}
-            </div>
-          </div>
-        </div>
-
-        <!-- Custom Template Editor + Placeholder Chips -->
-        <div v-if="filenameMode === 'custom'" class="space-y-2.5">
-          <div class="space-y-1">
-            <label for="settings-custom-template" class="text-xs font-medium text-muted-foreground block">
-              {{ $t('settings.resourceNaming.customTemplateLabel', '自定义占位符模板') }}
-            </label>
-            <DInput
-              id="settings-custom-template"
-              v-model="customTemplate"
-              @change="saveLauncherSettings"
-              placeholder="[{zh}] {stem}{ext}"
-              class="font-mono text-xs"
-            />
-          </div>
-          <div class="flex flex-wrap gap-1.5">
-            <DButton
-              v-for="item in PLACEHOLDER_TOKENS"
-              :key="item.token"
-              variant="outline"
-              size="sm"
-              class="h-6 px-2 text-[11px] font-mono"
-              @click="appendPlaceholderToken(item.token)"
-            >
-              {{ item.token }} · {{ $t(item.labelKey) }}
-            </DButton>
-          </div>
-        </div>
-
-        <!-- Live Preview Box -->
-        <div class="rounded-md bg-neutral-100/80 dark:bg-zinc-800/60 border border-neutral-200/80 dark:border-zinc-700/60 p-3 space-y-1 text-xs">
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-muted-foreground">{{ $t('settings.resourceNaming.previewWithZh', '有译名时预览:') }}</span>
-            <span class="font-mono font-medium text-foreground break-all">{{ templatePreview.rendered }}</span>
-          </div>
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-muted-foreground">{{ $t('settings.resourceNaming.previewFallback', '无译名时回退:') }}</span>
-            <span class="font-mono text-muted-foreground break-all">{{ templatePreview.fallbackRendered }}</span>
-          </div>
-          <div v-if="templatePreview.warnings.length > 0" class="text-[11px] text-amber-600 dark:text-amber-400 pt-1">
-            {{ templatePreview.warnings.map(w => $t(`settings.resourceNaming.warn.${w}`)).join(' · ') }}
-          </div>
-        </div>
-
-        <!-- Management Display Style & Scope -->
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <div class="space-y-1.5">
-            <span class="text-xs font-medium text-muted-foreground block">
-              {{ $t('settings.resourceNaming.displayStyleLabel', '资源管理显示样式') }}
-            </span>
-            <DSelect
-              v-model="managementDisplayStyle"
-              :options="managementDisplayOptions"
-              @update:model-value="saveLauncherSettings"
-            />
-          </div>
-
-          <div class="space-y-1.5">
-            <span class="text-xs font-medium text-muted-foreground block">
-              {{ $t('settings.resourceNaming.targetsLabel', '自动重命名适用资源类型') }}
-            </span>
-            <DMultiSelect
-              v-model="renameTargets"
-              :options="renameTargetOptions"
-              @update:model-value="saveLauncherSettings"
-            />
-          </div>
-        </div>
-        </template>
-      </div>
-
-      <!-- Download Source Settings -->
-      <div class="relative z-20 rounded-lg border border-white/20 bg-white/60 p-4 dark:bg-zinc-900/60 backdrop-blur-md flex items-center justify-between shadow-sm">
-        <div class="flex items-center gap-2.5">
-          <Download :size="18" class="text-primary shrink-0" />
-          <h2 class="text-base font-semibold flex items-center gap-1.5 text-foreground">
-            {{ $t('settings.general.downloadSourceTitle') }}
-            <DTooltip :content="$t('settings.general.downloadSourceDesc')">
-              <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
-                <CircleHelp :size="15" />
-              </span>
-            </DTooltip>
-          </h2>
-        </div>
-        <DSelect 
-          v-model="downloadSource"
-          :options="downloadSourceOptions"
-          @update:model-value="saveLauncherSettings"
-          class="min-w-[140px]"
-        />
-      </div>
-
-      <!-- Concurrent Downloads Settings -->
-      <div class="relative z-10 rounded-lg border border-white/20 bg-white/60 p-4 dark:bg-zinc-900/60 backdrop-blur-md shadow-sm">
-        <div class="flex items-center justify-between mb-3">
-          <div class="flex items-center gap-2.5">
-            <Download :size="18" class="text-primary shrink-0" />
-            <h2 class="text-base font-semibold flex items-center gap-1.5 text-foreground">
-              {{ $t('settings.general.concurrentDownloadsTitle') }}
-              <DTooltip :content="$t('settings.general.concurrentDownloadsDesc')">
-                <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
-                  <CircleHelp :size="15" />
-                </span>
-              </DTooltip>
-            </h2>
-          </div>
-          <span class="text-sm font-mono text-primary font-semibold">{{ maxConcurrentDownloads }}</span>
-        </div>
-        <div class="space-y-1.5">
-          <input
-            v-model.number="maxConcurrentDownloads"
-            @change="saveLauncherSettings"
-            type="range"
-            min="1"
-            max="128"
-            step="1"
-            class="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer dark:bg-zinc-800 accent-primary"
-          />
-          <div class="flex justify-between text-xs text-muted-foreground">
-            <span>1</span>
-            <span>128</span>
-          </div>
-        </div>
+          {{
+            $t('settings.general.lastCacheCleaned', {
+              size: formatBytes(lastGcReport.freedBytes, 2),
+              pools: lastGcReport.removedPoolObjects + lastGcReport.removedTmpFiles,
+              modCache: lastGcReport.removedModCacheEntries + lastGcReport.removedModIcons,
+              versions: lastGcReport.removedVersionCaches,
+              shared: lastGcReport.removedAssets + lastGcReport.removedLibraries,
+            })
+          }}
+        </p>
       </div>
 
       <!-- Telemetry Settings -->
-      <div class="relative z-5 rounded-lg border border-white/20 bg-white/60 p-4 dark:bg-zinc-900/60 backdrop-blur-md flex items-center justify-between shadow-sm">
+      <div class="relative z-15 rounded-lg border border-white/20 bg-white/60 p-4 dark:bg-zinc-900/60 backdrop-blur-md flex items-center justify-between shadow-sm">
         <div class="flex items-center gap-2.5">
           <Shield :size="18" class="text-primary shrink-0" />
           <h2 class="text-base font-semibold flex items-center gap-1.5 text-foreground">
@@ -1628,32 +1350,165 @@ watch(selectedLogFile, (name) => {
         </label>
       </div>
 
-      <!-- Global Memory Settings -->
-      <div class="relative z-0 rounded-lg border border-white/20 bg-white/60 p-4 dark:bg-zinc-900/60 backdrop-blur-md shadow-sm">
-        <div class="flex items-center justify-between mb-3">
-          <h2 class="text-base font-semibold flex items-center gap-1.5 text-foreground">
-            {{ $t('settings.general.memoryTitle') }}
-            <DTooltip :content="$t('settings.general.recommended', { recommended: systemMemory.recommendedMaxMb })">
-              <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
-                <CircleHelp :size="15" />
-              </span>
-            </DTooltip>
-          </h2>
-          <span class="text-sm font-mono text-primary font-semibold">{{ defaultMaxMemory }} MB</span>
-        </div>
-        <div class="space-y-1.5">
-          <input
-            v-model.number="defaultMaxMemory"
-            type="range"
-            min="512"
-            :max="systemMemory.totalMb"
-            step="512"
-            class="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer dark:bg-zinc-800 accent-primary"
-            @change="saveLauncherSettings"
+      <!-- Collapsible Advanced Settings -->
+      <div
+        data-testid="settings-advanced-card"
+        class="relative z-10 rounded-lg border border-white/20 bg-white/60 dark:bg-zinc-900/60 backdrop-blur-md shadow-sm"
+      >
+        <button
+          type="button"
+          data-testid="settings-advanced-toggle"
+          class="w-full p-4 flex items-center justify-between text-left hover:bg-black/5 dark:hover:bg-white/5 transition-colors rounded-lg"
+          @click="showAdvancedSettings = !showAdvancedSettings"
+        >
+          <div class="flex items-center gap-2.5">
+            <Settings :size="18" class="text-primary shrink-0" />
+            <div>
+              <h2 class="text-base font-semibold text-foreground">{{ $t('settings.general.advancedTitle') }}</h2>
+              <p class="text-xs text-muted-foreground mt-0.5">{{ $t('settings.general.advancedDesc') }}</p>
+            </div>
+          </div>
+          <ChevronDown
+            :size="18"
+            class="text-muted-foreground transition-transform duration-200 shrink-0"
+            :class="{ 'rotate-180': showAdvancedSettings }"
           />
-          <div class="flex justify-between text-xs text-muted-foreground">
-            <span>512 MB</span>
-            <span>{{ $t('settings.general.system') }}: {{ systemMemory.totalMb }} MB</span>
+        </button>
+
+        <div
+          v-if="showAdvancedSettings"
+          data-testid="settings-advanced-content"
+          class="px-4 pb-4 pt-3 border-t border-black/5 dark:border-white/5 space-y-4"
+        >
+          <!-- Concurrent Downloads -->
+          <div class="space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-sm font-medium flex items-center gap-1.5 text-foreground">
+                {{ $t('settings.general.concurrentDownloadsTitle') }}
+                <DTooltip :content="$t('settings.general.concurrentDownloadsDesc')">
+                  <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
+                    <CircleHelp :size="14" />
+                  </span>
+                </DTooltip>
+              </span>
+              <span class="text-sm font-mono text-primary font-semibold">{{ maxConcurrentDownloads }}</span>
+            </div>
+            <input
+              v-model.number="maxConcurrentDownloads"
+              @change="saveLauncherSettings"
+              type="range"
+              min="1"
+              max="128"
+              step="1"
+              class="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer dark:bg-zinc-800 accent-primary"
+            />
+            <div class="flex justify-between text-xs text-muted-foreground">
+              <span>1</span>
+              <span>128</span>
+            </div>
+          </div>
+
+          <!-- Smart JVM Tuning -->
+          <div class="flex items-center justify-between pt-3 border-t border-black/5 dark:border-white/5">
+            <span class="text-sm font-medium flex items-center gap-1.5 text-foreground">
+              <Gauge :size="16" class="text-primary shrink-0" />
+              {{ $t('settings.general.jvmTunerTitle') }}
+              <DTooltip :content="$t('settings.general.jvmTunerDesc')">
+                <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
+                  <CircleHelp :size="14" />
+                </span>
+              </DTooltip>
+            </span>
+            <label class="relative inline-flex items-center cursor-pointer">
+              <span class="sr-only">{{ $t('settings.general.jvmTunerTitle') }}</span>
+              <input type="checkbox" v-model="enableJvmTuner" @change="saveLauncherSettings" class="sr-only peer">
+              <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
+            </label>
+          </div>
+
+          <!-- Instance Inheritance -->
+          <div class="flex items-center justify-between pt-3 border-t border-black/5 dark:border-white/5">
+            <span class="text-sm font-medium flex items-center gap-1.5 text-foreground">
+              <Package :size="16" class="text-primary shrink-0" />
+              {{ $t('settings.general.inheritanceTitle') }}
+              <DTooltip :content="$t('settings.general.inheritanceDesc')">
+                <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
+                  <CircleHelp :size="14" />
+                </span>
+              </DTooltip>
+            </span>
+            <label class="relative inline-flex items-center cursor-pointer">
+              <span class="sr-only">{{ $t('settings.general.inheritanceTitle') }}</span>
+              <input
+                data-testid="settings-instance-inheritance-toggle"
+                type="checkbox"
+                v-model="enableInstanceInheritance"
+                @change="saveLauncherSettings"
+                class="sr-only peer"
+              >
+              <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
+            </label>
+          </div>
+
+          <!-- Cache Auto-Clean Details -->
+          <div v-if="enableGlobalModCache" class="space-y-3 pt-3 border-t border-black/5 dark:border-white/5">
+            <div class="flex items-center justify-between gap-4">
+              <span class="text-sm font-medium flex items-center gap-1.5 text-foreground">
+                {{ $t('settings.general.autoCleanCacheTitle') }}
+                <DTooltip :content="$t('settings.general.autoCleanCacheDesc')">
+                  <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
+                    <CircleHelp :size="14" />
+                  </span>
+                </DTooltip>
+              </span>
+              <label class="relative inline-flex items-center cursor-pointer shrink-0">
+                <span class="sr-only">{{ $t('settings.general.autoCleanCacheTitle') }}</span>
+                <input type="checkbox" v-model="autoCleanCache" @change="saveLauncherSettings" class="sr-only peer">
+                <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
+              </label>
+            </div>
+
+            <div class="flex items-center justify-between gap-4">
+              <span class="text-sm font-medium text-foreground">
+                {{ $t('settings.general.cacheRetentionPolicyTitle') }}
+              </span>
+              <DSelect
+                v-model="cacheRetentionPolicy"
+                :options="cacheRetentionOptions"
+                :disabled="!autoCleanCache"
+                @update:model-value="saveLauncherSettings"
+                class="min-w-[240px]"
+              />
+            </div>
+
+            <div class="flex items-center justify-between gap-4">
+              <span class="text-sm font-medium flex items-center gap-1.5 text-foreground">
+                {{ $t('settings.general.autoCleanSharedAssetsTitle') }}
+                <DTooltip :content="$t('settings.general.autoCleanSharedAssetsDesc')">
+                  <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
+                    <CircleHelp :size="14" />
+                  </span>
+                </DTooltip>
+              </span>
+              <label class="relative inline-flex items-center cursor-pointer shrink-0">
+                <span class="sr-only">{{ $t('settings.general.autoCleanSharedAssetsTitle') }}</span>
+                <input type="checkbox" v-model="autoCleanSharedAssets" @change="saveLauncherSettings" class="sr-only peer">
+                <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
+              </label>
+            </div>
+          </div>
+
+          <!-- Management Display Style -->
+          <div v-if="enableOnlineTranslation" class="flex items-center justify-between gap-4 pt-3 border-t border-black/5 dark:border-white/5">
+            <span class="text-sm font-medium text-foreground">
+              {{ $t('settings.resourceNaming.displayStyleLabel') }}
+            </span>
+            <DSelect
+              v-model="managementDisplayStyle"
+              :options="managementDisplayOptions"
+              @update:model-value="saveLauncherSettings"
+              class="min-w-[240px]"
+            />
           </div>
         </div>
       </div>
@@ -1807,81 +1662,22 @@ watch(selectedLogFile, (name) => {
       </div>
     </div>
 
-    <!-- Authlib Management Tab -->
-    <div v-if="activeTab === 'authlib'" class="space-y-6">
-      <div class="rounded-lg border border-white/20 bg-white/60 p-5 dark:bg-zinc-900/60 backdrop-blur-md shadow-sm">
-        <h2 class="text-lg font-semibold mb-4">{{ $t('settings.authlib.title') }}</h2>
-        
-        <!-- Add Server -->
-        <div class="mb-6 space-y-1">
-          <label for="settings-add-authlib-url" class="block text-sm font-medium">{{ $t('settings.authlib.addServer') }}</label>
-          <div class="flex gap-2">
-            <DInput
-              id="settings-add-authlib-url"
-              v-model="newAuthlibUrl"
-              :placeholder="$t('settings.authlib.addServerPlaceholder')"
-              class="flex-1"
-              @keyup.enter="addAuthlibServer"
-            />
-            <button
-              class="flex items-center gap-1.5 rounded-lg bg-primary px-4 py-1.5 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
-              :disabled="isAddingAuthlibServer || !newAuthlibUrl.trim()"
-              @click="addAuthlibServer"
-            >
-              <Loader2 v-if="isAddingAuthlibServer" :size="14" class="animate-spin" />
-              <Plus v-else :size="14" />
-              {{ $t('settings.authlib.addBtn') }}
-            </button>
-          </div>
-        </div>
-
-        <!-- Servers List -->
-        <div class="space-y-2">
-          <p class="text-sm font-medium">{{ $t('settings.authlib.addedServers') }} ({{ authlibServers.length }})</p>
-          <div v-if="isFetchingAuthlibServers" class="py-4 flex justify-center">
-            <Loader2 class="animate-spin text-muted-foreground" :size="24" />
-          </div>
-          <div v-else-if="authlibServers.length === 0" class="text-sm text-muted-foreground py-2">
-            {{ $t('settings.authlib.noServers') }}
-          </div>
-          <div
-            v-else
-            v-for="server in authlibServers"
-            :key="server.url"
-            class="flex items-center justify-between p-3 border rounded-lg bg-muted/20"
-          >
-            <div class="min-w-0">
-              <p class="text-sm font-medium">{{ server.name }}</p>
-              <p class="text-xs text-muted-foreground truncate mt-0.5" :title="server.url">{{ server.url }}</p>
-            </div>
-            <button
-              class="p-1.5 text-muted-foreground hover:text-red-500 hover:bg-red-50 rounded-md transition-colors dark:hover:bg-red-950 shrink-0 ml-2"
-              @click="removeAuthlibServer(server.url)"
-              title="Remove Server"
-            >
-              <Trash2 :size="16" />
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-
     <!-- AI Settings Tab -->
     <div v-if="activeTab === 'ai'" class="space-y-6">
       <div class="rounded-lg border border-white/20 bg-white/60 p-5 dark:bg-zinc-900/60 backdrop-blur-md shadow-sm">
         <h2 class="text-lg font-semibold mb-4">{{ $t('settings.ai.title') }}</h2>
         
         <div class="space-y-4">
-          <div>
+          <div v-if="enableEmbeddedLlm" data-testid="ai-provider-selector">
             <span class="block text-sm font-medium">{{ $t('settings.ai.provider') }}</span>
             <DSelect
               v-model="aiProviderType"
-              :options="[{ label: $t('settings.ai.embedded'), value: 'embeddedLlm' }, { label: $t('settings.ai.remote'), value: 'remoteApi' }]"
+              :options="[{ label: $t('settings.ai.remote'), value: 'remoteApi' }, { label: $t('settings.ai.embedded'), value: 'embeddedLlm' }]"
               @update:model-value="saveLauncherSettings"
             />
           </div>
 
-          <template v-if="aiProviderType === 'embeddedLlm'">
+          <template v-if="enableEmbeddedLlm && aiProviderType === 'embeddedLlm'">
             <div class="p-4 bg-muted/30 rounded-lg space-y-4">
               <div class="flex items-center justify-between mb-2">
                 <span class="text-sm font-medium">{{ $t('settings.ai.activeModel') }}</span>
@@ -2006,7 +1802,7 @@ watch(selectedLogFile, (name) => {
             </div>
           </template>
 
-          <template v-if="aiProviderType === 'remoteApi'">
+          <template v-if="!enableEmbeddedLlm || aiProviderType === 'remoteApi'">
             <div class="space-y-4 p-4 bg-muted/30 rounded-lg">
               <div>
                 <label for="settings-ai-base-url" class="block text-sm font-medium">Base URL</label>
@@ -2039,7 +1835,218 @@ watch(selectedLogFile, (name) => {
                 />
               </div>
             </div>
+
+            <div
+              v-if="!enableEmbeddedLlm"
+              class="flex items-center justify-between gap-3 rounded-lg border border-dashed border-neutral-300 dark:border-zinc-700 px-3.5 py-2.5 text-xs text-muted-foreground"
+            >
+              <span>{{ $t('settings.ai.embeddedHint') }}</span>
+              <DButton variant="ghost" size="sm" @click="activeTab = 'experimental'">
+                <FlaskConical class="w-3.5 h-3.5 mr-1.5" />
+                {{ $t('settings.tabs.experimental') }}
+              </DButton>
+            </div>
           </template>
+        </div>
+      </div>
+    </div>
+
+    <!-- Experimental Features Tab -->
+    <div v-if="activeTab === 'experimental'" class="space-y-4">
+      <div class="rounded-lg border border-amber-300/70 dark:border-amber-700/50 bg-amber-50/70 dark:bg-amber-950/20 p-4 flex items-start gap-3 text-sm">
+        <AlertTriangle class="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+        <div>
+          <p class="font-semibold text-amber-900 dark:text-amber-200">{{ $t('settings.experimental.bannerTitle') }}</p>
+          <p class="text-xs text-amber-800/80 dark:text-amber-300/80 mt-0.5 leading-relaxed">{{ $t('settings.experimental.bannerDesc') }}</p>
+        </div>
+      </div>
+
+      <!-- 1. Embedded LLM -->
+      <div
+        data-testid="exp-embedded-llm-card"
+        class="rounded-lg border border-white/20 bg-white/60 p-4 dark:bg-zinc-900/60 backdrop-blur-md shadow-sm space-y-3"
+      >
+        <div class="flex items-center justify-between gap-4">
+          <div class="flex items-start gap-2.5">
+            <Bot :size="18" class="text-primary shrink-0 mt-0.5" />
+            <div>
+              <h2 class="text-base font-semibold text-foreground">{{ $t('settings.experimental.embeddedLlmTitle') }}</h2>
+              <p class="text-xs text-muted-foreground mt-0.5">{{ $t('settings.experimental.embeddedLlmDesc') }}</p>
+            </div>
+          </div>
+          <label class="relative inline-flex items-center cursor-pointer shrink-0">
+            <span class="sr-only">{{ $t('settings.experimental.embeddedLlmTitle') }}</span>
+            <input
+              data-testid="exp-embedded-llm-toggle"
+              type="checkbox"
+              v-model="enableEmbeddedLlm"
+              @change="handleEmbeddedLlmToggle"
+              class="sr-only peer"
+            >
+            <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
+          </label>
+        </div>
+        <div v-if="enableEmbeddedLlm" class="pt-2 border-t border-black/5 dark:border-white/5 flex justify-end">
+          <DButton variant="outline" size="sm" @click="goToEmbeddedAiConfig">
+            <Bot class="w-3.5 h-3.5 mr-1.5" />
+            {{ $t('settings.experimental.goToAiLocal') }}
+          </DButton>
+        </div>
+      </div>
+
+      <!-- 2. Auto-Rename Resources & Templates -->
+      <div
+        data-testid="exp-auto-rename-card"
+        class="rounded-lg border border-white/20 bg-white/60 p-4 dark:bg-zinc-900/60 backdrop-blur-md shadow-sm space-y-4"
+      >
+        <div class="flex items-center justify-between gap-4">
+          <div class="flex items-start gap-2.5">
+            <Sparkles :size="18" class="text-primary shrink-0 mt-0.5" />
+            <div>
+              <h2 class="text-base font-semibold text-foreground">{{ $t('settings.experimental.autoRenameTitle') }}</h2>
+              <p class="text-xs text-muted-foreground mt-0.5">{{ $t('settings.experimental.autoRenameDesc') }}</p>
+            </div>
+          </div>
+          <label class="relative inline-flex items-center cursor-pointer shrink-0">
+            <span class="sr-only">{{ $t('settings.experimental.autoRenameTitle') }}</span>
+            <input
+              data-testid="exp-auto-rename-toggle"
+              type="checkbox"
+              v-model="enableAutoRenameResources"
+              @change="saveLauncherSettings"
+              class="sr-only peer"
+            >
+            <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
+          </label>
+        </div>
+
+        <div
+          v-if="enableAutoRenameResources"
+          data-testid="exp-auto-rename-config"
+          class="pt-3 border-t border-black/5 dark:border-white/5 space-y-4"
+        >
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div class="space-y-1.5">
+              <span class="text-xs font-medium text-muted-foreground block">
+                {{ $t('settings.resourceNaming.formatModeLabel') }}
+              </span>
+              <DSelect
+                v-model="filenameMode"
+                :options="filenameModeOptions"
+                @update:model-value="saveLauncherSettings"
+              />
+            </div>
+
+            <div v-if="filenameMode === 'preset'" class="space-y-1.5">
+              <span class="text-xs font-medium text-muted-foreground block">
+                {{ $t('settings.resourceNaming.presetLabel') }}
+              </span>
+              <DSelect
+                v-model="filenamePreset"
+                :options="filenamePresetOptions"
+                @update:model-value="saveLauncherSettings"
+              />
+            </div>
+
+            <div v-else-if="filenameMode === 'auto'" class="space-y-1.5">
+              <span class="text-xs font-medium text-muted-foreground block">
+                {{ $t('settings.resourceNaming.autoEffectiveLabel') }}
+              </span>
+              <div class="h-10 px-3 rounded-md border border-neutral-200 dark:border-zinc-800 bg-neutral-50/70 dark:bg-zinc-900/70 flex items-center text-xs font-mono text-foreground">
+                {{ effectivePreviewTemplate() }}
+              </div>
+            </div>
+          </div>
+
+          <div v-if="filenameMode === 'custom'" class="space-y-2.5">
+            <div class="space-y-1">
+              <label for="settings-custom-template" class="text-xs font-medium text-muted-foreground block">
+                {{ $t('settings.resourceNaming.customTemplateLabel') }}
+              </label>
+              <DInput
+                id="settings-custom-template"
+                v-model="customTemplate"
+                @change="saveLauncherSettings"
+                placeholder="[{zh}] {stem}{ext}"
+                class="font-mono text-xs"
+              />
+            </div>
+            <div class="flex flex-wrap gap-1.5">
+              <DButton
+                v-for="item in PLACEHOLDER_TOKENS"
+                :key="item.token"
+                variant="outline"
+                size="sm"
+                class="h-6 px-2 text-[11px] font-mono"
+                @click="appendPlaceholderToken(item.token)"
+              >
+                {{ item.token }} · {{ $t(item.labelKey) }}
+              </DButton>
+            </div>
+          </div>
+
+          <div class="rounded-md bg-neutral-100/80 dark:bg-zinc-800/60 border border-neutral-200/80 dark:border-zinc-700/60 p-3 space-y-1 text-xs">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-muted-foreground">{{ $t('settings.resourceNaming.previewWithZh') }}</span>
+              <span class="font-mono font-medium text-foreground break-all">{{ templatePreview.rendered }}</span>
+            </div>
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-muted-foreground">{{ $t('settings.resourceNaming.previewFallback') }}</span>
+              <span class="font-mono text-muted-foreground break-all">{{ templatePreview.fallbackRendered }}</span>
+            </div>
+            <div v-if="templatePreview.warnings.length > 0" class="text-[11px] text-amber-600 dark:text-amber-400 pt-1">
+              {{ templatePreview.warnings.map(w => $t(`settings.resourceNaming.warn.${w}`)).join(' · ') }}
+            </div>
+          </div>
+
+          <div class="space-y-1.5">
+            <span class="text-xs font-medium text-muted-foreground block">
+              {{ $t('settings.resourceNaming.targetsLabel') }}
+            </span>
+            <DMultiSelect
+              v-model="renameTargets"
+              :options="renameTargetOptions"
+              @update:model-value="saveLauncherSettings"
+            />
+          </div>
+        </div>
+      </div>
+
+      <!-- 3. Global Game Settings Sync -->
+      <div
+        data-testid="exp-global-game-settings-card"
+        class="rounded-lg border border-white/20 bg-white/60 p-4 dark:bg-zinc-900/60 backdrop-blur-md shadow-sm space-y-3"
+      >
+        <div class="flex items-center justify-between gap-4">
+          <div class="flex items-start gap-2.5">
+            <Settings class="w-[18px] h-[18px] text-primary shrink-0 mt-0.5" />
+            <div>
+              <h2 class="text-base font-semibold text-foreground">{{ $t('settings.general.globalGameSettingsTitle') }}</h2>
+              <p class="text-xs text-muted-foreground mt-0.5">{{ $t('settings.general.globalGameSettingsDesc') }}</p>
+            </div>
+          </div>
+          <label class="relative inline-flex items-center cursor-pointer shrink-0">
+            <span class="sr-only">{{ $t('settings.general.globalGameSettingsTitle') }}</span>
+            <input
+              data-testid="exp-global-game-settings-toggle"
+              type="checkbox"
+              v-model="enableGlobalGameSettings"
+              @change="saveLauncherSettings"
+              class="sr-only peer"
+            >
+            <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
+          </label>
+        </div>
+        <div v-if="enableGlobalGameSettings" class="pt-2 border-t border-black/5 dark:border-white/5 flex justify-end">
+          <DButton
+            data-testid="exp-edit-global-game-settings-btn"
+            variant="outline"
+            size="sm"
+            @click="openGlobalGameSettings"
+          >
+            <Edit class="w-4 h-4 mr-1.5" />
+            {{ $t('settings.general.editGlobalGameSettings') }}
+          </DButton>
         </div>
       </div>
     </div>

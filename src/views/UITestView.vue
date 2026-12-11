@@ -17,8 +17,8 @@ const sidebarTabValue = ref('tab1');
 
 // Data
 const toggleOptions = [
-  { label: '在线搜索', value: 'online' },
-  { label: '本地上传', value: 'local' }
+  { label: 'Online Search', value: 'online' },
+  { label: 'Local Upload', value: 'local' }
 ];
 
 const sidebarTabs = [

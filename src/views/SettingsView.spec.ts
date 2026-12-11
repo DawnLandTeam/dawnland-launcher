@@ -403,3 +403,119 @@ describe('SettingsView - Update Channel in About Tab', () => {
     expect(alertMock).not.toHaveBeenCalled();
   });
 });
+
+describe('SettingsView - Feature Governance & Experimental Gating', () => {
+  const wrappers: VueWrapper[] = [];
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(getVersion).mockResolvedValue('1.0.0');
+    localStorage.clear();
+    i18n.global.locale.value = 'zh-CN';
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === 'preview_resource_template') {
+        return { rendered: 'preview.jar', fallbackRendered: 'preview.jar', warnings: [] };
+      }
+      if (cmd === 'get_translation_db_stats') {
+        return { totalEntries: 100, snapshotVersion: 'v1' };
+      }
+      return undefined;
+    });
+  });
+
+  afterEach(() => {
+    while (wrappers.length > 0) {
+      wrappers.pop()?.unmount();
+    }
+    document.body.innerHTML = '';
+  });
+
+  function mountSettings() {
+    const wrapper = mount(SettingsView, {
+      global: {
+        plugins: [i18n],
+      },
+    });
+    wrappers.push(wrapper);
+    return wrapper;
+  }
+
+  it('renders 7 sidebar tabs including experimental and keeps advanced toggles collapsed by default', async () => {
+    const wrapper = mountSettings();
+    await flushPromises();
+
+    const tabs = wrapper.findAll('[role="tab"]').map((tab) => tab.text().trim());
+    expect(tabs).toHaveLength(7);
+    expect(tabs.some((text) => text.includes('实验性功能'))).toBe(true);
+    expect(tabs.some((text) => text.includes('外置登录'))).toBe(false);
+
+    // General tab does not expose instance inheritance or global game settings
+    expect(wrapper.text()).not.toContain('实例隔离继承模式');
+    expect(wrapper.text()).not.toContain('全局游戏设置');
+  });
+
+  it('collapses advanced settings in General tab by default and expands on click', async () => {
+    const wrapper = mountSettings();
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="settings-advanced-content"]').exists()).toBe(false);
+
+    await wrapper.find('[data-testid="settings-advanced-toggle"]').trigger('click');
+    await flushPromises();
+
+    const advancedContent = wrapper.find('[data-testid="settings-advanced-content"]');
+    expect(advancedContent.exists()).toBe(true);
+    expect(advancedContent.text()).toContain('最大并发下载数');
+    expect(advancedContent.text()).toContain('JVM 智能调优');
+    expect(advancedContent.text()).toContain('实例隔离继承模式');
+    expect(advancedContent.text()).toContain('自动清理无引用缓存');
+
+    await wrapper.find('[data-testid="settings-instance-inheritance-toggle"]').setValue(true);
+    await flushPromises();
+
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith(
+      'save_launcher_settings',
+      expect.objectContaining({
+        settings: expect.objectContaining({
+          enableInstanceInheritance: true,
+        }),
+      }),
+    );
+  });
+
+  it('gates embedded LLM behind Experimental switch and expands inline experimental configs when toggled', async () => {
+    const wrapper = mountSettings();
+    await flushPromises();
+
+    // 1. AI tab hides provider selector and embedded LLM by default
+    const aiTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('AI'));
+    expect(aiTab).toBeDefined();
+    await aiTab!.trigger('click');
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="ai-provider-selector"]').exists()).toBe(false);
+    expect(wrapper.text()).toContain('实验性功能');
+
+    // 2. Experimental tab keeps inline configs hidden until toggled on
+    const expTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('实验性功能'));
+    expect(expTab).toBeDefined();
+    await expTab!.trigger('click');
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="exp-auto-rename-config"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="exp-edit-global-game-settings-btn"]').exists()).toBe(false);
+
+    await wrapper.find('[data-testid="exp-auto-rename-toggle"]').setValue(true);
+    await wrapper.find('[data-testid="exp-global-game-settings-toggle"]').setValue(true);
+    await wrapper.find('[data-testid="exp-embedded-llm-toggle"]').setValue(true);
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="exp-auto-rename-config"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="exp-edit-global-game-settings-btn"]').exists()).toBe(true);
+
+    // 3. AI tab now unlocks the provider selector
+    await aiTab!.trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="ai-provider-selector"]').exists()).toBe(true);
+  });
+});
