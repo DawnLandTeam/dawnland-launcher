@@ -1,17 +1,19 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from "vue";
-import { Zap } from "@lucide/vue";
-import { listen } from "@tauri-apps/api/event";
+import { Zap, Bot, Loader2, Settings } from "@lucide/vue";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useI18n } from "vue-i18n";
 import { useRouter } from "vue-router";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
+import DButton from "../ui/DButton.vue";
 import { useTaskStore } from "../../composables/useTaskStore";
 import { toast } from "../../composables/useToast";
 import { sanitizeOptions } from "../../utils/sanitize";
 import { createLogger } from "../../utils/logger";
+import type { LauncherSettings } from "../../types/resourceNaming";
 
 const logger = createLogger("AiAnalysisPanel");
 
@@ -32,10 +34,38 @@ const aiAnalysisResult = ref<string | null>(null);
 const aiError = ref<string | null>(null);
 const streamingText = ref<string>('');
 const analysisPhase = ref<'idle' | 'streaming' | 'done' | 'error'>('idle');
+const isEmbeddedLlmEnabled = ref(false);
+const isRemoteUnconfigured = ref(false);
 
-let unlistenChunk: any;
-let unlistenStreamError: any;
+let unlistenChunk: UnlistenFn | null = null;
+let unlistenStreamError: UnlistenFn | null = null;
 const streamErrorOccurred = ref(false);
+
+async function refreshAiConfigState(): Promise<void> {
+  try {
+    const settings = await invoke<LauncherSettings | undefined>('load_launcher_settings');
+    if (!settings) return;
+    const embeddedFlag = Boolean(settings.experimental?.enableEmbeddedLlm);
+    isEmbeddedLlmEnabled.value = embeddedFlag;
+    const effectiveProvider =
+      settings.aiConfig?.providerType === 'embeddedLlm' && embeddedFlag
+        ? 'embeddedLlm'
+        : 'remoteApi';
+    if (effectiveProvider === 'remoteApi') {
+      const url = settings.aiConfig?.remoteBaseUrl?.trim() ?? '';
+      const key = settings.aiConfig?.remoteApiKey?.trim() ?? '';
+      isRemoteUnconfigured.value = !url && !key;
+    } else {
+      isRemoteUnconfigured.value = false;
+    }
+  } catch (err) {
+    logger.warn('Failed to inspect AI settings:', err);
+  }
+}
+
+function goToAiSettings() {
+  void router.push({ path: '/settings', query: { tab: 'ai' } });
+}
 
 interface AiResponse {
   cause: string;
@@ -181,7 +211,13 @@ async function analyzeWithAi() {
   });
 
   try {
-    
+    await refreshAiConfigState();
+    if (isRemoteUnconfigured.value) {
+      isAnalyzing.value = false;
+      analysisPhase.value = 'idle';
+      return;
+    }
+
     // The command streams progress via events and returns the full text on completion.
     const result = await invoke<string>("analyze_crash", {
       crashLog: props.logContext,
@@ -198,14 +234,21 @@ async function analyzeWithAi() {
         });
       }
     }
-  } catch (err: any) {
+  } catch (err: unknown) {
     logger.error("AI Analysis failed:", err);
     // Only set error if the stream-error listener hasn't already handled it.
     if (!streamErrorOccurred.value) {
-      aiError.value = typeof err === 'object' && err !== null && 'message' in err
-        ? err.message
-        : String(err);
-      analysisPhase.value = 'error';
+      const msg =
+        typeof err === 'object' && err !== null && 'message' in err
+          ? String((err as { message: unknown }).message)
+          : String(err);
+      if (msg.includes('AI_REMOTE_NOT_CONFIGURED')) {
+        isRemoteUnconfigured.value = true;
+        analysisPhase.value = 'idle';
+      } else {
+        aiError.value = msg;
+        analysisPhase.value = 'error';
+      }
     }
   } finally {
     if (unlistenChunk) { unlistenChunk(); unlistenChunk = null; }
@@ -259,7 +302,7 @@ const engineDownloadStatus = ref('');
 
 async function downloadEngine() {
   isDownloadingEngine.value = true;
-  engineDownloadStatus.value = '正在下载... (0%)';
+  engineDownloadStatus.value = t('crash.ai.engineDownloading', { pct: 0 });
   try {
     
     await invoke('download_engine');
@@ -269,32 +312,33 @@ async function downloadEngine() {
   }
 }
 
-let unlistenProgress: any;
-let unlistenComplete: any;
-let unlistenError: any;
+let unlistenProgress: UnlistenFn | null = null;
+let unlistenComplete: UnlistenFn | null = null;
+let unlistenError: UnlistenFn | null = null;
 
 onMounted(async () => {
-  unlistenProgress = await listen<any>('download-progress', (event) => {
+  await refreshAiConfigState();
+  unlistenProgress = await listen<{ taskId: string; downloaded: number; total: number; error?: string }>('download-progress', (event) => {
     const { taskId, downloaded, total, error } = event.payload;
     if (taskId === 'engine_zip') {
       if (error) {
-        aiError.value = `引擎下载出错: ${error}`;
+        aiError.value = t('crash.ai.engineDownloadError', { error });
         isDownloadingEngine.value = false;
       } else {
         const pct = Math.round((downloaded / total) * 100) || 0;
-        engineDownloadStatus.value = `正在下载... (${pct}%)`;
+        engineDownloadStatus.value = t('crash.ai.engineDownloading', { pct });
       }
     }
   });
   
-  unlistenComplete = await listen<any>('engine-download-complete', () => {
+  unlistenComplete = await listen<unknown>('engine-download-complete', () => {
     isDownloadingEngine.value = false;
     analyzeWithAi(); // Auto retry analysis after download
   });
   
-  unlistenError = await listen<any>('engine-download-error', (event) => {
+  unlistenError = await listen<string>('engine-download-error', (event) => {
     isDownloadingEngine.value = false;
-    aiError.value = `引擎下载失败: ${event.payload}`;
+    aiError.value = t('crash.ai.engineDownloadFailed', { error: event.payload });
   });
 });
 
@@ -352,13 +396,31 @@ onUnmounted(() => {
       <h4 class="font-semibold text-red-800 dark:text-red-300 mb-1">{{ $t('crash.ai.error') }}</h4>
       <p class="text-sm text-red-600 dark:text-red-400">{{ aiError }}</p>
       
-      <div v-if="aiError.includes('llama-server')" class="mt-3">
+      <div v-if="aiError.includes('llama-server') && isEmbeddedLlmEnabled" class="mt-3">
         <button @click="downloadEngine" :disabled="isDownloadingEngine" class="px-3 py-1.5 bg-red-100 dark:bg-red-800 text-red-700 dark:text-red-200 rounded-md text-sm font-medium hover:bg-red-200 transition-colors">
-          <span v-if="isDownloadingEngine" class="i-lucide-loader-2 w-4 h-4 animate-spin inline-block mr-1 align-text-bottom"></span>
+          <Loader2 v-if="isDownloadingEngine" class="w-4 h-4 animate-spin inline-block mr-1 align-text-bottom" />
           {{ isDownloadingEngine ? engineDownloadStatus : $t('crash.ai.downloadEngine') }}
         </button>
       </div>
       <button v-else @click="analyzeWithAi" class="mt-2 text-sm underline text-red-600">{{ $t('crash.ai.retry') }}</button>
+    </div>
+
+    <div
+      v-else-if="isRemoteUnconfigured"
+      data-testid="ai-not-configured-guide"
+      class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl border border-amber-200/80 dark:border-amber-800/50 bg-amber-50/70 dark:bg-amber-950/20"
+    >
+      <div class="flex items-start gap-2.5">
+        <Bot class="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+        <div class="text-xs space-y-0.5">
+          <p class="font-semibold text-amber-900 dark:text-amber-200">{{ $t('crash.ai.notConfiguredTitle') }}</p>
+          <p class="text-amber-800/80 dark:text-amber-300/80">{{ $t('crash.ai.notConfiguredDesc') }}</p>
+        </div>
+      </div>
+      <DButton variant="outline" size="sm" class="shrink-0" @click="goToAiSettings">
+        <Settings class="w-3.5 h-3.5 mr-1.5" />
+        {{ $t('crash.ai.goToAiSettings') }}
+      </DButton>
     </div>
     
     <div v-else class="flex justify-end">
@@ -367,8 +429,8 @@ onUnmounted(() => {
         :disabled="isAnalyzing"
         class="flex items-center gap-2 px-5 py-2.5 bg-gradient-to-r from-blue-600 to-indigo-600 text-white font-medium rounded-xl hover:from-blue-500 hover:to-indigo-500 disabled:opacity-50 disabled:from-zinc-500 disabled:to-zinc-500 shadow-lg shadow-blue-500/20 transition-all hover:scale-[1.02] active:scale-95"
       >
-        <span v-if="isAnalyzing" class="i-lucide-loader-2 w-4 h-4 animate-spin"></span>
-        <span v-else class="i-lucide-bot w-4 h-4"></span>
+        <Loader2 v-if="isAnalyzing" class="w-4 h-4 animate-spin" />
+        <Bot v-else class="w-4 h-4" />
         {{ isAnalyzing ? $t('crash.ai.analyzing') : $t('crash.ai.analyze') }}
       </button>
     </div>

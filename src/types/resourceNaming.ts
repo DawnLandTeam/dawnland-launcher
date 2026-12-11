@@ -53,6 +53,11 @@ export interface CacheGcReport {
   skippedReason?: string | null;
 }
 
+export interface ExperimentalSettings {
+  enableEmbeddedLlm: boolean;
+  enableAutoRenameResources: boolean;
+}
+
 export interface LauncherSettings {
   enableInstanceInheritance: boolean;
   downloadSource: 'official' | 'bmclapi';
@@ -70,6 +75,8 @@ export interface LauncherSettings {
   resourceNaming?: ResourceNamingSettings;
   logLevel?: LogLevelSetting | null;
   logRetentionDays?: number;
+  experimental?: ExperimentalSettings;
+  settingsSchemaVersion?: number;
 }
 
 export interface TemplatePreviewResult {

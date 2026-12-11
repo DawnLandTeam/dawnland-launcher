@@ -36,9 +36,9 @@ const iconComponent = computed(() => {
 const title = computed(() => {
   if (!props.data) return '';
   switch (props.data.type) {
-    case 'modpack': return t('deepLink.modpackTitle', '收到整合包分享');
-    case 'server': return t('deepLink.serverTitle', '收到服务器分享');
-    case 'authlib': return t('deepLink.authlibTitle', '收到第三方登录分享');
+    case 'modpack': return t('deepLink.modpackTitle');
+    case 'server': return t('deepLink.serverTitle');
+    case 'authlib': return t('deepLink.authlibTitle');
     default: return '';
   }
 });
@@ -47,13 +47,13 @@ const description = computed(() => {
   if (!props.data) return '';
   switch (props.data.type) {
     case 'modpack': {
-      const mpName = props.data.payload.name || t('deepLink.modpack', '整合包');
-      return t('deepLink.modpackDesc', { name: mpName }, `是否要安装分享的整合包：${mpName}？`);
+      const mpName = props.data.payload.name || t('deepLink.modpack');
+      return t('deepLink.modpackDesc', { name: mpName });
     }
     case 'server': 
-      return t('deepLink.serverDesc', '是否要查看该分享的服务器详情？');
+      return t('deepLink.serverDesc');
     case 'authlib': 
-      return t('deepLink.authlibDesc', { url: props.data.payload.url }, `是否要添加此第三方外置登录服务？\n${props.data.payload.url}`);
+      return t('deepLink.authlibDesc', { url: props.data.payload.url });
     default: return '';
   }
 });
@@ -61,10 +61,10 @@ const description = computed(() => {
 const confirmText = computed(() => {
   if (!props.data) return '';
   switch (props.data.type) {
-    case 'modpack': return t('deepLink.modpackConfirm', '确认安装');
-    case 'server': return t('deepLink.serverConfirm', '查看服务器');
-    case 'authlib': return t('deepLink.authlibConfirm', '确认添加');
-    default: return t('common.confirm', '确认');
+    case 'modpack': return t('deepLink.modpackConfirm');
+    case 'server': return t('deepLink.serverConfirm');
+    case 'authlib': return t('deepLink.authlibConfirm');
+    default: return t('common.confirm');
   }
 });
 
@@ -96,7 +96,7 @@ function handleConfirm() {
     
     <div class="flex flex-col-reverse sm:flex-row sm:justify-end sm:space-x-2 mt-6">
       <button class="inline-flex items-center justify-center rounded-md text-sm font-medium ring-offset-background transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 border border-input bg-background hover:bg-neutral-100 dark:hover:bg-zinc-800 h-10 px-4 py-2 mt-2 sm:mt-0" @click="handleOpenChange(false)">
-        {{ $t('common.cancel', '取消') }}
+        {{ $t('common.cancel') }}
       </button>
       <button class="inline-flex items-center justify-center rounded-md text-sm font-medium ring-offset-background transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 bg-primary text-primary-foreground hover:bg-primary/90 h-10 px-4 py-2" @click="handleConfirm">
         {{ confirmText }}

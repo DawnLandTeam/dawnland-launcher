@@ -228,3 +228,66 @@ describe('InstanceSettingsTab - Extra JVM Args Formatting', () => {
     );
   });
 });
+
+describe('InstanceSettingsTab - Embedded Statistics Strip', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    i18n.global.locale.value = 'zh-CN';
+  });
+
+  it('renders play time, launch count, and last played date in the top summary strip', async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case 'get_system_memory':
+          return { totalMb: 16384, recommendedMaxMb: 4096 };
+        case 'load_launcher_settings':
+          return { globalMaxMemory: 4096 };
+        case 'scan_local_javas':
+          return [];
+        case 'get_instance_config':
+          return {
+            windowWidth: 1280,
+            windowHeight: 720,
+            windowBehavior: 'keep',
+            showGameLog: false,
+          };
+        case 'get_instance_stats':
+          return {
+            instanceId: 'FabricPack',
+            launchCount: 12,
+            playTimeSeconds: 5400,
+            lastPlayedAt: 1700000000,
+          };
+        default:
+          return undefined;
+      }
+    });
+
+    const wrapper = mount(InstanceSettingsTab, {
+      props: {
+        instanceId: 'FabricPack',
+        instance: {
+          id: 'FabricPack',
+          name: 'FabricPack',
+          mcVersion: '1.20.1',
+          loaderType: 'Fabric',
+          status: 'ready',
+        },
+      },
+      global: {
+        plugins: [i18n],
+        stubs: {
+          ModLoaderInstallDialog: true,
+          ModLoaderUninstallDialog: true,
+        },
+      },
+    });
+
+    await flushPromises();
+
+    const strip = wrapper.find('[data-testid="instance-stats-strip"]');
+    expect(strip.exists()).toBe(true);
+    expect(strip.text()).toContain('1h 30m');
+    expect(strip.text()).toContain('12');
+  });
+});

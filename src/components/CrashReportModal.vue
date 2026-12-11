@@ -87,8 +87,8 @@ async function copyLogs() {
           <div v-if="isOpenJ9" class="mx-6 mt-4 p-4 bg-yellow-50 dark:bg-yellow-900/30 border border-yellow-200 dark:border-yellow-700/50 rounded-lg flex items-start gap-3 text-yellow-800 dark:text-yellow-200">
             <AlertTriangle class="h-5 w-5 shrink-0 mt-0.5" />
             <div class="space-y-1">
-              <h4 class="font-semibold">{{ $t('crash.openj9Title', 'OpenJ9 兼容性警告 (OpenJ9 Compatibility Warning)') }}</h4>
-              <p class="text-sm opacity-90">{{ $t('crash.openj9Desc', '游戏在使用 OpenJ9 虚拟机时崩溃。OpenJ9 与部分 Minecraft 版本及 Mod（特别是 Forge）存在已知的兼容性问题。我们强烈建议您前往“设置 -> Java 管理”中，使用 HotSpot 架构的 Java（如 Eclipse Temurin 或 Microsoft Build of OpenJDK）。') }}</p>
+              <h4 class="font-semibold">{{ $t('crash.openj9Title') }}</h4>
+              <p class="text-sm opacity-90">{{ $t('crash.openj9Desc') }}</p>
             </div>
           </div>
 

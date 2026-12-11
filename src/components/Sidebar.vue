@@ -20,7 +20,7 @@ const navItems = computed(() => {
     { name: "home", path: "/", label: t("sidebar.home"), icon: Gamepad2 },
     { name: "instances", path: "/instances", label: t("sidebar.instances"), icon: Library },
     { name: "servers", path: "/servers", label: t("sidebar.servers"), icon: Server },
-    { name: "downloads", path: "/downloads", label: t("sidebar.downloads", "下载中心"), icon: Download },
+    { name: "downloads", path: "/downloads", label: t("sidebar.downloads"), icon: Download },
     { name: "accounts", path: "/accounts", label: t("sidebar.accounts"), icon: Users },
     { name: "settings", path: "/settings", label: t("sidebar.settings"), icon: Settings },
   ];

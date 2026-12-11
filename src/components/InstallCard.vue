@@ -25,10 +25,10 @@
       <div v-else-if="isSelected" class="flex flex-col items-center w-full">
         <span class="text-xs text-gray-600 dark:text-gray-300 mb-1.5 font-medium truncate w-full text-center px-2">{{ version }}</span>
         <div class="flex items-center gap-6 text-gray-600 dark:text-gray-400">
-          <button @click.stop="$emit('remove')" class="hover:text-red-500 transition-colors p-1" title="取消安装">
+          <button @click.stop="$emit('remove')" class="hover:text-red-500 transition-colors p-1" :title="t('install.cancelInstall')">
             <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
           </button>
-          <button @click.stop="$emit('change')" class="hover:text-primary transition-colors p-1" title="更换版本">
+          <button @click.stop="$emit('change')" class="hover:text-primary transition-colors p-1" :title="t('install.changeVersion')">
             <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
           </button>
         </div>

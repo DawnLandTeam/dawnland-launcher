@@ -191,7 +191,7 @@ const groupedOptions = computed(() => {
 });
 
 const selectedLabels = computed(() => {
-  if (props.modelValue.length === 0) return props.placeholder || '请选择';
+  if (props.modelValue.length === 0) return props.placeholder || 'Please select...';
   return props.modelValue
     .map(val => props.options.find(o => o.value === val)?.label)
     .filter(Boolean)
@@ -276,7 +276,7 @@ const selectedLabels = computed(() => {
               </div>
             </div>
             <div v-if="filteredOptions.length === 0" class="py-6 text-center text-sm text-neutral-500">
-              无匹配选项
+              {{ $t('common.noMatchingOptions', 'No matching options') }}
             </div>
           </div>
         </div>

@@ -1375,7 +1375,7 @@ pub async fn login_microsoft_oauth() -> Result<Account, AppError> {
                                 
                                 if returned_state == state && !code.is_empty() {
                                     // Send success response
-                                    let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><head><title>Login Successful</title></head><body style=\"font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; background: #121212; color: white;\"><div style=\"text-align: center;\"><h1 style=\"color: #4ade80;\">登录成功！</h1><p>您现在可以安全地关闭此页面并返回启动器了。</p><p style=\"color: #888; font-size: 14px;\">Login successful! You can safely close this window and return to the launcher.</p></div></body></html>";
+                                    let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><head><title>Login Successful</title></head><body style=\"font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; background: #121212; color: white;\"><div style=\"text-align: center;\"><h1 style=\"color: #4ade80;\">Login Successful!</h1><p style=\"color: #d4d4d8; font-size: 14px;\">You can safely close this window and return to the launcher.</p></div></body></html>";
                                     let _ = stream.write_all(html.as_bytes()).await;
                                     return Ok(code);
                                 } else {

@@ -2,13 +2,14 @@
 import { ref, computed, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { useI18n } from 'vue-i18n';
-import { Save, FolderOpen, Puzzle, Box, Sparkles, Globe, Download, ArrowUpDown, Trash2 } from '@lucide/vue';
+import { Save, FolderOpen, Puzzle, Box, Sparkles, Globe, Download, ArrowUpDown, Trash2, Clock, Play, Hash } from '@lucide/vue';
 import DInput from '../ui/DInput.vue';
 import DSelect from '../ui/DSelect.vue';
 import DButton from '../ui/DButton.vue';
 import ModLoaderInstallDialog from './ModLoaderInstallDialog.vue';
 import ModLoaderUninstallDialog from './ModLoaderUninstallDialog.vue';
 import { useInstances } from '../../composables/useInstances';
+import { useStatistics, type InstanceStats } from '../../composables/useStatistics';
 import { getErrorMessage } from '../../utils/error';
 import { repairingInstances, isInstanceActive } from '../../composables/useLaunchState';
 import { toast } from '../../composables/useToast';
@@ -90,6 +91,14 @@ const isLoadingConfig = ref(false);
 const isSavingConfig = ref(false);
 const jvmTuningPreview = ref<JvmTuningPreview | null>(null);
 const jvmArgsExtraText = ref('');
+const { fetchInstanceStats } = useStatistics();
+const instanceStats = ref<InstanceStats | null>(null);
+
+function formatStatsPlayTime(seconds: number): string {
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  return `${h}h ${m}m`;
+}
 
 const isSettingsInstanceRunning = computed(() => {
   return isInstanceActive(props.instanceId) ||
@@ -393,6 +402,16 @@ async function loadData() {
       isLoadingConfig.value = false;
     }
   }
+  try {
+    const res = await fetchInstanceStats(requestedInstanceId);
+    if (requestId === loadDataRequestSeq && props.instanceId === requestedInstanceId) {
+      instanceStats.value = res ?? null;
+    }
+  } catch {
+    if (requestId === loadDataRequestSeq && props.instanceId === requestedInstanceId) {
+      instanceStats.value = null;
+    }
+  }
 }
 
 watch(() => props.instanceId, loadData, { immediate: true });
@@ -522,7 +541,45 @@ async function openInstanceSubfolder(subfolder: string) {
       <div class="max-w-3xl space-y-6">
         <div v-if="isSettingsInstanceRunning" class="p-3 bg-amber-100 dark:bg-amber-900/30 text-amber-800 dark:text-amber-300 rounded-md text-sm flex items-center gap-2">
           <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4 shrink-0"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
-          {{ t('instances.cannotEditRunning', '游戏正在运行中，无法修改配置') }}
+          {{ t('instances.cannotEditRunning') }}
+        </div>
+
+        <!-- Instance Play Statistics Overview -->
+        <div
+          data-testid="instance-stats-strip"
+          class="grid grid-cols-1 sm:grid-cols-3 gap-3"
+        >
+          <div class="p-3.5 rounded-lg border border-neutral-200/80 dark:border-zinc-800 bg-white/50 dark:bg-zinc-800/40 flex items-center gap-3">
+            <div class="w-9 h-9 rounded-lg bg-primary/10 text-primary flex items-center justify-center shrink-0">
+              <Clock class="w-4 h-4" />
+            </div>
+            <div class="min-w-0">
+              <p class="text-[11px] text-muted-foreground truncate">{{ t('instances.totalPlayTime', 'Total Play Time') }}</p>
+              <p class="text-base font-bold tracking-tight">{{ formatStatsPlayTime(instanceStats?.playTimeSeconds || 0) }}</p>
+            </div>
+          </div>
+
+          <div class="p-3.5 rounded-lg border border-neutral-200/80 dark:border-zinc-800 bg-white/50 dark:bg-zinc-800/40 flex items-center gap-3">
+            <div class="w-9 h-9 rounded-lg bg-emerald-500/10 text-emerald-500 flex items-center justify-center shrink-0">
+              <Play class="w-4 h-4" />
+            </div>
+            <div class="min-w-0">
+              <p class="text-[11px] text-muted-foreground truncate">{{ t('instances.launchCount', 'Launch Count') }}</p>
+              <p class="text-base font-bold tracking-tight">{{ instanceStats?.launchCount || 0 }} {{ t('instances.times', 'times') }}</p>
+            </div>
+          </div>
+
+          <div class="p-3.5 rounded-lg border border-neutral-200/80 dark:border-zinc-800 bg-white/50 dark:bg-zinc-800/40 flex items-center gap-3">
+            <div class="w-9 h-9 rounded-lg bg-purple-500/10 text-purple-500 flex items-center justify-center shrink-0">
+              <Hash class="w-4 h-4" />
+            </div>
+            <div class="min-w-0">
+              <p class="text-[11px] text-muted-foreground truncate">{{ t('instances.lastPlayed', 'Last Played') }}</p>
+              <p class="text-sm font-bold tracking-tight truncate">
+                {{ instanceStats?.lastPlayedAt ? new Date(instanceStats.lastPlayedAt * 1000).toLocaleDateString() : t('instances.unknown', 'Unknown') }}
+              </p>
+            </div>
+          </div>
         </div>
 
         <!-- Game Core & Mod Loader -->

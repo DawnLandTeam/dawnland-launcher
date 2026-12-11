@@ -7,6 +7,7 @@ import {
   RESOURCE_NAMING_UPDATED_EVENT,
   type AssetCategory,
   type EnrichedModProject,
+  type ExperimentalSettings,
   type LauncherSettings,
   type ManagementDisplayStyle,
   type ResourceNamingSettings,
@@ -24,9 +25,15 @@ export const DEFAULT_RESOURCE_NAMING_SETTINGS: ResourceNamingSettings = {
   autoSyncTranslations: true,
 };
 
+export const DEFAULT_EXPERIMENTAL_SETTINGS: ExperimentalSettings = {
+  enableEmbeddedLlm: false,
+  enableAutoRenameResources: false,
+};
+
 const sharedNamingSettings = ref<ResourceNamingSettings>({
   ...DEFAULT_RESOURCE_NAMING_SETTINGS,
 });
+const sharedAutoRenameEnabled = ref<boolean>(false);
 let initialized = false;
 
 export function hasCjkCharacters(text: string): boolean {
@@ -36,12 +43,13 @@ export function hasCjkCharacters(text: string): boolean {
 export async function refreshResourceNamingSettings(): Promise<ResourceNamingSettings> {
   try {
     const settings = await invoke<LauncherSettings>('load_launcher_settings');
-    if (settings.resourceNaming) {
+    if (settings?.resourceNaming) {
       sharedNamingSettings.value = {
         ...DEFAULT_RESOURCE_NAMING_SETTINGS,
         ...settings.resourceNaming,
       };
     }
+    sharedAutoRenameEnabled.value = Boolean(settings?.experimental?.enableAutoRenameResources);
     initialized = true;
   } catch (err) {
     logger.warn('Failed to load resource naming settings:', err);
@@ -49,9 +57,15 @@ export async function refreshResourceNamingSettings(): Promise<ResourceNamingSet
   return sharedNamingSettings.value;
 }
 
-export function notifyResourceNamingUpdated(next?: ResourceNamingSettings): void {
+export function notifyResourceNamingUpdated(
+  next?: ResourceNamingSettings,
+  autoRename?: boolean,
+): void {
   if (next) {
     sharedNamingSettings.value = { ...DEFAULT_RESOURCE_NAMING_SETTINGS, ...next };
+  }
+  if (autoRename !== undefined) {
+    sharedAutoRenameEnabled.value = autoRename;
   }
   if (globalThis.window !== undefined) {
     globalThis.window.dispatchEvent(new CustomEvent(RESOURCE_NAMING_UPDATED_EVENT));
@@ -64,6 +78,7 @@ export function useResourceNaming() {
   }
   return {
     resourceNamingSettings: sharedNamingSettings,
+    autoRenameEnabled: sharedAutoRenameEnabled,
     refreshResourceNamingSettings,
     notifyResourceNamingUpdated,
   };

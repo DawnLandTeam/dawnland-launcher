@@ -21,7 +21,8 @@
     "ok": "确定",
     "inputRequired": "请填写必填项",
     "selectAll": "全选",
-    "deselectAll": "取消全选"
+    "deselectAll": "取消全选",
+    "noMatchingOptions": "无匹配选项"
   },
   "sidebar": {
     "home": "主页",
@@ -95,6 +96,20 @@
     "customModGroup": "模组",
     "customShaders": "光影",
     "customResourcepacks": "资源包",
+    "applyPreset": "应用预设",
+    "manageDatapacks": "数据包",
+    "worldsSubTab": "存档列表",
+    "datapacksSubTab": "数据包管理",
+    "presetResolve": {
+      "title": "应用预设确认",
+      "desc": "根据当前实例的版本和加载器，已为您匹配以下资源。",
+      "matched": "匹配成功 ({count})",
+      "unmatched": "无法匹配此版本 ({count})",
+      "noneMatched": "没有成功匹配任何资源，该预设可能不兼容当前实例。",
+      "startDownload": "开始下载",
+      "taskAdded": "预设应用任务已添加，请在任务列表查看进度",
+      "applyFailed": "应用预设失败: {error}"
+    },
     "rename": "重命名",
     "renameDialog": {
       "title": "重命名实例",
@@ -150,7 +165,13 @@
       "editTranslationTitle": "自定义中文译名",
       "customZhLabel": "中文译名 / 别名",
       "customZhPlaceholder": "例如：机械动力 (Create)",
-      "customZhHint": "用户自定义译名拥有最高优先级，不会被自动同步覆盖；重命名文件名时会自动截取括号前短名。"
+      "customZhHint": "用户自定义译名拥有最高优先级，不会被自动同步覆盖；重命名文件名时会自动截取括号前短名。",
+      "renameCompleted": "已完成 {count} 项重命名",
+      "renameCompletedWithFailures": "已完成 {count} 项重命名，{failed} 项失败",
+      "missingZhFallback": "未找到译名，保持原名",
+      "unchanged": "无需变更",
+      "zhNameRequired": "请输入中文名称",
+      "customZhSaved": "已保存自定义译名"
     },
     "downloadMoreMods": "下载更多模组",
     "noLocalMods": "该实例还没有安装任何模组",
@@ -178,18 +199,19 @@
     "deleteConfirm": "确定要删除吗？",
     "deleteConfirmDesc": "此操作无法撤销，文件将被永久删除。",
     "modGroup": "模组预设",
-    "noCustomResourcepacks": "未找到任何全局资源包预设。",
-    "noCustomShaders": "未找到任何全局光影包预设。",
-    "noCustomMods": "未找到任何全局模组预设。",
-    "customResourcepacksHint": "您可以将常用的资源包放置在 global_assets 目录下，以便快速应用到任何实例中。",
-    "customShadersHint": "您可以将常用的光影包放置在 global_assets 目录下，以便快速应用到任何实例中。",
-    "customModsHint": "您可以将常用的模组预设放置在 global_assets 目录下，以便快速应用到任何实例中。",
+    "noCustomResourcepacks": "暂无资源包预设",
+    "noCustomShaders": "暂无光影包预设",
+    "noCustomMods": "暂无模组预设",
+    "customResourcepacksHint": "请在下载中心将常用资源包「添加到预设」生成在线配置，应用时将自动匹配当前实例的游戏版本进行下载。",
+    "customShadersHint": "请在下载中心将常用光影「添加到预设」生成在线配置，应用时将自动匹配当前实例的游戏版本与加载器进行下载。",
+    "customModsHint": "请在下载中心将常用模组「添加到预设」生成在线配置，应用时将自动匹配当前实例的游戏版本与加载器进行下载。",
+    "goToDownloadsForPresets": "前往下载中心添加预设",
     "applying": "应用中...",
     "applyToInstance": "应用",
     "assetAppliedSuccess": "资源已成功应用到当前实例",
-    "presetGroup": "预设组",
+    "presetGroup": "在线预设",
     "singleAsset": "单文件",
-    "presetGroupHint": "在线预设配置",
+    "presetGroupHint": "在线预设 · 自动匹配版本与加载器",
     "deleteGlobalAssetConfirmDesc": "此操作无法撤销，该全局预设文件将被永久删除。",
     "editPreset": "编辑预设",
     "removeFromPreset": "移除",
@@ -493,7 +515,11 @@
       "noDescription": "暂无介绍 (No description provided)",
       "authAuthlib": "验证方式: 外置登录 (Authlib)",
       "custom": "自定义",
-      "authOffline": "离线模式"
+      "authOffline": "离线模式",
+      "missingBackendUrl": "后端地址未配置，无法生成分享链接。",
+      "copyIpFailed": "无法复制 IP 到剪贴板，请检查系统权限。",
+      "copyLinkFailed": "无法复制链接到剪贴板，请检查系统权限。",
+      "shareServer": "分享此服务器"
     },
     "publishError": "发布服务器失败: {error}"
   },
@@ -551,7 +577,14 @@
     "back": "返回",
     "saving": "保存中...",
     "confirmAdd": "确认添加",
-    "addAccount": "添加账号"
+    "addAccount": "添加账号",
+    "manageAuthlibServers": "管理外置服务器",
+    "authlibServersTitle": "外置登录认证服务器",
+    "authlibServerAdded": "已添加认证服务器",
+    "authlibServerRemoved": "已移除认证服务器",
+    "skinClassic": "Steve (经典)",
+    "skinSlim": "Alex (纤细)",
+    "copyCode": "复制验证码"
   },
   "errors": {
     "conflictingTask": "有冲突的任务正在运行: {taskName}",
@@ -562,7 +595,8 @@
     "invalidImageFormat": "不支持的图片格式或文件已损坏，请选择 PNG、JPG、WebP 或 GIF 图片。",
     "imageTooLarge": "所选图片超过 20 MB 大小上限，请压缩后再试。",
     "imageDimensionsTooLarge": "所选图片分辨率或动画帧数过大，请缩小尺寸后重试。",
-    "instanceInstallFailed": "该实例安装失败且文件不完整，无法启动。请在任务中心重试安装，或重新安装该实例。"
+    "instanceInstallFailed": "该实例安装失败且文件不完整，无法启动。请在任务中心重试安装，或重新安装该实例。",
+    "microsoftReauthRequired": "微软账号登录已过期，请重新登录。"
   },
   "settings": {
     "title": "设置",
@@ -616,8 +650,19 @@
       "general": "常用设置",
       "appearance": "外观",
       "java": "Java",
+      "experimental": "实验性功能",
       "logs": "日志中心",
       "about": "关于"
+    },
+    "experimental": {
+      "bannerTitle": "实验性功能提醒",
+      "bannerDesc": "以下功能仍在打磨中或会直接改写文件，默认保持关闭。关闭开关后将停止执行对应逻辑，但会保留您已保存的配置和本地模型文件。",
+      "embeddedLlmTitle": "本地嵌入式 AI 推理引擎与模型下载",
+      "embeddedLlmDesc": "启用后可在 AI 分析设置中选择使用内置 llama-server 引擎，并下载本地 GGUF 模型进行离线崩溃诊断（对内存和显卡要求较高）。",
+      "goToAiLocal": "前往 AI 设置配置本地模型",
+      "autoRenameTitle": "磁盘资源自动重命名与命名模板",
+      "autoRenameDesc": "启用后在安装或批量整理资源时自动按规则重命名磁盘文件（如添加中文前缀）；关闭后仅保留界面中文译名显示，不再修改原始文件名。",
+      "goToAiSettings": "前往 AI 设置"
     },
     "appearance": {
       "backgroundTitle": "自定义启动器背景图",
@@ -717,7 +762,11 @@
       "concurrentDownloadsTitle": "最大并发下载数",
       "concurrentDownloadsDesc": "允许的最大同时下载任务数量",
       "telemetryTitle": "遥测数据收集",
-      "telemetryDesc": "允许收集纯匿名的使用数据，帮助我们持续改善启动器体验"
+      "telemetryDesc": "允许收集纯匿名的使用数据，帮助我们持续改善启动器体验",
+      "translationDisplayTitle": "界面中文译名显示",
+      "translationDisplayDesc": "在下载中心与本地资源列表中显示社区中文译名并支持中文搜索。不会修改磁盘上的原始文件名。",
+      "advancedTitle": "高级设置",
+      "advancedDesc": "并发下载数、智能 JVM 调优、缓存自动清理策略与列表显示样式"
     },
     "java": {
       "title": "Java 管理",
@@ -761,7 +810,8 @@
       "recommendedForSystem": "推荐",
       "memoryTight": "内存偏紧",
       "memoryInsufficient": "内存不足",
-      "minRamRequired": "需要至少"
+      "minRamRequired": "需要至少",
+      "embeddedHint": "需要使用本地离线大模型？可在「实验性功能」中开启本地推理引擎。"
     },
     "authlib": {
       "tab": "外置登录",
@@ -878,6 +928,8 @@
     "finish": "完成",
     "cancelFailed": "取消安装失败，请重试。",
     "missingOnlineUrl": "缺失在线整合包下载链接",
+    "cancelInstall": "取消安装",
+    "changeVersion": "更换版本",
     "missingZipPath": "缺失整合包压缩包文件",
     "emptyInstanceName": "请输入实例名称",
     "updateButton": "更新整合包",
@@ -933,6 +985,8 @@
     "selectModVersion": "请选择要下载的文件版本",
     "mcVersion": "游戏版本 (MC Version)",
     "fetchingVersions": "正在获取版本列表...",
+    "queryRestrictedTitle": "查询受限",
+    "queryRestrictedDesc": "在使用游戏版本进行精确过滤时，必须同时选择至少一个模组加载器",
     "modFileVersion": "文件版本",
     "checkingDependencies": "正在检测依赖...",
     "detectedDependencies": "检测到前置依赖",
@@ -998,7 +1052,13 @@
       "retry": "重试",
       "analyzing": "AI 正在深度分析...",
       "analyze": "一键 AI 智能分析",
-      "noLogContext": "未找到可供分析的崩溃日志。"
+      "noLogContext": "未找到可供分析的崩溃日志。",
+      "notConfiguredTitle": "尚未配置 AI 远程 API",
+      "notConfiguredDesc": "当前默认使用云端远程 API 进行诊断，请先前往设置页填写 API Base URL 或 Key。",
+      "goToAiSettings": "前往配置 AI",
+      "engineDownloading": "正在下载... ({pct}%)",
+      "engineDownloadError": "引擎下载出错: {error}",
+      "engineDownloadFailed": "引擎下载失败: {error}"
     },
     "actions": {
       "searchMod": "搜索模组: {mod}",
@@ -1057,6 +1117,8 @@
     "noVersions": "该整合包暂无可用版本"
   },
   "task": {
+    "clearHistory": "清除历史记录",
+    "noHistory": "暂无任务历史",
     "goToPage": "前往任务页面",
     "viewTask": "查看页面",
     "actions": {
@@ -1331,5 +1393,10 @@
     "refresh": "刷新公告",
     "empty": "暂无公告",
     "loadFailed": "获取公告失败，请稍后重试"
+  },
+  "notifications": {
+    "title": "通知中心",
+    "clearRead": "清除已读通知",
+    "empty": "暂无通知"
   }
 }

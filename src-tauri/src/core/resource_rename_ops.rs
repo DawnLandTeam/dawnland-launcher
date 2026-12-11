@@ -1267,7 +1267,7 @@ pub async fn preview_resource_renames(
 
     let settings = get_launcher_settings().await;
     let restore = restore_original.unwrap_or(false);
-    if !settings.resource_naming.enable_online_translation && !restore {
+    if !settings.experimental.enable_auto_rename_resources && !restore {
         return Ok(Vec::new());
     }
     let filter_set = categories.map(|v| v.into_iter().collect::<HashSet<_>>());
@@ -1455,7 +1455,7 @@ pub async fn apply_resource_renames(
 
     let settings = get_launcher_settings().await;
     let restore = restore_original.unwrap_or(false);
-    if !settings.resource_naming.enable_online_translation && !restore {
+    if !settings.experimental.enable_auto_rename_resources && !restore {
         return Ok(RenameApplyResult {
             renamed_count: 0,
             skipped_count: 0,
@@ -1602,6 +1602,10 @@ mod tests {
 
         let settings = LauncherSettings {
             ui_language: Some("zh-CN".to_string()),
+            experimental: crate::core::settings::ExperimentalSettings {
+                enable_auto_rename_resources: true,
+                ..Default::default()
+            },
             resource_naming: ResourceNamingSettings {
                 filename_mode: FilenameFormatMode::Preset,
                 filename_preset: FilenamePreset::BracketPrefix,

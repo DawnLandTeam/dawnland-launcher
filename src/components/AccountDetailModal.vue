@@ -225,8 +225,8 @@ watch(() => props.show, (newVal) => {
         v-if="account?.accountType === 'microsoft'"
         v-model="skinVariant"
         :options="[
-          { label: 'Steve (经典)', value: 'classic' },
-          { label: 'Alex (纤细)', value: 'slim' }
+          { label: t('accounts.skinClassic'), value: 'classic' },
+          { label: t('accounts.skinSlim'), value: 'slim' }
         ]"
         class="w-full justify-center"
       />
@@ -240,7 +240,7 @@ watch(() => props.show, (newVal) => {
           @click="reLogin"
         >
           <RefreshCw :size="16" :class="{ 'animate-spin': isLoading }" />
-          {{ t('accounts.reLogin', '重新登录') }}
+          {{ t('accounts.reLogin') }}
         </DButton>
 
         <template v-else>
@@ -251,7 +251,7 @@ watch(() => props.show, (newVal) => {
             @click="fetchTextures"
           >
             <RefreshCw :size="16" :class="{ 'animate-spin': isLoading }" />
-            {{ t('accounts.refreshSkin', '刷新外观') }}
+            {{ t('accounts.refreshSkin') }}
           </DButton>
 
           <DButton
@@ -264,7 +264,7 @@ watch(() => props.show, (newVal) => {
             <Loader2 v-if="isUploading" :size="16" class="animate-spin" />
             <Upload v-else-if="account?.accountType === 'microsoft'" :size="16" />
             <ExternalLink v-else :size="16" />
-            {{ account?.accountType === 'microsoft' ? t('accounts.changeSkin', '更换皮肤') : t('accounts.website', '前往官网') }}
+            {{ account?.accountType === 'microsoft' ? t('accounts.changeSkin') : t('accounts.website') }}
           </DButton>
         </template>
       </div>

@@ -499,6 +499,7 @@ mod tests {
     fn test_resolve_filename_respects_language_auto_default() {
         let ctx = sample_ctx();
         let mut settings = LauncherSettings::default();
+        settings.experimental.enable_auto_rename_resources = true;
         settings.resource_naming.filename_mode = FilenameFormatMode::Auto;
 
         settings.ui_language = Some("zh-CN".to_string());
