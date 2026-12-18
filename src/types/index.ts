@@ -12,3 +12,4 @@ export * from './instance';
 export * from './log';
 export * from './resourceNaming';
 export * from './background';
+export * from './screenshot';

@@ -8,6 +8,7 @@ import SettingsView from "../views/SettingsView.vue";
 import UITestView from "../views/UITestView.vue";
 import DownloadsView from "../views/DownloadsView.vue";
 import InstanceManagementView from "../views/InstanceManagementView.vue";
+import ScreenshotsView from "../views/ScreenshotsView.vue";
 
 const router = createRouter({
   history: createWebHistory(),
@@ -47,6 +48,11 @@ const router = createRouter({
       path: "/downloads",
       name: "downloads",
       component: DownloadsView,
+    },
+    {
+      path: "/screenshots",
+      name: "screenshots",
+      component: ScreenshotsView,
     },
     {
       path: "/ui-test",

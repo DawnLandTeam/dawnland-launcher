@@ -729,6 +729,27 @@ async fn reset_background_in_dir(
     Ok(build_background_state(&backgrounds_dir, &settings, revision, reset_epoch).await)
 }
 
+/// Applies a backend-verified local image file (never an arbitrary frontend-supplied path)
+/// as the custom launcher background using the same lock, validation, and atomic commit pipeline.
+pub async fn apply_trusted_background_file(
+    app: &tauri::AppHandle,
+    source_path: &Path,
+) -> Result<LauncherBackgroundState, DawnlandError> {
+    let _op_guard = BACKGROUND_OP_LOCK.lock().await;
+    let storage_root = get_background_storage_root(app)?;
+    import_and_commit_background_in_dir(
+        &storage_root,
+        source_path,
+        &GLOBAL_COORDINATION,
+        |dir| {
+            app.asset_protocol_scope()
+                .allow_directory(dir, false)
+                .map_err(|e| e.to_string())
+        },
+    )
+    .await
+}
+
 #[tauri::command]
 pub async fn get_launcher_background(app: tauri::AppHandle) -> Result<LauncherBackgroundState, AppError> {
     let _op_guard = BACKGROUND_OP_LOCK.lock().await;
