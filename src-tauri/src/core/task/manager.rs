@@ -456,6 +456,10 @@ impl TaskManager {
         Ok(())
     }
 
+    pub async fn vacuum_db(&self) -> Result<(), TaskError> {
+        self.db.vacuum().await
+    }
+
     async fn cleanup_orphaned_install_failed_dir(&self, instance_id: &str) {
         if !crate::core::fs_utils::is_safe_single_name(instance_id) {
             return;

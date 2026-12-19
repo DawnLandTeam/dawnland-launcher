@@ -440,12 +440,13 @@ describe('SettingsView - Feature Governance & Experimental Gating', () => {
     return wrapper;
   }
 
-  it('renders 7 sidebar tabs including experimental and keeps advanced toggles collapsed by default', async () => {
+  it('renders 8 sidebar tabs including storage and experimental and keeps advanced toggles collapsed by default', async () => {
     const wrapper = mountSettings();
     await flushPromises();
 
     const tabs = wrapper.findAll('[role="tab"]').map((tab) => tab.text().trim());
-    expect(tabs).toHaveLength(7);
+    expect(tabs).toHaveLength(8);
+    expect(tabs.some((text) => text.includes('存储与清理'))).toBe(true);
     expect(tabs.some((text) => text.includes('实验性功能'))).toBe(true);
     expect(tabs.some((text) => text.includes('外置登录'))).toBe(false);
 
@@ -468,7 +469,7 @@ describe('SettingsView - Feature Governance & Experimental Gating', () => {
     expect(advancedContent.text()).toContain('最大并发下载数');
     expect(advancedContent.text()).toContain('JVM 智能调优');
     expect(advancedContent.text()).toContain('实例隔离继承模式');
-    expect(advancedContent.text()).toContain('自动清理无引用缓存');
+    expect(advancedContent.text()).not.toContain('自动清理无引用缓存');
 
     await wrapper.find('[data-testid="settings-instance-inheritance-toggle"]').setValue(true);
     await flushPromises();

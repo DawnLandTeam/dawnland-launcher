@@ -652,9 +652,177 @@
       "general": "常用设置",
       "appearance": "外观",
       "java": "Java",
+      "storage": "存储与清理",
       "experimental": "实验性功能",
       "logs": "日志中心",
       "about": "关于"
+    },
+    "storage": {
+      "tabName": "存储与清理",
+      "title": "存储与清理",
+      "subtitle": "统计黎明大陆在所有目录（.minecraft、.dawnland、应用数据、自定义 JDK）的真实磁盘占用并安全清理冗余文件。",
+      "rescan": "重新扫描",
+      "scanning": "正在扫描...",
+      "scanProgress": "正在扫描 {stage} ({progress}/{total})",
+      "scanFailed": "扫描存储占用失败",
+      "lastScanned": "上次扫描",
+      "totalPhysical": "物理总占用（已去重）",
+      "totalLogical": "逻辑总大小",
+      "hardlinkSaved": "硬链接已节省",
+      "hardlinkSavedTip": "全局模组缓存池与多个实例共享同一份物理文件时，系统仅占用一份磁盘空间。",
+      "reclaimableTotal": "可安全释放",
+      "diskSpaceTitle": "磁盘空间",
+      "diskFree": "可用",
+      "diskUsed": "已用",
+      "diskTotal": "总计",
+      "primaryVolume": "主目录所在盘",
+      "volumeRoles": {
+        "minecraft": "游戏目录",
+        "dawnland": "启动器数据",
+        "app_data": "应用背景数据",
+        "custom_jdk": "自定义 JDK"
+      },
+      "tiers": {
+        "safe": "可安全清理",
+        "optional": "按需单项删除",
+        "protected": "核心数据受保护"
+      },
+      "categories": {
+        "instances": "游戏实例",
+        "shared_game_files": "共享游戏资源与运行库",
+        "mod_pool": "全局模组缓存池",
+        "ai_models": "本地 AI 模型",
+        "ai_engine": "本地 AI 引擎",
+        "portable_jdks": "内置便携 JDK",
+        "caches": "缓存与缩略图",
+        "temp_files": "临时文件",
+        "logs_and_crashes": "日志与崩溃报告",
+        "instance_natives": "实例原生库 (Natives)",
+        "databases_and_configs": "数据库与配置",
+        "global_assets": "全局资源预设"
+      },
+      "cleanable": {
+        "title": "一键安全清理",
+        "desc": "仅清理可再生或已无引用的冗余文件，绝不影响存档、模组、配置和当天活跃日志。",
+        "selectAll": "全选",
+        "clearSelection": "清空选择",
+        "selectedSummary": "已选 {count} 项，预计可释放 {size}",
+        "cleanButton": "一键安全清理",
+        "cleaning": "正在清理...",
+        "cleanSuccess": "已安全释放 {freed}（共清理 {count} 个文件/条目）",
+        "cleanSkipped": "有 {skipped} 项因运行中或任务占用已安全跳过",
+        "noSelection": "请先勾选至少一个清理项",
+        "pool_orphans": "未引用模组池对象",
+        "shared_assets_libraries": "未引用共享资源与运行库",
+        "temp_files": "临时下载与解压目录",
+        "caches": "缓存、缩略图与旧背景",
+        "logs_and_crashes": "历史日志与崩溃报告",
+        "instance_natives": "实例临时 Natives"
+      },
+      "cleanableDesc": {
+        "pool_orphans": "清理 .dawnland/pools/objects 中硬链接数为 1 且无任何实例引用的孤立对象。",
+        "shared_assets_libraries": "清理 .minecraft/assets 与 libraries 中无任何已安装实例引用的旧文件。",
+        "temp_files": "清理 .dawnland/temp 中残留的下载与解压临时文件。",
+        "caches": "清理版本缓存、模组图标缓存、截图缩略图及未使用的旧背景图片。",
+        "logs_and_crashes": "清理旧启动器日志（保留今日活跃日志）、实例日志、崩溃报告及空闲时的 AI 引擎日志。",
+        "instance_natives": "清理非运行中实例解压的原生动态库目录，下次启动会自动重建。"
+      },
+      "skipReasons": {
+        "active_task": "存在活跃下载或安装任务，已跳过",
+        "instance_running": "该实例正在运行中，已跳过",
+        "ai_engine_busy": "本地 AI 引擎正在使用中，已跳过",
+        "internal_error": "清理时发生内部错误"
+      },
+      "breakdown": {
+        "title": "空间占用分布",
+        "openFolder": "打开目录",
+        "openFolderFailed": "无法打开目录",
+        "filesCount": "{count} 个文件",
+        "empty": "暂无数据",
+        "noItems": "暂无可展示项目"
+      },
+      "instances": {
+        "title": "游戏实例明细",
+        "logical": "逻辑大小",
+        "exclusive": "独享可释放",
+        "shared": "硬链接共享",
+        "cleanable": "可清日志/原生库",
+        "running": "运行中",
+        "empty": "未检测到游戏实例"
+      },
+      "ai": {
+        "title": "本地 AI 模型与推理引擎",
+        "modelsTitle": "已下载的 GGUF 模型",
+        "engineTitle": "llama.cpp 推理引擎",
+        "engineInstalled": "已安装",
+        "engineNotInstalled": "未安装",
+        "engineBusy": "推理中",
+        "engineLog": "引擎日志",
+        "deleteModel": "删除模型",
+        "deleteEngine": "删除引擎",
+        "deleteConfirmTitle": "确认删除本地 AI 文件",
+        "deleteModelConfirmDesc": "确定要删除模型 {name} 吗？删除后如需使用本地崩溃分析需重新下载。",
+        "deleteEngineConfirmDesc": "确定要删除本地 llama.cpp 推理引擎吗？不会删除你的 GGUF 模型文件。",
+        "emptyModels": "未检测到本地 AI 模型文件"
+      },
+      "jdks": {
+        "title": "内置便携 JDK",
+        "sourceDefault": "默认目录",
+        "sourceCustom": "自定义目录",
+        "inUse": "使用中",
+        "deleteJdk": "删除",
+        "deleteConfirmTitle": "确认删除便携 JDK",
+        "deleteConfirmDesc": "确定要删除 {name} 吗？不会影响系统已安装的其他 Java 版本。",
+        "empty": "未检测到便携 JDK 目录"
+      },
+      "databases": {
+        "title": "数据库与配置文件",
+        "configsLabel": "配置文件与元数据",
+        "walShmLabel": "WAL/SHM",
+        "clearFinishedTasks": "同时清理已完成/已失败/已取消的历史任务记录",
+        "compactButton": "压缩数据库 (VACUUM)",
+        "compacting": "正在压缩...",
+        "compactSuccess": "压缩完成：{before} → {after}（释放 {freed}）",
+        "compactPartial": "已压缩 {count} 个数据库（释放 {freed}），部分数据库未能压缩",
+        "dbNames": {
+          "tasks": "任务历史库",
+          "crash_history": "崩溃分析历史库",
+          "statistics": "游玩统计库",
+          "screenshots": "截图元数据库",
+          "translations": "模组译名库"
+        }
+      },
+      "cacheDetails": {
+        "modCache": "模组缓存",
+        "versionCache": "版本缓存",
+        "screenshotThumbs": "截图缩略图",
+        "staleBackgrounds": "旧背景图",
+        "activeBackground": "当前背景图",
+        "launcherLogs": "启动器日志",
+        "instanceLogs": "实例日志",
+        "instanceCrashes": "崩溃报告",
+        "instanceNatives": "原生库"
+      },
+      "policy": {
+        "title": "缓存池与自动清理策略",
+        "desc": "控制新下载文件是否进入全局硬链接模组缓存池，以及启动器何时自动回收无引用文件。"
+      },
+      "delete": {
+        "confirm": "确认删除",
+        "cancel": "取消",
+        "success": "已删除 {name}，释放 {freed}",
+        "failed": "删除失败",
+        "busyAi": "本地 AI 引擎正在运行或执行推理，请稍后再试。",
+        "jdkInUse": "该便携 JDK 正在被运行中的游戏实例使用，请先关闭游戏。"
+      },
+      "stages": {
+        "instances": "游戏实例",
+        "shared_game_files": "共享资源与运行库",
+        "mod_pool": "全局模组缓存池",
+        "caches_and_logs": "缓存、日志与背景",
+        "ai_and_java": "本地 AI 与便携 JDK",
+        "databases_and_configs": "数据库与配置文件"
+      }
     },
     "experimental": {
       "bannerTitle": "实验性功能提醒",

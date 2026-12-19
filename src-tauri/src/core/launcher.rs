@@ -105,6 +105,36 @@ impl RunningInstances {
         !self.get_running_instances().await.is_empty()
     }
 
+    /// Returns canonicalized executable paths for all currently alive tracked game processes.
+    pub async fn get_running_java_paths(&self) -> Vec<PathBuf> {
+        let mut map = self.0.lock().await;
+        let pids: Vec<(String, u32)> = map.iter().map(|(k, v)| (k.clone(), v.pid)).collect();
+        let mut dead = Vec::new();
+        let mut exe_paths = Vec::new();
+        if !pids.is_empty() {
+            let pid_objs: Vec<sysinfo::Pid> =
+                pids.iter().map(|(_, p)| sysinfo::Pid::from_u32(*p)).collect();
+            let mut sys = sysinfo::System::new();
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&pid_objs), true);
+            for (name, pid) in pids {
+                match sys.process(sysinfo::Pid::from_u32(pid)) {
+                    Some(proc_info) if pid > 0 => {
+                        if let Some(exe) = proc_info.exe() {
+                            exe_paths.push(exe.to_path_buf());
+                        }
+                    }
+                    _ => {
+                        dead.push(name);
+                    }
+                }
+            }
+        }
+        for name in dead {
+            map.remove(&name);
+        }
+        exe_paths
+    }
+
     /// Removes the instance entry only if it still belongs to `launch_flag`.
     /// Returns `true` if a newer replacement launch now owns the entry.
     pub async fn cleanup_exited_launch(

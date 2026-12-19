@@ -652,9 +652,177 @@
       "general": "General",
       "appearance": "Appearance",
       "java": "Java",
+      "storage": "Storage & Cleanup",
       "experimental": "Experimental",
       "logs": "Log Center",
       "about": "About"
+    },
+    "storage": {
+      "tabName": "Storage & Cleanup",
+      "title": "Storage & Cleanup",
+      "subtitle": "Inspect real disk usage across all Dawnland locations (.minecraft, .dawnland, app data, and custom JDK directory) and safely reclaim space.",
+      "rescan": "Rescan",
+      "scanning": "Scanning...",
+      "scanProgress": "Scanning {stage} ({progress}/{total})",
+      "scanFailed": "Failed to scan storage usage",
+      "lastScanned": "Last scanned",
+      "totalPhysical": "Physical Usage (Deduplicated)",
+      "totalLogical": "Logical Size",
+      "hardlinkSaved": "Saved by Hard Links",
+      "hardlinkSavedTip": "Files shared between the global mod cache pool and multiple instances only occupy disk space once.",
+      "reclaimableTotal": "Safely Reclaimable",
+      "diskSpaceTitle": "Disk Space",
+      "diskFree": "Free",
+      "diskUsed": "Used",
+      "diskTotal": "Total",
+      "primaryVolume": "Primary Volume",
+      "volumeRoles": {
+        "minecraft": "Game Dir",
+        "dawnland": "Launcher Data",
+        "app_data": "Background Data",
+        "custom_jdk": "Custom JDK"
+      },
+      "tiers": {
+        "safe": "Safe Cleanup",
+        "optional": "Delete Individually",
+        "protected": "Protected Core Data"
+      },
+      "categories": {
+        "instances": "Game Instances",
+        "shared_game_files": "Shared Assets & Libraries",
+        "mod_pool": "Global Mod Cache Pool",
+        "ai_models": "Local AI Models",
+        "ai_engine": "Local AI Engine",
+        "portable_jdks": "Portable JDKs",
+        "caches": "Caches & Thumbnails",
+        "temp_files": "Temporary Files",
+        "logs_and_crashes": "Logs & Crash Reports",
+        "instance_natives": "Instance Natives",
+        "databases_and_configs": "Databases & Configs",
+        "global_assets": "Global Asset Presets"
+      },
+      "cleanable": {
+        "title": "One-Click Safe Cleanup",
+        "desc": "Only regenerable or unreferenced files are removed. Saves, mods, configs, and today's active log are never touched.",
+        "selectAll": "Select All",
+        "clearSelection": "Clear Selection",
+        "selectedSummary": "{count} selected · estimated {size} reclaimable",
+        "cleanButton": "Clean Selected",
+        "cleaning": "Cleaning...",
+        "cleanSuccess": "Safely freed {freed} ({count} files/entries removed)",
+        "cleanSkipped": "Skipped {skipped} item(s) due to running games or active tasks",
+        "noSelection": "Please select at least one category to clean",
+        "pool_orphans": "Orphan Mod Pool Objects",
+        "shared_assets_libraries": "Unreferenced Assets & Libraries",
+        "temp_files": "Temporary Download & Extract Files",
+        "caches": "Caches, Thumbnails & Stale Backgrounds",
+        "logs_and_crashes": "Historical Logs & Crash Reports",
+        "instance_natives": "Instance Natives"
+      },
+      "cleanableDesc": {
+        "pool_orphans": "Remove objects in .dawnland/pools/objects with link count 1 and no instance references.",
+        "shared_assets_libraries": "Remove unreferenced files in .minecraft/assets and libraries.",
+        "temp_files": "Clear leftover download and extraction staging files in .dawnland/temp.",
+        "caches": "Clear version caches, mod icon cache, screenshot thumbnails, and unused background images.",
+        "logs_and_crashes": "Clear older launcher logs (keeps today's active log), instance logs, crash reports, and idle AI engine logs.",
+        "instance_natives": "Remove extracted native library folders for stopped instances; they are rebuilt on launch."
+      },
+      "skipReasons": {
+        "active_task": "Skipped due to active download or install task",
+        "instance_running": "Skipped because the instance is running",
+        "ai_engine_busy": "Skipped because the local AI engine is busy",
+        "internal_error": "Internal error during cleanup"
+      },
+      "breakdown": {
+        "title": "Storage Breakdown",
+        "openFolder": "Open Folder",
+        "openFolderFailed": "Failed to open folder",
+        "filesCount": "{count} files",
+        "empty": "No data available",
+        "noItems": "No items found"
+      },
+      "instances": {
+        "title": "Game Instances",
+        "logical": "Logical",
+        "exclusive": "Exclusive Reclaimable",
+        "shared": "Shared Hard Links",
+        "cleanable": "Cleanable Logs/Natives",
+        "running": "Running",
+        "empty": "No game instances found"
+      },
+      "ai": {
+        "title": "Local AI Models & Engine",
+        "modelsTitle": "Downloaded GGUF Models",
+        "engineTitle": "llama.cpp Inference Engine",
+        "engineInstalled": "Installed",
+        "engineNotInstalled": "Not Installed",
+        "engineBusy": "Busy",
+        "engineLog": "Engine Log",
+        "deleteModel": "Delete Model",
+        "deleteEngine": "Delete Engine",
+        "deleteConfirmTitle": "Confirm Local AI Removal",
+        "deleteModelConfirmDesc": "Delete model {name}? You will need to download it again to use local crash analysis.",
+        "deleteEngineConfirmDesc": "Delete the local llama.cpp engine? Your GGUF model files will remain intact.",
+        "emptyModels": "No local AI models found"
+      },
+      "jdks": {
+        "title": "Portable JDKs",
+        "sourceDefault": "Default Dir",
+        "sourceCustom": "Custom Dir",
+        "inUse": "In Use",
+        "deleteJdk": "Delete",
+        "deleteConfirmTitle": "Confirm Portable JDK Removal",
+        "deleteConfirmDesc": "Delete {name}? System-installed Java runtimes will not be affected.",
+        "empty": "No portable JDK directories found"
+      },
+      "databases": {
+        "title": "Databases & Config Files",
+        "configsLabel": "Configs & Metadata",
+        "walShmLabel": "WAL/SHM",
+        "clearFinishedTasks": "Also clear completed/failed/cancelled task history",
+        "compactButton": "Compact Databases (VACUUM)",
+        "compacting": "Compacting...",
+        "compactSuccess": "Compacted: {before} → {after} (freed {freed})",
+        "compactPartial": "Compacted {count} database(s) (freed {freed}); some could not be compacted",
+        "dbNames": {
+          "tasks": "Task History DB",
+          "crash_history": "Crash History DB",
+          "statistics": "Playtime Statistics DB",
+          "screenshots": "Screenshots Metadata DB",
+          "translations": "Mod Translations DB"
+        }
+      },
+      "cacheDetails": {
+        "modCache": "Mod Cache",
+        "versionCache": "Version Cache",
+        "screenshotThumbs": "Screenshot Thumbs",
+        "staleBackgrounds": "Stale Backgrounds",
+        "activeBackground": "Active Background",
+        "launcherLogs": "Launcher Logs",
+        "instanceLogs": "Instance Logs",
+        "instanceCrashes": "Crash Reports",
+        "instanceNatives": "Natives"
+      },
+      "policy": {
+        "title": "Mod Cache Pool & Auto-GC Policy",
+        "desc": "Configure whether new downloads use the global hard-link cache pool and when unreferenced files are automatically reclaimed."
+      },
+      "delete": {
+        "confirm": "Delete",
+        "cancel": "Cancel",
+        "success": "Deleted {name}, freed {freed}",
+        "failed": "Delete Failed",
+        "busyAi": "The local AI engine is currently running or busy. Please try again later.",
+        "jdkInUse": "This portable JDK is currently used by a running instance. Close the game first."
+      },
+      "stages": {
+        "instances": "game instances",
+        "shared_game_files": "shared assets & libraries",
+        "mod_pool": "global mod cache pool",
+        "caches_and_logs": "caches, logs & backgrounds",
+        "ai_and_java": "local AI & portable JDKs",
+        "databases_and_configs": "databases & configs"
+      }
     },
     "experimental": {
       "bannerTitle": "Experimental Features Notice",

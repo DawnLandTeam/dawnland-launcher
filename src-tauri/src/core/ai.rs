@@ -10,21 +10,55 @@ use tokio::sync::Mutex;
 use crate::error::AppError;
 use crate::downloader::{DownloadTask, run_batch_download};
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tauri::{AppHandle, Emitter};
 
 type EngineState = Arc<Mutex<Option<(Child, u16)>>>;
 static LLAMA_ENGINE: std::sync::OnceLock<EngineState> = std::sync::OnceLock::new();
+static ACTIVE_LOCAL_AI_JOBS: AtomicUsize = AtomicUsize::new(0);
+
+struct LocalAiJobGuard;
+
+impl LocalAiJobGuard {
+    fn enter() -> Self {
+        ACTIVE_LOCAL_AI_JOBS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for LocalAiJobGuard {
+    fn drop(&mut self) {
+        ACTIVE_LOCAL_AI_JOBS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Returns `true` if a local llama.cpp inference job is active or the engine child process is alive.
+pub async fn is_llama_engine_busy() -> bool {
+    if ACTIVE_LOCAL_AI_JOBS.load(Ordering::Acquire) > 0 {
+        return true;
+    }
+    let engine_lock_arc = get_engine_lock();
+    let mut engine_lock = engine_lock_arc.lock().await;
+    if let Some((child, _)) = engine_lock.as_mut() {
+        match child.try_wait() {
+            Ok(None) => return true,
+            _ => {
+                *engine_lock = None;
+            }
+        }
+    }
+    false
+}
 
 fn get_engine_lock() -> EngineState {
     LLAMA_ENGINE.get_or_init(|| Arc::new(Mutex::new(None))).clone()
 }
 
-fn get_models_dir() -> PathBuf {
+pub(crate) fn get_models_dir() -> PathBuf {
     get_dawnland_dir().join("models")
 }
 
-fn get_engine_dir() -> PathBuf {
+pub(crate) fn get_engine_dir() -> PathBuf {
     get_dawnland_dir().join("ai_engine")
 }
 
@@ -257,6 +291,7 @@ pub async fn start_llama_engine(model_name: &str) -> Result<u16, String> {
     if !crate::core::fs_utils::is_safe_single_name(model_name) {
         return Err(format!("Invalid model filename: {}", model_name));
     }
+    let _job_guard = LocalAiJobGuard::enter();
     let engine_lock_arc = get_engine_lock();
     let mut engine_lock = engine_lock_arc.lock().await;
     if let Some((child, port)) = engine_lock.as_mut() {
@@ -556,6 +591,7 @@ pub async fn analyze_crash(crash_log: String, language: Option<String>, context_
     let provider = effective_ai_provider(&settings);
     let ai_config = settings.ai_config;
     
+    let mut _local_ai_guard: Option<LocalAiJobGuard> = None;
     let (base_url, api_key, model) = match provider {
         AiProviderType::RemoteApi => {
             let trimmed_url = ai_config
@@ -581,6 +617,7 @@ pub async fn analyze_crash(crash_log: String, language: Option<String>, context_
             (url, key, model_name)
         }
         AiProviderType::EmbeddedLlm => {
+            _local_ai_guard = Some(LocalAiJobGuard::enter());
             let model_name = ai_config.active_embedded_model
                 .ok_or_else(|| AppError::from("No active embedded model selected. Please select one in settings.".to_string()))?;
             

@@ -186,6 +186,16 @@ impl TaskDatabase {
             .await
             .map_err(|e| TaskError::Database(e.to_string()))
     }
+
+    pub async fn vacuum(&self) -> Result<(), TaskError> {
+        self.conn
+            .call(|conn| -> ::rusqlite::Result<()> {
+                conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| TaskError::Database(e.to_string()))
+    }
 }
 
 #[cfg(test)]
