@@ -8,7 +8,7 @@ export default {
 import { ref, computed, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useI18n } from "vue-i18n";
-import { Settings, Puzzle, Box, Globe, Sparkles, ArrowLeft, RefreshCw, Share2, AlertTriangle, Pencil } from "@lucide/vue";
+import { Settings, Puzzle, Box, Globe, Sparkles, ArrowLeft, RefreshCw, Share2, AlertTriangle, Pencil, Image } from "@lucide/vue";
 import DSidebarTabs from "../components/ui/DSidebarTabs.vue";
 
 
@@ -27,6 +27,7 @@ import InstanceModsTab from "../components/instances/InstanceModsTab.vue";
 import InstanceResourcepacksTab from "../components/instances/InstanceResourcepacksTab.vue";
 import InstanceWorldsTab from "../components/instances/InstanceWorldsTab.vue";
 import InstanceShadersTab from "../components/instances/InstanceShadersTab.vue";
+import InstanceScreenshotsTab from "../components/instances/InstanceScreenshotsTab.vue";
 import ModpackInstallTab from "../components/downloads/ModpackInstallTab.vue";
 import CrashHistoryPanel from "../components/CrashHistoryPanel.vue";
 import { isInstanceBusy } from "../types";
@@ -69,6 +70,7 @@ const tabs = [
   { id: 'resourcepacks', name: 'instances.resourcepacks', icon: Box, group: 'downloadsCenter.groups.game' },
   { id: 'shaders', name: 'downloadsCenter.tabs.shader', icon: Sparkles, group: 'downloadsCenter.groups.game' },
   { id: 'worlds', name: 'downloadsCenter.tabs.world', icon: Globe, group: 'downloadsCenter.groups.game' },
+  { id: 'screenshots', name: 'instances.screenshots', icon: Image, group: 'downloadsCenter.groups.game' },
   { id: 'crash_history', name: 'instances.crashHistory', icon: AlertTriangle },
 ];
 
@@ -273,6 +275,7 @@ watch(instanceId, async (newId) => {
             :initial-sub-tab="worldsInitialSubTab"
             :initial-world="worldsInitialWorld"
           />
+          <InstanceScreenshotsTab v-else-if="activeTab === 'screenshots'" :instance-id="instanceId" />
           <CrashHistoryPanel v-else-if="activeTab === 'crash_history'" :instance-id="instanceId" />
           <ModpackInstallTab 
             v-else-if="activeTab === 'update_modpack'"

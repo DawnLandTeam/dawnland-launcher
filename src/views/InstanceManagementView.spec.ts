@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { mount, flushPromises } from '@vue/test-utils';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { mount, flushPromises, type VueWrapper } from '@vue/test-utils';
 import { reactive, ref } from 'vue';
 import InstanceManagementView from './InstanceManagementView.vue';
 import i18n from '../i18n';
@@ -64,6 +64,8 @@ vi.mock('../composables/useLaunchState', () => ({
 }));
 
 describe('InstanceManagementView - 6-Tab Slimming & Legacy Redirects', () => {
+  let activeWrapper: VueWrapper | null = null;
+
   beforeEach(() => {
     vi.clearAllMocks();
     mockRoute.params = { id: 'FabricPack' };
@@ -71,8 +73,13 @@ describe('InstanceManagementView - 6-Tab Slimming & Legacy Redirects', () => {
     i18n.global.locale.value = 'zh-CN';
   });
 
+  afterEach(() => {
+    activeWrapper?.unmount();
+    activeWrapper = null;
+  });
+
   function mountView() {
-    return mount(InstanceManagementView, {
+    activeWrapper = mount(InstanceManagementView, {
       global: {
         plugins: [i18n],
         stubs: {
@@ -87,27 +94,37 @@ describe('InstanceManagementView - 6-Tab Slimming & Legacy Redirects', () => {
             props: ['initialSubTab', 'initialWorld'],
             template: '<div data-testid="inst-worlds" :data-subtab="initialSubTab" :data-world="initialWorld" />',
           },
+          InstanceScreenshotsTab: { template: '<div data-testid="inst-screenshots" />' },
           CrashHistoryPanel: { template: '<div data-testid="inst-crash" />' },
           ModpackInstallTab: { template: '<div data-testid="inst-modpack" />' },
         },
       },
     });
+    return activeWrapper;
   }
 
-  it('renders 6 core sidebar tabs without statistics, datapacks, or custom asset tabs', async () => {
+  it('renders 7 core sidebar tabs including screenshots without statistics, datapacks, or custom asset tabs', async () => {
     const wrapper = mountView();
     await flushPromises();
 
     const tabs = wrapper.findAll('[role="tab"]').map((tab) => tab.text().trim());
-    expect(tabs).toHaveLength(6);
+    expect(tabs).toHaveLength(7);
     expect(tabs.some((t) => t.includes('实例设置'))).toBe(true);
     expect(tabs.some((t) => t.includes('模组'))).toBe(true);
     expect(tabs.some((t) => t.includes('资源包'))).toBe(true);
     expect(tabs.some((t) => t.includes('光影'))).toBe(true);
     expect(tabs.some((t) => t.includes('世界'))).toBe(true);
+    expect(tabs.some((t) => t.includes('截图'))).toBe(true);
     expect(tabs.some((t) => t.includes('崩溃历史'))).toBe(true);
     expect(tabs.some((t) => t.includes('统计'))).toBe(false);
     expect(tabs.some((t) => t.includes('数据包'))).toBe(false);
+  });
+
+  it('renders InstanceScreenshotsTab when ?tab=screenshots is active', async () => {
+    mockRoute.query = { tab: 'screenshots' };
+    const wrapper = mountView();
+    await flushPromises();
+    expect(wrapper.find('[data-testid="inst-screenshots"]').exists()).toBe(true);
   });
 
   it('maps legacy ?tab= queries to the consolidated tabs', async () => {

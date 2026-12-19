@@ -1186,6 +1186,16 @@ pub async fn delete_instance(
         }
     }
 
+    if let Some(screenshots_db) = app.try_state::<crate::core::screenshots::ScreenshotsDb>() {
+        if let Err(e) = screenshots_db.delete_instance(version_id.clone()).await {
+            tracing::warn!(
+                "Failed to delete screenshot favorites for instance {}: {}",
+                version_id,
+                e
+            );
+        }
+    }
+
     tracing::info!("Deleted instance: {}", version_id);
 
     // Automatically trigger debounced garbage collection of the global mod cache
@@ -2015,6 +2025,20 @@ pub async fn rename_instance(
         if let Err(e) = crash_db.rename_instance(old_id.clone(), new_id.clone()).await {
             tracing::warn!(
                 "Failed to migrate crash history during rename ({} -> {}): {}",
+                old_id,
+                new_id,
+                e
+            );
+        }
+    }
+
+    if let Some(screenshots_db) = app.try_state::<crate::core::screenshots::ScreenshotsDb>() {
+        if let Err(e) = screenshots_db
+            .rename_instance(old_id.clone(), new_id.clone())
+            .await
+        {
+            tracing::warn!(
+                "Failed to migrate screenshot favorites during rename ({} -> {}): {}",
                 old_id,
                 new_id,
                 e

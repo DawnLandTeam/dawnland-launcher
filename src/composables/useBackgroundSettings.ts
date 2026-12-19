@@ -377,6 +377,29 @@ export async function commitBackgroundStyle(
   return activeStyleCommitPromise;
 }
 
+export async function setScreenshotAsBackground(
+  instanceId: string,
+  filename: string,
+): Promise<LauncherBackgroundState> {
+  isUpdating.value = true;
+  try {
+    const result = await invoke<LauncherBackgroundState>('set_screenshot_as_background', {
+      instanceId,
+      filename,
+    });
+    const normalized = normalizeBackgroundState(result);
+    if (!normalized) {
+      throw new Error('Invalid background state returned from backend');
+    }
+    imageLoadFailed.value = false;
+    applyAuthoritativeState(normalized, pendingStylePayload !== null);
+    isInitialized.value = true;
+    return backgroundState.value;
+  } finally {
+    isUpdating.value = false;
+  }
+}
+
 export async function resetBackground(resetStyle = true): Promise<LauncherBackgroundState> {
   isUpdating.value = true;
   pendingStylePayload = null;
@@ -439,6 +462,7 @@ export function useBackgroundSettings() {
     getEffectiveOverlayOpacity,
     initBackgroundSettings,
     pickCustomBackground,
+    setScreenshotAsBackground,
     previewBackgroundStyle,
     commitBackgroundStyle,
     resetBackground,

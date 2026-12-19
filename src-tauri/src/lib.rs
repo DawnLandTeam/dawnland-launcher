@@ -238,6 +238,15 @@ pub fn run() {
                 .unwrap_or_else(|| std::path::Path::new("."))
                 .join(".dawnland");
             std::fs::create_dir_all(&app_dir).unwrap_or_default();
+            let thumbs_dir = core::screenshots::get_thumbnail_cache_dir(base_dir);
+            std::fs::create_dir_all(&thumbs_dir).unwrap_or_default();
+            if let Err(e) = app.asset_protocol_scope().allow_directory(&thumbs_dir, false) {
+                tracing::warn!(
+                    "Failed to allow asset protocol scope for screenshot thumbnails {}: {}",
+                    crate::logger::redact::redact_user_paths(&thumbs_dir.display().to_string()),
+                    e
+                );
+            }
             let db_path = app_dir.join("tasks.db");
             let crash_db_path = app_dir.join("crash_history.db");
 
@@ -270,6 +279,16 @@ pub fn run() {
                     }
                     Err(e) => {
                         tracing::error!("Failed to initialize statistics database: {}", e);
+                    }
+                }
+
+                let screenshots_db_path = app_dir.join("screenshots.db");
+                match core::screenshots::ScreenshotsDb::new(screenshots_db_path).await {
+                    Ok(screenshots_db) => {
+                        app_handle.manage(screenshots_db);
+                    }
+                    Err(e) => {
+                        tracing::error!("Failed to initialize screenshots database: {}", e);
                     }
                 }
             });
@@ -530,6 +549,16 @@ pub fn run() {
             core::background::pick_and_set_launcher_background,
             core::background::update_launcher_background_style,
             core::background::reset_launcher_background,
+            // Screenshot management commands
+            core::screenshots::list_screenshots,
+            core::screenshots::get_screenshot_thumbnail,
+            core::screenshots::set_screenshot_favorite,
+            core::screenshots::rename_screenshot,
+            core::screenshots::delete_screenshots,
+            core::screenshots::copy_screenshot_to_clipboard,
+            core::screenshots::set_screenshot_as_background,
+            core::screenshots::reveal_screenshot,
+            core::screenshots::export_screenshots,
             // Resource naming & translation commands
             core::resource_naming::preview_resource_template,
             core::translation::search_translation_candidates,
