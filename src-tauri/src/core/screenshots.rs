@@ -344,11 +344,8 @@ pub fn parse_minecraft_screenshot_timestamp(filename: &str) -> Option<u64> {
     let prefix = stem.get(0..19)?;
     if stem.len() > 19 {
         let rest = &stem[19..];
-        if let Some(suffix) = rest.strip_prefix('_') {
-            if suffix.is_empty() || !suffix.chars().all(|c| c.is_ascii_digit()) {
-                return None;
-            }
-        } else {
+        let suffix = rest.strip_prefix('_')?;
+        if suffix.is_empty() || !suffix.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
     }
