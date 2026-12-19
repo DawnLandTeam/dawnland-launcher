@@ -684,13 +684,19 @@ fn normalize_rename_target(old_filename: &str, new_stem_input: &str) -> Result<S
     }
 
     let ext_suffix = format!(".{}", ext);
-    let stem = if trimmed.len() > ext_suffix.len()
-        && trimmed[trimmed.len() - ext_suffix.len()..].eq_ignore_ascii_case(&ext_suffix)
-    {
-        trimmed[..trimmed.len() - ext_suffix.len()].trim_end()
-    } else {
-        trimmed
-    };
+    let stem = trimmed
+        .len()
+        .checked_sub(ext_suffix.len())
+        .filter(|&split_idx| split_idx > 0)
+        .and_then(|split_idx| {
+            let tail = trimmed.get(split_idx..)?;
+            if tail.eq_ignore_ascii_case(&ext_suffix) {
+                trimmed.get(..split_idx).map(str::trim_end)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(trimmed);
 
     if stem.is_empty() {
         return Err(DawnlandError::InvalidImageFormat(
@@ -1625,6 +1631,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(case_renamed.filename, "Gamma.png");
+    }
+
+    #[test]
+    fn test_normalize_rename_target_unicode_stems() {
+        // "照片" is 6 bytes, ".png" is 4 bytes -> split index 2 lands inside a CJK char
+        assert_eq!(normalize_rename_target("alpha.png", "照片").unwrap(), "照片.png");
+        assert_eq!(
+            normalize_rename_target("alpha.png", "照片.PNG").unwrap(),
+            "照片.png"
+        );
+        assert_eq!(
+            normalize_rename_target("alpha.png", "日落🌄").unwrap(),
+            "日落🌄.png"
+        );
+        assert_eq!(normalize_rename_target("alpha.png", "a").unwrap(), "a.png");
     }
 
     #[tokio::test]
