@@ -128,8 +128,17 @@ fn extract_loader_version_from_id(current_id: &str) -> Option<String> {
         let parts: Vec<&str> = current_id.split('-').collect();
         if parts.len() >= 2 {
             // Some IDs are forge-<loader>-<mc>, some are forge-<mc>-<loader>.
-            // Recognize both classic (1.x) and year-based (26.x+) MC versions.
-            if crate::core::manager::is_known_mc_version(parts[1]) && parts.len() >= 3 {
+            // Disambiguate legacy Forge majors (e.g. forge-35.1.4-1.16.4) from
+            // year-based MC versions (e.g. forge-26.1-55.0.1) using classic MC position.
+            let p1_is_classic = crate::core::manager::is_classic_mc_version(parts[1]);
+            let p2_is_classic = parts
+                .get(2)
+                .is_some_and(|p| crate::core::manager::is_classic_mc_version(p));
+            if parts.len() >= 3
+                && (p1_is_classic
+                    || (!p2_is_classic
+                        && crate::core::manager::is_known_mc_version(parts[1])))
+            {
                 return Some(parts[2].to_string());
             } else {
                 return Some(parts[1].to_string());
@@ -1401,6 +1410,18 @@ mod export_naming_tests {
         assert_eq!(
             extract_loader_version_from_id("fabric-loader-0.16.9-26.1.2").as_deref(),
             Some("0.16.9")
+        );
+        assert_eq!(
+            extract_loader_version_from_id("forge-35.1.4-1.16.4").as_deref(),
+            Some("35.1.4")
+        );
+        assert_eq!(
+            extract_loader_version_from_id("forge-31.2.63-1.15.2").as_deref(),
+            Some("31.2.63")
+        );
+        assert_eq!(
+            extract_loader_version_from_id("forge-26.0.63-1.14.2").as_deref(),
+            Some("26.0.63")
         );
     }
 }

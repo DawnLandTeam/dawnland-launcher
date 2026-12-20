@@ -889,9 +889,67 @@ pub fn parse_version_json(
     }
 }
 
-/// Covers 2026-2035 year-based Minecraft versions without colliding with
-/// Forge major versions (37.x-60.x+, e.g. 47.1.0, 55.0.1).
-const YEAR_BASED_MC_VERSION_RANGE: std::ops::RangeInclusive<u32> = 26..=35;
+/// Covers 2026-2030 year-based Minecraft versions while staying below legacy
+/// Forge 1.15/1.16 majors (31.x-36.x) and modern Forge majors (37.x+).
+const YEAR_BASED_MC_VERSION_RANGE: std::ops::RangeInclusive<u32> = 26..=30;
+
+fn has_loader_keyword(ver: &str) -> bool {
+    let lower = ver.to_lowercase();
+    ["fabric", "forge", "neoforge", "quilt", "optifine", "loader"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
+fn is_year_based_mc_numeric(numeric: &str) -> bool {
+    let segments: Vec<&str> = numeric.split('.').collect();
+    if !(2..=3).contains(&segments.len())
+        || segments
+            .iter()
+            .any(|seg| seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let Ok(major) = segments[0].parse::<u32>() else {
+        return false;
+    };
+    if !YEAR_BASED_MC_VERSION_RANGE.contains(&major) {
+        return false;
+    }
+    let Ok(minor) = segments[1].parse::<u32>() else {
+        return false;
+    };
+    if !(1..=12).contains(&minor) {
+        return false;
+    }
+    if let Some(patch_str) = segments.get(2) {
+        let Ok(patch) = patch_str.parse::<u32>() else {
+            return false;
+        };
+        if patch > 15 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns true if `ver` is a classic `1.x` Minecraft version string
+/// (e.g. `1.15.2`, `1.16.4`, `1.20.1`, `1.21.4-pre1`), rejecting loader IDs.
+pub(crate) fn is_classic_mc_version(ver: &str) -> bool {
+    let trimmed = ver.trim();
+    if trimmed.is_empty() || has_loader_keyword(trimmed) {
+        return false;
+    }
+    let numeric_prefix = trimmed.split('-').next().unwrap_or(trimmed);
+    let segments: Vec<&str> = numeric_prefix.split('.').collect();
+    if !(2..=3).contains(&segments.len())
+        || segments
+            .iter()
+            .any(|seg| seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    segments[0] == "1"
+}
 
 fn is_classic_snapshot(token: &str) -> bool {
     let bytes = token.as_bytes();
@@ -910,39 +968,15 @@ fn is_classic_snapshot(token: &str) -> bool {
 /// rejecting loader/wrapper instance IDs.
 pub(crate) fn is_known_mc_version(ver: &str) -> bool {
     let trimmed = ver.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || has_loader_keyword(trimmed) {
         return false;
     }
-    let lower = trimmed.to_lowercase();
-    if ["fabric", "forge", "neoforge", "quilt", "optifine", "loader"]
-        .iter()
-        .any(|kw| lower.contains(kw))
-    {
-        return false;
-    }
-    if is_classic_snapshot(trimmed) {
+    if is_classic_snapshot(trimmed) || is_classic_mc_version(trimmed) {
         return true;
     }
 
     let numeric_prefix = trimmed.split('-').next().unwrap_or(trimmed);
-    let segments: Vec<&str> = numeric_prefix.split('.').collect();
-    if !(2..=3).contains(&segments.len()) {
-        return false;
-    }
-    if segments
-        .iter()
-        .any(|seg| seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return false;
-    }
-
-    if segments[0] == "1" {
-        return true;
-    }
-    if let Ok(major) = segments[0].parse::<u32>() {
-        return YEAR_BASED_MC_VERSION_RANGE.contains(&major);
-    }
-    false
+    is_year_based_mc_numeric(numeric_prefix)
 }
 
 /// Extract Minecraft version from instance ID string.
@@ -973,18 +1007,7 @@ fn extract_mc_version_from_id(id: &str) -> Option<String> {
 
     // Pass 3: Year-based version tokens ("26.1", "26.1.2", etc.) with loader-version guards.
     for (i, part) in parts.iter().enumerate() {
-        let segments: Vec<&str> = part.split('.').collect();
-        if !(2..=3).contains(&segments.len())
-            || segments
-                .iter()
-                .any(|seg| seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()))
-        {
-            continue;
-        }
-        let Ok(major) = segments[0].parse::<u32>() else {
-            continue;
-        };
-        if !YEAR_BASED_MC_VERSION_RANGE.contains(&major) {
+        if !is_year_based_mc_numeric(part) {
             continue;
         }
 
@@ -5034,6 +5057,9 @@ mod tests {
         for invalid in [
             "",
             "26.1.0.5",
+            "26.0.63",
+            "31.2.63",
+            "35.1.4",
             "47.1.0",
             "55.0.1",
             "fabric-loader-0.16.9-26.1.2",
@@ -5045,6 +5071,22 @@ mod tests {
         ] {
             assert!(!is_known_mc_version(invalid), "expected invalid: {invalid}");
         }
+
+        assert!(is_classic_mc_version("1.16.4"));
+        assert!(!is_classic_mc_version("26.1"));
+        assert!(!is_classic_mc_version("35.1.4"));
+
+        assert_eq!(extract_mc_version_from_id("31.2.63"), None);
+        assert_eq!(extract_mc_version_from_id("35.1.4"), None);
+        assert_eq!(extract_mc_version_from_id("26.0.63"), None);
+        assert_eq!(
+            extract_mc_version_from_id("forge-35.1.4-1.16.4").as_deref(),
+            Some("1.16.4")
+        );
+        assert_eq!(
+            extract_mc_version_from_id("forge-31.2.63-1.15.2").as_deref(),
+            Some("1.15.2")
+        );
 
         assert_eq!(
             extract_mc_version_from_id("1.20.4-neoforge-20.4.80").as_deref(),
