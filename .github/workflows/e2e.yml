@@ -1,0 +1,226 @@
+name: E2E Tests
+
+on:
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  checks: write
+  pull-requests: write
+
+concurrency:
+  group: e2e-main-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e-windows:
+    name: E2E Tests (Windows)
+    runs-on: [ 'self-hosted', 'Windows' ]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+
+      - name: Detect docs-only changes
+        id: changes
+        shell: powershell
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if ($env:EVENT_NAME -ne 'pull_request') {
+            "should_run=true" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+
+          $baseBranch = "origin/$env:BASE_REF"
+          $changedFiles = git diff --name-only "$baseBranch...HEAD" 2>$null
+          if ($LASTEXITCODE -ne 0 -or -not $changedFiles) {
+            Write-Host "Could not compute changed files against $baseBranch (or diff empty); running E2E to be safe."
+            "should_run=true" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+
+          $nonDocs = @()
+          foreach ($file in $changedFiles) {
+            $norm = ($file -replace '\\', '/').Trim()
+            if ([string]::IsNullOrWhiteSpace($norm)) { continue }
+            $isDoc = ($norm -like '*.md') -or ($norm -like 'docs/*') -or ($norm -eq 'LICENSE') -or ($norm -eq '.editorconfig')
+            if (-not $isDoc) {
+              $nonDocs += $norm
+            }
+          }
+
+          if ($nonDocs.Count -eq 0) {
+            Write-Host "Docs-only PR detected; skipping E2E build and tests."
+            "should_run=false" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Host "Detected $($nonDocs.Count) non-doc file(s); E2E will run."
+            "should_run=true" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Write skipped summary and PR comment
+        if: steps.changes.outputs.should_run == 'false'
+        shell: powershell
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if (Get-Command node -ErrorAction SilentlyContinue) {
+            node e2e/scripts/generate-ci-report.mjs --skipped --reason "Docs-only change detected"
+          } else {
+            New-Item -ItemType Directory -Force -Path "test-results" | Out-Null
+            $msg = "### ⏭️ E2E Tests Skipped`n`n> **Reason**: Docs-only change detected`n"
+            $msg | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+            "<!-- dawnland-e2e-report -->`n$msg" | Set-Content -Path "test-results/e2e-pr-comment.md" -Encoding UTF8
+          }
+
+      - name: Ensure Rust toolchain is available
+        if: steps.changes.outputs.should_run == 'true'
+        shell: powershell
+        run: |
+          $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+          if (Test-Path $cargoBin) {
+            $cargoBin >> $env:GITHUB_PATH
+            $env:Path = "$cargoBin;$env:Path"
+          }
+          cargo --version
+          rustc --version
+
+      - name: Setup pnpm
+        if: steps.changes.outputs.should_run == 'true'
+        uses: pnpm/action-setup@a3252b78c470c02df07e9d59298aecedc3ccdd6d # v3
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        if: steps.changes.outputs.should_run == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: lts/*
+
+      - name: Configure pnpm store directory
+        if: steps.changes.outputs.should_run == 'true'
+        run: pnpm config set store-dir ~/.pnpm-store
+
+      - name: Install dependencies
+        if: steps.changes.outputs.should_run == 'true'
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright Chromium
+        if: steps.changes.outputs.should_run == 'true'
+        run: pnpm exec playwright install chromium
+
+      - name: Clean stale E2E outputs
+        if: steps.changes.outputs.should_run == 'true'
+        shell: powershell
+        run: |
+          foreach ($dir in @("e2e/.temp", "test-results", "playwright-report")) {
+            if (Test-Path $dir) {
+              Remove-Item -Recurse -Force $dir
+            }
+          }
+          Remove-Item -Force -ErrorAction SilentlyContinue "e2e/tauri-worker-*-last.log"
+
+      - name: Build E2E binary
+        id: build
+        if: steps.changes.outputs.should_run == 'true'
+        run: pnpm run build:e2e
+
+      - name: Run Playwright E2E tests
+        id: e2e
+        if: steps.changes.outputs.should_run == 'true' && steps.build.outcome == 'success'
+        continue-on-error: true
+        run: pnpm run test:e2e
+
+      - name: Generate CI summary and PR comment
+        if: always() && steps.changes.outputs.should_run == 'true'
+        shell: powershell
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          if ($env:BUILD_OUTCOME -ne 'success') {
+            node e2e/scripts/generate-ci-report.mjs --build-failed
+          } else {
+            node e2e/scripts/generate-ci-report.mjs
+          }
+
+      - name: Publish E2E test report to PR Checks
+        if: always() && steps.changes.outputs.should_run == 'true' && hashFiles('test-results/e2e-junit.xml') != ''
+        uses: dorny/test-reporter@v1
+        continue-on-error: true
+        with:
+          name: E2E Test Report (Playwright)
+          path: test-results/e2e-junit.xml
+          reporter: java-junit
+          fail-on-error: false
+
+      - name: Upload E2E report artifacts
+        if: always() && steps.changes.outputs.should_run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-report-pr-${{ github.event.pull_request.number || github.run_id }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            playwright-report/
+            test-results/
+            e2e/tauri-worker-*-last.log
+
+      - name: Create or update PR E2E comment
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const fs = require('fs');
+            const commentPath = 'test-results/e2e-pr-comment.md';
+            if (!fs.existsSync(commentPath)) {
+              core.info('No PR comment file found; skipping comment update.');
+              return;
+            }
+            const marker = '<!-- dawnland-e2e-report -->';
+            const body = fs.readFileSync(commentPath, 'utf8');
+            const issueNumber = context.payload.pull_request?.number;
+            if (!issueNumber) {
+              core.info('No pull_request number in context; skipping comment update.');
+              return;
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              per_page: 100,
+            });
+            const existing = comments.find((c) => typeof c.body === 'string' && c.body.includes(marker));
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+              core.info(`Updated existing E2E comment #${existing.id}.`);
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issueNumber,
+                body,
+              });
+              core.info('Created new E2E comment.');
+            }
+
+      - name: Fail job if build or E2E failed
+        if: steps.changes.outputs.should_run == 'true' && (steps.build.outcome != 'success' || steps.e2e.outcome != 'success')
+        shell: powershell
+        run: |
+          Write-Host "Build outcome: ${{ steps.build.outcome }}"
+          Write-Host "E2E outcome: ${{ steps.e2e.outcome }}"
+          exit 1

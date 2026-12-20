@@ -4,6 +4,12 @@ on:
   issue_comment:
     types: [created]
 
+permissions:
+  contents: read
+  checks: write
+  pull-requests: write
+  issues: write
+
 jobs:
   trigger-e2e:
     name: Check Trigger Conditions
@@ -15,12 +21,12 @@ jobs:
       (github.event.comment.author_association == 'MEMBER' || github.event.comment.author_association == 'OWNER' || github.event.comment.author_association == 'COLLABORATOR')
     runs-on: ubuntu-latest
     steps:
-      # 1. Acknowledge the command by reacting with 👀
-      - name: Add 👀 reaction to comment
-        uses: actions/github-script@v7
+      # 1. Acknowledge the command by reacting with eyes
+      - name: Add eyes reaction to comment
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
-            github.rest.reactions.createForIssueComment({
+            await github.rest.reactions.createForIssueComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               comment_id: context.payload.comment.id,
@@ -30,7 +36,7 @@ jobs:
       # 2. Get PR Info and HEAD Commit
       - name: Get PR Info
         id: pr-info
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const pr = await github.rest.pulls.get({
@@ -42,10 +48,9 @@ jobs:
 
       # 3. Verify that all other Check Runs have Succeeded
       - name: Check if other CI tests passed
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
-            // Load PR info so we can inspect branch protection on the base branch
             const pr = await github.rest.pulls.get({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -58,9 +63,6 @@ jobs:
               ref: '${{ steps.pr-info.outputs.sha }}'
             });
 
-            // Determine which checks are actually required by branch protection.
-            // If branch protection cannot be read or has no required status checks,
-            // we fall back to treating all non-current jobs as core CI.
             let requiredContexts = [];
             try {
               const { data: protection } = await github.rest.repos.getBranchProtection({
@@ -79,17 +81,12 @@ jobs:
             }
 
             const isRelevantRun = (run) => {
-              // Ignore the current job by name so we don't block on ourselves
               if (run.name === context.job) {
                 return false;
               }
-
-              // If branch protection defines required checks, use that list.
               if (requiredContexts.length > 0) {
                 return requiredContexts.includes(run.name);
               }
-
-              // Fallback: treat all other check runs as core CI.
               return true;
             };
 
@@ -118,11 +115,33 @@ jobs:
     name: Execute E2E Test
     needs: trigger-e2e
     runs-on: [ 'self-hosted', 'Windows' ]
+    timeout-minutes: 45
     steps:
       - name: Checkout PR Branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: refs/pull/${{ github.event.issue.number }}/head
+
+      - name: Ensure Rust toolchain is available
+        shell: powershell
+        run: |
+          $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+          if (Test-Path $cargoBin) {
+            $cargoBin >> $env:GITHUB_PATH
+            $env:Path = "$cargoBin;$env:Path"
+          }
+          cargo --version
+          rustc --version
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@a3252b78c470c02df07e9d59298aecedc3ccdd6d # v3
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: lts/*
 
       - name: Ensure pnpm store dir
         run: pnpm config set store-dir ~/.pnpm-store
@@ -143,38 +162,113 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-playwright-
 
-      - name: Install pnpm
-        uses: pnpm/action-setup@a3252b78c470c02df07e9d59298aecedc3ccdd6d # v3
-        with:
-          version: 11
-      - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: lts/*
       - name: Install Dependencies
-        run: pnpm install
-      - name: Install Playwright Browsers
-        run: pnpm exec playwright install --with-deps chromium
-      - name: Run Playwright E2E
-        run: pnpm run test:e2e-with-build
+        run: pnpm install --frozen-lockfile
 
-      # 4. Reply with results in the PR using Quote format
+      - name: Install Playwright Browsers
+        run: pnpm exec playwright install chromium
+
+      - name: Clean stale E2E outputs
+        shell: powershell
+        run: |
+          foreach ($dir in @("e2e/.temp", "test-results", "playwright-report")) {
+            if (Test-Path $dir) {
+              Remove-Item -Recurse -Force $dir
+            }
+          }
+          Remove-Item -Force -ErrorAction SilentlyContinue "e2e/tauri-worker-*-last.log"
+
+      - name: Build E2E binary
+        id: build
+        run: pnpm run build:e2e
+
+      - name: Run Playwright E2E
+        id: e2e
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        run: pnpm run test:e2e
+
+      - name: Generate CI summary and PR comment
+        if: always()
+        shell: powershell
+        env:
+          PR_NUMBER: ${{ github.event.issue.number }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          if ($env:BUILD_OUTCOME -ne 'success') {
+            node e2e/scripts/generate-ci-report.mjs --build-failed
+          } else {
+            node e2e/scripts/generate-ci-report.mjs
+          }
+
+      - name: Publish E2E test report to PR Checks
+        if: always() && hashFiles('test-results/e2e-junit.xml') != ''
+        uses: dorny/test-reporter@v1
+        continue-on-error: true
+        with:
+          name: E2E Test Report (Playwright)
+          path: test-results/e2e-junit.xml
+          reporter: java-junit
+          fail-on-error: false
+
+      - name: Upload E2E report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-report-pr-${{ github.event.issue.number }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            playwright-report/
+            test-results/
+            e2e/tauri-worker-*-last.log
+
+      # 4. Reply with results in the PR using Quote format and embedded report
       - name: Quote command and report result
         if: always()
-        uses: actions/github-script@v7
+        continue-on-error: true
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
-            const status = '${{ job.status }}';
+            const fs = require('fs');
+            const buildOutcome = '${{ steps.build.outcome }}';
+            const e2eOutcome = '${{ steps.e2e.outcome }}';
+            const passed = buildOutcome === 'success' && e2eOutcome === 'success';
             const user = '${{ github.actor }}';
             const commentUrl = '${{ github.event.comment.html_url }}';
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            
-            const statusIcon = status === 'success' ? '✅' : '❌';
-            const body = `> [!NOTE]\n> **@${user}** triggered [E2E test command](${commentUrl})\n\n**Test execution finished!** Final result: ${statusIcon} **${status}**\n\n🔍 [Click here to vi[...]`
-            
-            github.rest.issues.createComment({
+            const statusIcon = passed ? '✅' : '❌';
+            const statusText = passed ? 'success' : 'failure';
+
+            let reportSection = '';
+            const commentPath = 'test-results/e2e-pr-comment.md';
+            if (fs.existsSync(commentPath)) {
+              reportSection = fs.readFileSync(commentPath, 'utf8').replace('<!-- dawnland-e2e-report -->', '').trim();
+            } else {
+              reportSection = `🔍 [View full workflow run and artifacts](${runUrl})`;
+            }
+
+            const body = [
+              '<!-- dawnland-e2e-report -->',
+              `> [!NOTE]`,
+              `> **@${user}** triggered [E2E test command](${commentUrl})`,
+              '',
+              `**Test execution finished!** Final result: ${statusIcon} **${statusText}**`,
+              '',
+              reportSection,
+            ].join('\n');
+
+            await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: context.issue.number,
-              body: body
+              body,
             });
+
+      - name: Fail job if build or E2E failed
+        if: steps.build.outcome != 'success' || steps.e2e.outcome != 'success'
+        shell: powershell
+        run: |
+          Write-Host "Build outcome: ${{ steps.build.outcome }}"
+          Write-Host "E2E outcome: ${{ steps.e2e.outcome }}"
+          exit 1

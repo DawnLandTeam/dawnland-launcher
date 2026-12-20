@@ -7206,9 +7206,31 @@ async fn download_mod_file_task(
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
 
-    // Validate URL scheme and host
-    let parsed_url = reqwest::Url::parse(url).map_err(|e| format!("Invalid download URL: {}", e))?;
-    validate_preset_download_url(&parsed_url)?;
+    // Validate URL scheme and host (under e2e feature, allow local loopback Modrinth CDN redirect)
+    #[cfg(feature = "e2e")]
+    let (parsed_url, skip_preset_host_check) = {
+        let mut effective_url = url.to_string();
+        let mut skip = false;
+        if let Ok(cdn_base) = std::env::var("DAWNLAND_E2E_MODRINTH_CDN_BASE") {
+            let cdn_base = cdn_base.trim().trim_end_matches('/');
+            if !cdn_base.is_empty() && effective_url.starts_with("https://cdn.modrinth.com/") {
+                let suffix = effective_url.trim_start_matches("https://cdn.modrinth.com");
+                effective_url = format!("{}{}", cdn_base, suffix);
+                skip = true;
+            }
+        }
+        let parsed = reqwest::Url::parse(&effective_url)
+            .map_err(|e| format!("Invalid download URL: {}", e))?;
+        (parsed, skip)
+    };
+    #[cfg(not(feature = "e2e"))]
+    let (parsed_url, skip_preset_host_check) = (
+        reqwest::Url::parse(url).map_err(|e| format!("Invalid download URL: {}", e))?,
+        false,
+    );
+    if !skip_preset_host_check {
+        validate_preset_download_url(&parsed_url)?;
+    }
 
     let mut response = client
         .get(parsed_url)
@@ -7217,7 +7239,9 @@ async fn download_mod_file_task(
         .map_err(|e| format!("Failed to download file: {}", e))?;
 
     // Validate URL after any redirects
-    validate_preset_download_url(response.url())?;
+    if !skip_preset_host_check {
+        validate_preset_download_url(response.url())?;
+    }
 
     if !response.status().is_success() {
         return Err(format!(

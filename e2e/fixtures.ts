@@ -2,6 +2,7 @@ import { test as base, chromium, type Page, type Browser } from '@playwright/tes
 import { spawn, execFileSync, type ChildProcess } from 'child_process';
 import path from 'path';
 import fs from 'fs';
+import { startMockBackend, type MockBackendServer } from './fixtures/mock-backend';
 
 export function resolveSafePath(baseDir: string, ...segments: string[]): string {
   if (segments.some(segment => segment.split(/[\\/]/).some(part => /^\.\.[\s.]*$/.test(part)))) {
@@ -106,11 +107,40 @@ export async function waitAndDismissUpdateModal(page: Page, timeoutMs = 7000) {
 
 // Define worker-level fixtures
 type WorkerFixtures = {
-  sharedApp: { page: Page };
+  sharedApp: { page: Page; mockBackend: MockBackendServer; appDataDir: string; e2eTempDir: string };
 };
 
+type TestFixtures = {
+  page: Page;
+  mockBackend: MockBackendServer;
+  appDataDir: string;
+  e2eTempDir: string;
+};
+
+/**
+ * Helper to invoke a Tauri IPC command from the WebView context.
+ */
+export async function invokeTauri<T = unknown>(
+  page: Page,
+  command: string,
+  args?: Record<string, unknown>,
+): Promise<T> {
+  return page.evaluate(
+    async ({ cmd, payload }) => {
+      const tauri = (window as unknown as {
+        __TAURI_INTERNALS__?: { invoke: (c: string, p?: Record<string, unknown>) => Promise<unknown> };
+      }).__TAURI_INTERNALS__;
+      if (!tauri?.invoke) {
+        throw new Error('__TAURI_INTERNALS__.invoke is not available in WebView context');
+      }
+      return tauri.invoke(cmd, payload);
+    },
+    { cmd: command, payload: args },
+  ) as Promise<T>;
+}
+
 // Export a custom test fixture that provisions a clean Tauri process per worker
-export const test = base.extend<{ page: Page }, WorkerFixtures>({
+export const test = base.extend<TestFixtures, WorkerFixtures>({
   sharedApp: [
     async ({}, use, workerInfo) => {
       // Explicitly parse and sanitize the worker index to ensure no command injection taint exists
@@ -149,12 +179,21 @@ export const test = base.extend<{ page: Page }, WorkerFixtures>({
         fs.copyFileSync(dllPath, resolveSafePath(e2eTempDir, 'dawnland_launcher_lib.dll'));
       }
 
-      // 3. Set environment variable to open isolated WebView2 debugging port and data directory
+      // 3. Start local deterministic loopback mock backend & create isolated app-data dir
+      const mockBackend = await startMockBackend();
+      const appDataDir = resolveSafePath(e2eTempDir, 'app-data');
+      fs.mkdirSync(appDataDir, { recursive: true });
+
+      // Set environment variables to open isolated WebView2 debugging port, data directory, and mock backend
       const ebWebViewDir = resolveSafePath(e2eTempDir, 'EBWebView');
       const env = { 
         ...process.env,
         WEBVIEW2_USER_DATA_FOLDER: ebWebViewDir,
-        WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --user-data-dir="${ebWebViewDir}"` 
+        WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --user-data-dir="${ebWebViewDir}"`,
+        VITE_WEB_BACKEND_URL: mockBackend.baseUrl,
+        VITE_WEB_BACKEND_FALLBACK_URL: '',
+        DAWNLAND_E2E_APP_DATA_DIR: appDataDir,
+        DAWNLAND_E2E_MODRINTH_CDN_BASE: `${mockBackend.baseUrl}/modrinth-cdn`,
       };
       
       // 4. Start the copied executable with sandbox as CWD
@@ -240,23 +279,20 @@ export const test = base.extend<{ page: Page }, WorkerFixtures>({
         }
       );
 
-      // Auto-dismiss Updater modal if it appears at any time
-      await page.addLocatorHandler(
-        page.locator('.z-\\[100\\] button:has-text("稍后再说"), .z-\\[100\\] button:has-text("Later")'),
-        async (btn) => {
-          await btn.click({ force: true }).catch(() => {});
-        }
-      );
+      // Note: Do NOT register an unconditional addLocatorHandler for UpdaterModal here,
+      // because the local mock backend returns 204 by default and tests like 02-updater
+      // explicitly verify the UpdaterModal when mockBackend.setUpdatePayload(...) is set.
 
       // Wait for page to finish loading and wait for startup updater modal to pop up & dismiss it
       await page.waitForLoadState('domcontentloaded');
       await waitAndDismissUpdateModal(page, 7000);
 
       // 6. Provide the shared app to the tests running in this worker
-      await use({ page });
+      await use({ page, mockBackend, appDataDir, e2eTempDir });
 
       // 7. Cleanup after all tests in this worker complete
       await browser.close();
+      await mockBackend.close().catch(() => {});
       
       // Forcefully kill the entire process tree (especially critical on Windows to release file locks)
       await forceKillChildProcess(childProcess, safeWorkerIndex);
@@ -291,7 +327,19 @@ export const test = base.extend<{ page: Page }, WorkerFixtures>({
       await updateModalBtn.waitFor({ state: 'hidden', timeout: 3000 }).catch(() => {});
     }
     await use(sharedApp.page);
-  }
+  },
+
+  mockBackend: async ({ sharedApp }, use) => {
+    await use(sharedApp.mockBackend);
+  },
+
+  appDataDir: async ({ sharedApp }, use) => {
+    await use(sharedApp.appDataDir);
+  },
+
+  e2eTempDir: async ({ sharedApp }, use) => {
+    await use(sharedApp.e2eTempDir);
+  },
 });
 
 export { expect } from '@playwright/test';

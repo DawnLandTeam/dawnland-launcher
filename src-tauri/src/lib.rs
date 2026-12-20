@@ -12,7 +12,7 @@ fn greet(name: &str) -> String {
     format!("Hello, {name}! You've been greeted from Rust!")
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(feature = "e2e")))]
 fn register_deep_link() {
     use std::env;
     use winreg::enums::*;
@@ -204,7 +204,7 @@ pub fn run() {
                 logger::cleanup_old_logs(retention_days, logger::MAX_LOG_DIR_BYTES).await;
             });
 
-            #[cfg(target_os = "windows")]
+            #[cfg(all(target_os = "windows", not(feature = "e2e")))]
             register_deep_link();
 
             let app_handle_for_gc = app.handle().clone();

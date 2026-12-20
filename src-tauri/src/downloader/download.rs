@@ -215,7 +215,7 @@ async fn drain_join_set_on_cancel(join_set: &mut tokio::task::JoinSet<Result<(),
 /// If file already exists and matches expected SHA-1 hash, skips download.
 /// Core download logic shared by legacy and modern APIs.
 async fn download_file_core<C, G>(
-    task: DownloadTask,
+    mut task: DownloadTask,
     client: reqwest::Client,
     app_handle: AppHandle,
     is_cancelled: C,
@@ -228,6 +228,15 @@ where
 {
     let _op_permit = crate::core::cache::acquire_operation_permit(Some(&app_handle)).await;
     let _active_download_guard = ActiveDownloadGuard::new();
+    #[cfg(feature = "e2e")]
+    if let Ok(cdn_base) = std::env::var("DAWNLAND_E2E_MODRINTH_CDN_BASE") {
+        let cdn_base = cdn_base.trim().trim_end_matches('/');
+        if !cdn_base.is_empty() && task.url.starts_with("https://cdn.modrinth.com/") {
+            let suffix = task.url.trim_start_matches("https://cdn.modrinth.com");
+            task.url = format!("{}{}", cdn_base, suffix);
+            task.hash = None;
+        }
+    }
     tracing::trace!("Starting download: {} -> {}", task.url, task.dest_path);
 
     let dest_path = task.dest_path_buf();

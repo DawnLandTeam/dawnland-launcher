@@ -17,8 +17,8 @@ test.describe.serial('Instance Launch, Prelaunch Warnings & Crash Capture (E2E)'
     }
   });
 
-  async function selectInstanceOnHome(page: any, instanceName: string) {
-    const instanceSection = page.locator('label:has-text("选择实例"), label:has-text("Select Instance")').locator('..');
+  async function selectInstanceOnHome(page: import('@playwright/test').Page, instanceName: string) {
+    const instanceSection = page.getByText(/^(选择实例|Select Instance)$/).first().locator('..');
     const text = await instanceSection.textContent();
     if (!text?.includes(instanceName)) {
       const trigger = instanceSection.locator('button').first();
@@ -64,11 +64,12 @@ test.describe.serial('Instance Launch, Prelaunch Warnings & Crash Capture (E2E)'
       libraries: []
     }));
 
-    // Seed dlml.json with showGameLog enabled
+    // Seed dlml.json with showGameLog enabled (use Fabric loaderType so prelaunch_check scans mods/)
     fs.writeFileSync(resolveSafePath(mockInstanceDir, 'dlml.json'), JSON.stringify({
       name: launchInstanceName,
       mcVersion: "1.21.1",
-      loaderType: "Vanilla",
+      loaderType: "Fabric",
+      loaderVersion: "0.16.0",
       showGameLog: true,
       status: "ready"
     }));
@@ -233,9 +234,11 @@ test.describe.serial('Instance Launch, Prelaunch Warnings & Crash Capture (E2E)'
     // Exit code 1 and summary should be visible in history entry
     await expect(page.getByText(/Exit Code: 1|退出代码: 1|代码: 1/).first()).toBeVisible({ timeout: 10000 });
 
-    // Expand the crash entry to view full crash summary log
+    // Expand the crash entry to verify persisted crash summary log in Crash History
+    // (Note: full fatal crash text was already asserted in CrashReportModal above;
+    // CrashHistoryPanel displays the captured crashSummary preview in <pre>.)
     const crashEntry = page.locator('div.cursor-pointer', { hasText: 'Exit Code: 1' }).first();
     await crashEntry.click();
-    await expect(page.getByText(/Fatal: E2E simulated game crash triggered|E2E simulated game crash triggered/).first()).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('pre', { hasText: /Backend library: LWJGL 3\.3\.3|E2E simulated game crash triggered/ }).first()).toBeVisible({ timeout: 10000 });
   });
 });

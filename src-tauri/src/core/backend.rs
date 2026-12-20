@@ -732,7 +732,7 @@ impl BackendEndpointManager {
 
 static GLOBAL_BACKEND: OnceLock<BackendEndpointManager> = OnceLock::new();
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, feature = "e2e"))]
 fn resolve_global_endpoints() -> Vec<String> {
     let primary = std::env::var("VITE_WEB_BACKEND_URL")
         .ok()
@@ -745,7 +745,7 @@ fn resolve_global_endpoints() -> Vec<String> {
     parse_backend_endpoints(primary.as_deref(), fallback.as_deref())
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(not(any(debug_assertions, feature = "e2e")))]
 fn resolve_global_endpoints() -> Vec<String> {
     parse_backend_endpoints(
         option_env!("VITE_WEB_BACKEND_URL"),
