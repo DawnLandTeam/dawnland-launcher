@@ -88,6 +88,97 @@ pub fn validate_preset_download_url(url: &reqwest::Url) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns true only when `url` is an HTTP(S) URL with no userinfo targeting a loopback host.
+#[cfg(any(test, feature = "e2e"))]
+pub(crate) fn is_e2e_loopback_url(url: &reqwest::Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    let host_unbracketed = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    if host_unbracketed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host_unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Rewrites an HTTPS `cdn.modrinth.com` URL to a validated loopback `cdn_base` mirror.
+#[cfg(any(test, feature = "e2e"))]
+pub(crate) fn rewrite_modrinth_cdn_url_with_base(
+    url: &str,
+    cdn_base: &str,
+) -> Option<reqwest::Url> {
+    let orig = reqwest::Url::parse(url).ok()?;
+    if orig.scheme() != "https"
+        || orig.host_str() != Some("cdn.modrinth.com")
+        || orig.port().is_some()
+        || !orig.username().is_empty()
+        || orig.password().is_some()
+    {
+        return None;
+    }
+
+    let cdn_base = cdn_base.trim().trim_end_matches('/');
+    if cdn_base.is_empty() {
+        return None;
+    }
+
+    let base_url = match reqwest::Url::parse(cdn_base) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            tracing::warn!(
+                target: "dawnland_launcher_lib::manager",
+                "Ignoring invalid DAWNLAND_E2E_MODRINTH_CDN_BASE: {}",
+                err
+            );
+            return None;
+        }
+    };
+
+    if !is_e2e_loopback_url(&base_url) || base_url.query().is_some() || base_url.fragment().is_some()
+    {
+        tracing::warn!(
+            target: "dawnland_launcher_lib::manager",
+            "Ignoring non-loopback or unsafe DAWNLAND_E2E_MODRINTH_CDN_BASE"
+        );
+        return None;
+    }
+
+    let mut rewritten_str = format!("{}{}", cdn_base, orig.path());
+    if let Some(query) = orig.query() {
+        rewritten_str.push('?');
+        rewritten_str.push_str(query);
+    }
+
+    let rewritten = reqwest::Url::parse(&rewritten_str).ok()?;
+    if !is_e2e_loopback_url(&rewritten) || rewritten.origin() != base_url.origin() {
+        tracing::warn!(
+            target: "dawnland_launcher_lib::manager",
+            "Ignoring E2E Modrinth CDN rewrite that escaped loopback origin"
+        );
+        return None;
+    }
+
+    Some(rewritten)
+}
+
+/// Rewrites an HTTPS `cdn.modrinth.com` URL when `DAWNLAND_E2E_MODRINTH_CDN_BASE` points to loopback.
+#[cfg(feature = "e2e")]
+pub(crate) fn rewrite_e2e_modrinth_cdn_url(url: &str) -> Option<reqwest::Url> {
+    let cdn_base = std::env::var("DAWNLAND_E2E_MODRINTH_CDN_BASE").ok()?;
+    rewrite_modrinth_cdn_url_with_base(url, &cdn_base)
+}
+
 /// HTTP client configured for preset downloads that validates host/scheme on each redirect.
 pub static PRESET_DOWNLOAD_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     let policy = reqwest::redirect::Policy::custom(|attempt| {
@@ -5887,6 +5978,60 @@ mod tests {
         assert!(validate_preset_download_url(&bad_private).is_err());
     }
 
+    #[test]
+    fn test_rewrite_modrinth_cdn_url_with_base() {
+        let orig = "https://cdn.modrinth.com/data/P7dR8mSH/versions/1.0/mod.jar?download=1";
+
+        let ipv4 = rewrite_modrinth_cdn_url_with_base(orig, "http://127.0.0.1:45678/modrinth-cdn")
+            .expect("ipv4 loopback rewrite");
+        assert_eq!(
+            ipv4.as_str(),
+            "http://127.0.0.1:45678/modrinth-cdn/data/P7dR8mSH/versions/1.0/mod.jar?download=1"
+        );
+
+        let ipv6 = rewrite_modrinth_cdn_url_with_base(orig, "http://[::1]:45678/modrinth-cdn/")
+            .expect("ipv6 loopback rewrite");
+        assert_eq!(
+            ipv6.as_str(),
+            "http://[::1]:45678/modrinth-cdn/data/P7dR8mSH/versions/1.0/mod.jar?download=1"
+        );
+
+        let localhost =
+            rewrite_modrinth_cdn_url_with_base(orig, "http://localhost:45678/modrinth-cdn")
+                .expect("localhost loopback rewrite");
+        assert_eq!(
+            localhost.as_str(),
+            "http://localhost:45678/modrinth-cdn/data/P7dR8mSH/versions/1.0/mod.jar?download=1"
+        );
+
+        for bad_base in [
+            "https://evil.example.com/cdn",
+            "http://192.168.1.5:8080/cdn",
+            "http://0.0.0.0:8080/cdn",
+            "http://127.0.0.1@evil.com/cdn",
+            "http://localhost.evil.com/cdn",
+            "file:///etc/passwd",
+            "http://127.0.0.1:8080?x=1",
+        ] {
+            assert!(
+                rewrite_modrinth_cdn_url_with_base(orig, bad_base).is_none(),
+                "expected base '{}' to be rejected",
+                bad_base
+            );
+        }
+
+        assert!(rewrite_modrinth_cdn_url_with_base(
+            "https://evil.example.com/mod.jar",
+            "http://127.0.0.1:45678/modrinth-cdn"
+        )
+        .is_none());
+        assert!(rewrite_modrinth_cdn_url_with_base(
+            "http://cdn.modrinth.com/mod.jar",
+            "http://127.0.0.1:45678/modrinth-cdn"
+        )
+        .is_none());
+    }
+
     #[tokio::test]
     async fn test_rename_instance_in_dir_updates_files_and_metadata() {
         use tempfile::tempdir;
@@ -7206,31 +7351,27 @@ async fn download_mod_file_task(
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
 
-    // Validate URL scheme and host (under e2e feature, allow local loopback Modrinth CDN redirect)
+    // Validate URL scheme and host (under e2e feature, allow loopback-only Modrinth CDN redirect)
     #[cfg(feature = "e2e")]
-    let (parsed_url, skip_preset_host_check) = {
-        let mut effective_url = url.to_string();
-        let mut skip = false;
-        if let Ok(cdn_base) = std::env::var("DAWNLAND_E2E_MODRINTH_CDN_BASE") {
-            let cdn_base = cdn_base.trim().trim_end_matches('/');
-            if !cdn_base.is_empty() && effective_url.starts_with("https://cdn.modrinth.com/") {
-                let suffix = effective_url.trim_start_matches("https://cdn.modrinth.com");
-                effective_url = format!("{}{}", cdn_base, suffix);
-                skip = true;
-            }
+    let (parsed_url, rewritten_loopback_origin) = match rewrite_e2e_modrinth_cdn_url(url) {
+        Some(rewritten) => {
+            let origin = rewritten.origin();
+            (rewritten, Some(origin))
         }
-        let parsed = reqwest::Url::parse(&effective_url)
-            .map_err(|e| format!("Invalid download URL: {}", e))?;
-        (parsed, skip)
+        None => {
+            let parsed = reqwest::Url::parse(url)
+                .map_err(|e| format!("Invalid download URL: {}", e))?;
+            validate_preset_download_url(&parsed)?;
+            (parsed, None)
+        }
     };
     #[cfg(not(feature = "e2e"))]
-    let (parsed_url, skip_preset_host_check) = (
-        reqwest::Url::parse(url).map_err(|e| format!("Invalid download URL: {}", e))?,
-        false,
-    );
-    if !skip_preset_host_check {
-        validate_preset_download_url(&parsed_url)?;
-    }
+    let parsed_url = {
+        let parsed =
+            reqwest::Url::parse(url).map_err(|e| format!("Invalid download URL: {}", e))?;
+        validate_preset_download_url(&parsed)?;
+        parsed
+    };
 
     let mut response = client
         .get(parsed_url)
@@ -7238,10 +7379,18 @@ async fn download_mod_file_task(
         .await
         .map_err(|e| format!("Failed to download file: {}", e))?;
 
-    // Validate URL after any redirects
-    if !skip_preset_host_check {
-        validate_preset_download_url(response.url())?;
+    // Validate URL after any redirects (never bypass validation for non-loopback or cross-origin targets)
+    #[cfg(feature = "e2e")]
+    {
+        let allowed_loopback = rewritten_loopback_origin.as_ref().is_some_and(|expected| {
+            is_e2e_loopback_url(response.url()) && response.url().origin() == *expected
+        });
+        if !allowed_loopback {
+            validate_preset_download_url(response.url())?;
+        }
     }
+    #[cfg(not(feature = "e2e"))]
+    validate_preset_download_url(response.url())?;
 
     if !response.status().is_success() {
         return Err(format!(

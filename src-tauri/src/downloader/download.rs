@@ -229,13 +229,8 @@ where
     let _op_permit = crate::core::cache::acquire_operation_permit(Some(&app_handle)).await;
     let _active_download_guard = ActiveDownloadGuard::new();
     #[cfg(feature = "e2e")]
-    if let Ok(cdn_base) = std::env::var("DAWNLAND_E2E_MODRINTH_CDN_BASE") {
-        let cdn_base = cdn_base.trim().trim_end_matches('/');
-        if !cdn_base.is_empty() && task.url.starts_with("https://cdn.modrinth.com/") {
-            let suffix = task.url.trim_start_matches("https://cdn.modrinth.com");
-            task.url = format!("{}{}", cdn_base, suffix);
-            task.hash = None;
-        }
+    if let Some(rewritten) = crate::core::manager::rewrite_e2e_modrinth_cdn_url(&task.url) {
+        task.url = rewritten.to_string();
     }
     tracing::trace!("Starting download: {} -> {}", task.url, task.dest_path);
 

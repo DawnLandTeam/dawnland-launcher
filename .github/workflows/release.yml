@@ -155,6 +155,7 @@ jobs:
 
       - name: Build Tauri App
         env:
+          DAWNLAND_RELEASE_BUILD: "1"
           APPIMAGE_EXTRACT_AND_RUN: "1"
           # VITE_WEB_BACKEND_URL is sourced from vars because it's public/environment-specific configuration
           VITE_WEB_BACKEND_URL: ${{ vars.VITE_WEB_BACKEND_URL }}
