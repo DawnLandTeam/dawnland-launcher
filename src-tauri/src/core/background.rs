@@ -179,6 +179,13 @@ impl Drop for PickerOpenGuard {
 /// Resolves the writable per-user application data directory used to store backgrounds
 /// and `background.json` (safe on Windows, macOS, and read-only Linux AppImage bundles).
 pub fn get_background_storage_root(app: &tauri::AppHandle) -> Result<PathBuf, DawnlandError> {
+    #[cfg(feature = "e2e")]
+    if let Ok(e2e_dir) = std::env::var("DAWNLAND_E2E_APP_DATA_DIR") {
+        let trimmed = e2e_dir.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
     if let Ok(dir) = app.path().app_data_dir() {
         return Ok(dir);
     }

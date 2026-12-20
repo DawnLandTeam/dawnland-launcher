@@ -129,8 +129,8 @@ test.describe.serial('Instance Install Wizard & Mod Loader Lifecycle (E2E)', () 
     await expect(versionDropdown).toBeVisible({ timeout: 10000 });
     await versionDropdown.click();
 
-    // Check if options list appears
-    const options = switchDialog.locator('div[role="option"]');
+    // Check if options list appears (DSelect teleports listbox to body)
+    const options = page.locator('[role="option"]');
     await expect(options.first()).toBeVisible({ timeout: 10000 });
     const count = await options.count();
     expect(count).toBeGreaterThan(1);

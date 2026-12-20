@@ -215,7 +215,7 @@ async fn drain_join_set_on_cancel(join_set: &mut tokio::task::JoinSet<Result<(),
 /// If file already exists and matches expected SHA-1 hash, skips download.
 /// Core download logic shared by legacy and modern APIs.
 async fn download_file_core<C, G>(
-    task: DownloadTask,
+    mut task: DownloadTask,
     client: reqwest::Client,
     app_handle: AppHandle,
     is_cancelled: C,
@@ -228,6 +228,10 @@ where
 {
     let _op_permit = crate::core::cache::acquire_operation_permit(Some(&app_handle)).await;
     let _active_download_guard = ActiveDownloadGuard::new();
+    #[cfg(feature = "e2e")]
+    if let Some(rewritten) = crate::core::manager::rewrite_e2e_modrinth_cdn_url(&task.url) {
+        task.url = rewritten.to_string();
+    }
     tracing::trace!("Starting download: {} -> {}", task.url, task.dest_path);
 
     let dest_path = task.dest_path_buf();
