@@ -127,7 +127,7 @@ jobs:
         run: |
           $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
           if (Test-Path $cargoBin) {
-            $cargoBin >> $env:GITHUB_PATH
+            [System.IO.File]::AppendAllText($env:GITHUB_PATH, "$cargoBin`n", [System.Text.UTF8Encoding]::new($false))
             $env:Path = "$cargoBin;$env:Path"
           }
           cargo --version

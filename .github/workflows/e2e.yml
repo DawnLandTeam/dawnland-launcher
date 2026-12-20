@@ -31,17 +31,53 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          function Add-GitHubOutput {
+            param([string]$Line)
+            [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "$Line`n", $utf8NoBom)
+          }
+
           if ($env:EVENT_NAME -ne 'pull_request') {
-            "should_run=true" >> $env:GITHUB_OUTPUT
+            Add-GitHubOutput "should_run=true"
             exit 0
           }
 
-          $baseBranch = "origin/$env:BASE_REF"
-          $changedFiles = git diff --name-only "$baseBranch...HEAD" 2>$null
-          if ($LASTEXITCODE -ne 0 -or -not $changedFiles) {
-            Write-Host "Could not compute changed files against $baseBranch (or diff empty); running E2E to be safe."
-            "should_run=true" >> $env:GITHUB_OUTPUT
+          $prevErrorAction = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $baseSpec = $null
+          $changedFiles = $null
+
+          if (-not [string]::IsNullOrWhiteSpace($env:BASE_SHA)) {
+            $null = git cat-file -e "$($env:BASE_SHA)^{commit}" 2>$null
+            if ($LASTEXITCODE -eq 0) {
+              $baseSpec = $env:BASE_SHA
+            }
+          }
+
+          if (-not $baseSpec -and -not [string]::IsNullOrWhiteSpace($env:BASE_REF)) {
+            $null = git fetch --no-tags --depth=1 origin "$env:BASE_REF" 2>$null
+            if ($LASTEXITCODE -eq 0) {
+              $baseSpec = 'FETCH_HEAD'
+            }
+          }
+
+          if ($baseSpec) {
+            $changedFiles = git -c core.quotepath=false diff --name-only "$baseSpec...HEAD" 2>$null
+            if ($LASTEXITCODE -ne 0) {
+              $changedFiles = git -c core.quotepath=false diff --name-only "$baseSpec" HEAD 2>$null
+            }
+            if ($LASTEXITCODE -ne 0) {
+              $changedFiles = $null
+            }
+          }
+
+          $ErrorActionPreference = $prevErrorAction
+
+          if (-not $changedFiles) {
+            Write-Host "Could not compute changed files against base commit/ref (or diff empty); running E2E to be safe."
+            Add-GitHubOutput "should_run=true"
             exit 0
           }
 
@@ -57,10 +93,10 @@ jobs:
 
           if ($nonDocs.Count -eq 0) {
             Write-Host "Docs-only PR detected; skipping E2E build and tests."
-            "should_run=false" >> $env:GITHUB_OUTPUT
+            Add-GitHubOutput "should_run=false"
           } else {
             Write-Host "Detected $($nonDocs.Count) non-doc file(s); E2E will run."
-            "should_run=true" >> $env:GITHUB_OUTPUT
+            Add-GitHubOutput "should_run=true"
           }
 
       - name: Write skipped summary and PR comment
@@ -84,7 +120,7 @@ jobs:
         run: |
           $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
           if (Test-Path $cargoBin) {
-            $cargoBin >> $env:GITHUB_PATH
+            [System.IO.File]::AppendAllText($env:GITHUB_PATH, "$cargoBin`n", [System.Text.UTF8Encoding]::new($false))
             $env:Path = "$cargoBin;$env:Path"
           }
           cargo --version
