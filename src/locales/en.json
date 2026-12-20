@@ -731,6 +731,7 @@
         "active_task": "Skipped due to active download or install task",
         "instance_running": "Skipped because the instance is running",
         "ai_engine_busy": "Skipped because the local AI engine is busy",
+        "background_config_unreadable": "Background config could not be read or parsed; skipped to protect active background",
         "internal_error": "Internal error during cleanup"
       },
       "breakdown": {

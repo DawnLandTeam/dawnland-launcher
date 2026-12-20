@@ -56,6 +56,11 @@ pub struct RunningInstances(pub Arc<Mutex<HashMap<String, InstanceProcessHandle>
 static AUTHLIB_INJECTOR_LOCK: std::sync::LazyLock<Mutex<()>> =
     std::sync::LazyLock::new(|| Mutex::new(()));
 
+/// Coordinates instance launch startup (shared read lock) with portable JDK deletion
+/// (exclusive write lock) so a JDK cannot be removed while a launch is resolving or spawning it.
+pub(crate) static LAUNCH_STARTUP_LOCK: std::sync::LazyLock<tokio::sync::RwLock<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::RwLock::new(()));
+
 impl RunningInstances {
     /// Checks if an instance is running, and validates that the PID is actually still alive in the OS.
     /// If the process has already exited or crashed, it automatically purges the stale entry.
@@ -3229,6 +3234,8 @@ pub async fn launch_instance(
     // Acquire per-instance lock shared with modpack install/update tasks
     let instance_lock = crate::core::drop_install::get_instance_lock(&version_id);
     let _instance_guard = instance_lock.lock().await;
+    // Hold shared startup lock until the spawned process PID is registered in RunningInstances.
+    let _launch_startup_guard = LAUNCH_STARTUP_LOCK.read().await;
 
     // Re-verify that no install task began while waiting for the lock
     if let Some(task_manager) = app.try_state::<crate::core::task::TaskManager>() {
@@ -4178,6 +4185,7 @@ pub async fn launch_instance(
             },
         );
     }
+    drop(_launch_startup_guard);
     drop(_instance_guard);
 
     // Apply window behavior AFTER process is successfully spawned

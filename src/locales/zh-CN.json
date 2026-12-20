@@ -731,6 +731,7 @@
         "active_task": "存在活跃下载或安装任务，已跳过",
         "instance_running": "该实例正在运行中，已跳过",
         "ai_engine_busy": "本地 AI 引擎正在使用中，已跳过",
+        "background_config_unreadable": "背景配置无法读取或解析，已跳过以保护当前背景",
         "internal_error": "清理时发生内部错误"
       },
       "breakdown": {

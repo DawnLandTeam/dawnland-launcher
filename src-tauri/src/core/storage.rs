@@ -325,12 +325,31 @@ fn is_today_active_launcher_log(filename: &str) -> bool {
     filename == "dawnland.log" || filename.ends_with(&today_utc) || filename.ends_with(&today_local)
 }
 
-fn read_active_background_filename(app_data_dir: &Path) -> Option<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ActiveBackgroundConfig {
+    NoneConfigured,
+    Active(String),
+    Unreadable(String),
+}
+
+fn read_active_background_config(app_data_dir: &Path) -> ActiveBackgroundConfig {
     let config_path = app_data_dir.join(BACKGROUND_CONFIG_FILENAME);
-    let content = std::fs::read_to_string(config_path).ok()?;
-    let parsed = serde_json::from_str::<BackgroundSettings>(&content).ok()?;
-    let sanitized = parsed.sanitized();
-    sanitized.image_file
+    let content = match std::fs::read_to_string(&config_path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return ActiveBackgroundConfig::NoneConfigured;
+        }
+        Err(e) => {
+            return ActiveBackgroundConfig::Unreadable(e.to_string());
+        }
+    };
+    match serde_json::from_str::<BackgroundSettings>(&content) {
+        Ok(parsed) => match parsed.sanitized().image_file {
+            Some(file) => ActiveBackgroundConfig::Active(file),
+            None => ActiveBackgroundConfig::NoneConfigured,
+        },
+        Err(e) => ActiveBackgroundConfig::Unreadable(e.to_string()),
+    }
 }
 
 fn read_instance_display_name(inst_dir: &Path, fallback_id: &str) -> String {
@@ -677,7 +696,17 @@ fn build_storage_overview_blocking(
     let mut active_bg_bucket = SizeBucket::default();
     let mut stale_bg_bucket = SizeBucket::default();
     if let Some(ref app_data_dir) = roots.app_data_dir {
-        let active_bg_name = read_active_background_filename(app_data_dir);
+        let bg_config = read_active_background_config(app_data_dir);
+        let bg_config_unreadable = match &bg_config {
+            ActiveBackgroundConfig::Unreadable(reason) => {
+                tracing::warn!(
+                    "Skipping stale background classification because background.json could not be read/parsed: {}",
+                    reason
+                );
+                true
+            }
+            _ => false,
+        };
         let bg_dir = backgrounds_dir_from_root(app_data_dir);
         if bg_dir.is_dir() {
             if let Ok(entries) = std::fs::read_dir(&bg_dir) {
@@ -691,7 +720,9 @@ fn build_storage_overview_blocking(
                     let path = entry.path();
                     let fallback = entry.metadata().map(|m| m.len()).unwrap_or(0);
                     let fname = entry.file_name().to_string_lossy().to_string();
-                    if active_bg_name.as_deref() == Some(fname.as_str()) {
+                    let is_protected = bg_config_unreadable
+                        || matches!(&bg_config, ActiveBackgroundConfig::Active(active) if active == &fname);
+                    if is_protected {
                         active_bg_bucket.record(&mut ledger, &path, fallback);
                     } else {
                         let (l, p) = stale_bg_bucket.record(&mut ledger, &path, fallback);
@@ -1196,10 +1227,131 @@ fn remove_dir_contents_counting(dir: &Path, skip_file: &dyn Fn(&str) -> bool) ->
     (freed, removed)
 }
 
-fn clean_stale_backgrounds(app_data_dir: &Path) -> (u64, u64) {
-    let active_bg = read_active_background_filename(app_data_dir);
+fn clean_stale_backgrounds(app_data_dir: &Path) -> (u64, u64, Option<SkippedCleanupItem>) {
     let bg_dir = backgrounds_dir_from_root(app_data_dir);
-    remove_dir_contents_counting(&bg_dir, &|fname| active_bg.as_deref() == Some(fname))
+    let active_bg = match read_active_background_config(app_data_dir) {
+        ActiveBackgroundConfig::Unreadable(reason) => {
+            tracing::warn!(
+                "Skipping stale background cleanup because background.json could not be read/parsed: {}",
+                reason
+            );
+            let has_regular_file = bg_dir.is_dir()
+                && std::fs::read_dir(&bg_dir)
+                    .ok()
+                    .map(|entries| {
+                        entries.flatten().any(|e| {
+                            e.file_type()
+                                .map(|ft| !ft.is_symlink() && ft.is_file())
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
+            let skipped = if has_regular_file {
+                Some(SkippedCleanupItem {
+                    category: "caches".to_string(),
+                    target: "backgrounds".to_string(),
+                    reason: "background_config_unreadable".to_string(),
+                })
+            } else {
+                None
+            };
+            return (0, 0, skipped);
+        }
+        ActiveBackgroundConfig::Active(name) => Some(name),
+        ActiveBackgroundConfig::NoneConfigured => None,
+    };
+    let (freed, removed) =
+        remove_dir_contents_counting(&bg_dir, &|fname| active_bg.as_deref() == Some(fname));
+    (freed, removed, None)
+}
+
+fn list_instance_dirs_blocking(versions_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut result = Vec::new();
+    let Ok(entries) = std::fs::read_dir(versions_dir) else {
+        return result;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().to_string();
+        result.push((id, entry.path()));
+    }
+    result
+}
+
+async fn clean_single_instance_dirs(
+    id: &str,
+    inst_path: &Path,
+    category: &str,
+    subdirs: &[&'static str],
+    running_instances: Option<&RunningInstances>,
+    task_manager: Option<&TaskManager>,
+) -> Result<(u64, u64, Option<SkippedCleanupItem>), String> {
+    let has_target = subdirs.iter().any(|sub| inst_path.join(sub).is_dir());
+    if !has_target {
+        return Ok((0, 0, None));
+    }
+
+    let inst_lock = crate::core::drop_install::get_instance_lock(id);
+    let Ok(_inst_guard) = inst_lock.try_lock() else {
+        return Ok((
+            0,
+            0,
+            Some(SkippedCleanupItem {
+                category: category.to_string(),
+                target: id.to_string(),
+                reason: "instance_running".to_string(),
+            }),
+        ));
+    };
+
+    if let Some(ri) = running_instances {
+        if ri.is_instance_running(id).await {
+            return Ok((
+                0,
+                0,
+                Some(SkippedCleanupItem {
+                    category: category.to_string(),
+                    target: id.to_string(),
+                    reason: "instance_running".to_string(),
+                }),
+            ));
+        }
+    }
+
+    if let Some(tm) = task_manager {
+        if tm.is_instance_busy(id).await || tm.is_instance_starting(id) {
+            return Ok((
+                0,
+                0,
+                Some(SkippedCleanupItem {
+                    category: category.to_string(),
+                    target: id.to_string(),
+                    reason: "active_task".to_string(),
+                }),
+            ));
+        }
+    }
+
+    let dirs_to_clean: Vec<PathBuf> = subdirs.iter().map(|sub| inst_path.join(sub)).collect();
+    let (freed, removed) = tokio::task::spawn_blocking(move || {
+        let mut total_freed = 0u64;
+        let mut total_removed = 0u64;
+        for dir in dirs_to_clean {
+            let (f, r) = remove_dir_contents_counting(&dir, &|_| false);
+            total_freed = total_freed.saturating_add(f);
+            total_removed = total_removed.saturating_add(r);
+        }
+        (total_freed, total_removed)
+    })
+    .await
+    .map_err(|e| format!("Instance cleanup task failed: {}", e))?;
+
+    Ok((freed, removed, None))
 }
 
 fn clean_launcher_logs_preserving_today(dawnland_dir: &Path) -> (u64, u64) {
@@ -1373,13 +1525,13 @@ pub async fn clean_storage_categories(
     if selected.contains("caches") {
         let thumb_dir = get_thumbnail_cache_dir(&roots.minecraft_base);
         let app_data_dir = roots.app_data_dir.clone();
-        let (freed, removed) = tokio::task::spawn_blocking(move || {
+        let (freed, removed, skipped_bg) = tokio::task::spawn_blocking(move || {
             let (f1, r1) = remove_dir_contents_counting(&thumb_dir, &|_| false);
-            let (f2, r2) = app_data_dir
+            let (f2, r2, skip) = app_data_dir
                 .as_deref()
                 .map(clean_stale_backgrounds)
-                .unwrap_or((0, 0));
-            (f1.saturating_add(f2), r1.saturating_add(r2))
+                .unwrap_or((0, 0, None));
+            (f1.saturating_add(f2), r1.saturating_add(r2), skip)
         })
         .await
         .map_err(|e| AppError::from(format!("Extra cache cleanup task failed: {}", e)))?;
@@ -1389,146 +1541,124 @@ pub async fn clean_storage_categories(
             .category_freed_bytes
             .entry("caches".to_string())
             .or_insert(0) += freed;
+        if let Some(skip) = skipped_bg {
+            report.skipped_items.push(skip);
+        }
     }
 
-    let running_instances = if let Some(ri) = app.try_state::<RunningInstances>() {
-        ri.get_running_instances().await
-    } else {
-        HashSet::new()
-    };
-    let running_lower: HashSet<String> = running_instances
-        .iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
+    let running_instances_state = app.try_state::<RunningInstances>();
+    let task_manager_state = app.try_state::<TaskManager>();
 
-    // 4. Logs & crash reports (protect today's active launcher log, skip running instances, skip busy llama log)
+    // 4. Logs & crash reports (protect today's active launcher log, skip busy/running instances & busy llama log)
     if selected.contains("logs_and_crashes") {
         let ai_busy = is_llama_engine_busy().await;
         let dawnland_dir = roots.dawnland_dir.clone();
         let minecraft_base = roots.minecraft_base.clone();
-        let running_clone = running_lower.clone();
 
-        let (freed, removed, skipped) = tokio::task::spawn_blocking(move || {
-            let mut total_freed = 0u64;
-            let mut total_removed = 0u64;
-            let mut skipped_list = Vec::new();
+        let (mut total_freed, mut total_removed, mut skipped_list, instance_dirs) =
+            tokio::task::spawn_blocking(move || {
+                let mut total_freed = 0u64;
+                let mut total_removed = 0u64;
+                let mut skipped_list = Vec::new();
 
-            let (f_l, r_l) = clean_launcher_logs_preserving_today(&dawnland_dir);
-            total_freed = total_freed.saturating_add(f_l);
-            total_removed = total_removed.saturating_add(r_l);
+                let (f_l, r_l) = clean_launcher_logs_preserving_today(&dawnland_dir);
+                total_freed = total_freed.saturating_add(f_l);
+                total_removed = total_removed.saturating_add(r_l);
 
-            let llama_log = dawnland_dir.join("ai_engine").join(LLAMA_LOG_FILENAME);
-            if llama_log.is_file() {
-                if ai_busy {
-                    skipped_list.push(SkippedCleanupItem {
-                        category: "logs_and_crashes".to_string(),
-                        target: LLAMA_LOG_FILENAME.to_string(),
-                        reason: "ai_engine_busy".to_string(),
-                    });
-                } else {
-                    let len = std::fs::symlink_metadata(&llama_log).map(|m| m.len()).unwrap_or(0);
-                    if std::fs::remove_file(&llama_log).is_ok() {
-                        total_freed = total_freed.saturating_add(len);
-                        total_removed = total_removed.saturating_add(1);
-                    }
-                }
-            }
-
-            let (f_rl, r_rl) = remove_dir_contents_counting(&minecraft_base.join("logs"), &|_| false);
-            let (f_rc, r_rc) = remove_dir_contents_counting(&minecraft_base.join("crash-reports"), &|_| false);
-            total_freed = total_freed.saturating_add(f_rl).saturating_add(f_rc);
-            total_removed = total_removed.saturating_add(r_rl).saturating_add(r_rc);
-
-            let versions_dir = minecraft_base.join("versions");
-            if let Ok(entries) = std::fs::read_dir(&versions_dir) {
-                for entry in entries.flatten() {
-                    let Ok(ft) = entry.file_type() else {
-                        continue;
-                    };
-                    if ft.is_symlink() || !ft.is_dir() {
-                        continue;
-                    }
-                    let id = entry.file_name().to_string_lossy().to_string();
-                    if running_clone.contains(&id.to_ascii_lowercase()) {
-                        let has_logs = entry.path().join("logs").is_dir()
-                            || entry.path().join("crash-reports").is_dir();
-                        if has_logs {
-                            skipped_list.push(SkippedCleanupItem {
-                                category: "logs_and_crashes".to_string(),
-                                target: id,
-                                reason: "instance_running".to_string(),
-                            });
+                let llama_log = dawnland_dir.join("ai_engine").join(LLAMA_LOG_FILENAME);
+                if llama_log.is_file() {
+                    if ai_busy {
+                        skipped_list.push(SkippedCleanupItem {
+                            category: "logs_and_crashes".to_string(),
+                            target: LLAMA_LOG_FILENAME.to_string(),
+                            reason: "ai_engine_busy".to_string(),
+                        });
+                    } else {
+                        let len = std::fs::symlink_metadata(&llama_log)
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                        if std::fs::remove_file(&llama_log).is_ok() {
+                            total_freed = total_freed.saturating_add(len);
+                            total_removed = total_removed.saturating_add(1);
                         }
-                        continue;
                     }
-                    let (fl, rl) = remove_dir_contents_counting(&entry.path().join("logs"), &|_| false);
-                    let (fc, rc) =
-                        remove_dir_contents_counting(&entry.path().join("crash-reports"), &|_| false);
-                    total_freed = total_freed.saturating_add(fl).saturating_add(fc);
-                    total_removed = total_removed.saturating_add(rl).saturating_add(rc);
                 }
+
+                let (f_rl, r_rl) =
+                    remove_dir_contents_counting(&minecraft_base.join("logs"), &|_| false);
+                let (f_rc, r_rc) =
+                    remove_dir_contents_counting(&minecraft_base.join("crash-reports"), &|_| false);
+                total_freed = total_freed.saturating_add(f_rl).saturating_add(f_rc);
+                total_removed = total_removed.saturating_add(r_rl).saturating_add(r_rc);
+
+                let instance_dirs = list_instance_dirs_blocking(&minecraft_base.join("versions"));
+                (total_freed, total_removed, skipped_list, instance_dirs)
+            })
+            .await
+            .map_err(|e| AppError::from(format!("Log cleanup task failed: {}", e)))?;
+
+        for (id, inst_path) in instance_dirs {
+            let (f, r, skip) = clean_single_instance_dirs(
+                &id,
+                &inst_path,
+                "logs_and_crashes",
+                &["logs", "crash-reports"],
+                running_instances_state.as_deref(),
+                task_manager_state.as_deref(),
+            )
+            .await
+            .map_err(AppError::from)?;
+            total_freed = total_freed.saturating_add(f);
+            total_removed = total_removed.saturating_add(r);
+            if let Some(s) = skip {
+                skipped_list.push(s);
             }
+        }
 
-            (total_freed, total_removed, skipped_list)
-        })
-        .await
-        .map_err(|e| AppError::from(format!("Log cleanup task failed: {}", e)))?;
-
-        report.freed_bytes = report.freed_bytes.saturating_add(freed);
-        report.removed_files = report.removed_files.saturating_add(removed);
+        report.freed_bytes = report.freed_bytes.saturating_add(total_freed);
+        report.removed_files = report.removed_files.saturating_add(total_removed);
         report
             .category_freed_bytes
-            .insert("logs_and_crashes".to_string(), freed);
-        report.skipped_items.extend(skipped);
+            .insert("logs_and_crashes".to_string(), total_freed);
+        report.skipped_items.extend(skipped_list);
     }
 
-    // 5. Instance natives (skip running instances)
+    // 5. Instance natives (skip busy/running instances using per-instance lock & live re-check)
     if selected.contains("instance_natives") {
         let versions_dir = roots.minecraft_base.join("versions");
-        let running_clone = running_lower;
-        let (freed, removed, skipped) = tokio::task::spawn_blocking(move || {
-            let mut total_freed = 0u64;
-            let mut total_removed = 0u64;
-            let mut skipped_list = Vec::new();
+        let instance_dirs =
+            tokio::task::spawn_blocking(move || list_instance_dirs_blocking(&versions_dir))
+                .await
+                .map_err(|e| AppError::from(format!("Natives cleanup scan failed: {}", e)))?;
 
-            if let Ok(entries) = std::fs::read_dir(&versions_dir) {
-                for entry in entries.flatten() {
-                    let Ok(ft) = entry.file_type() else {
-                        continue;
-                    };
-                    if ft.is_symlink() || !ft.is_dir() {
-                        continue;
-                    }
-                    let id = entry.file_name().to_string_lossy().to_string();
-                    let natives_dir = entry.path().join("natives");
-                    if !natives_dir.is_dir() {
-                        continue;
-                    }
-                    if running_clone.contains(&id.to_ascii_lowercase()) {
-                        skipped_list.push(SkippedCleanupItem {
-                            category: "instance_natives".to_string(),
-                            target: id,
-                            reason: "instance_running".to_string(),
-                        });
-                        continue;
-                    }
-                    let (f, r) = remove_dir_contents_counting(&natives_dir, &|_| false);
-                    total_freed = total_freed.saturating_add(f);
-                    total_removed = total_removed.saturating_add(r);
-                }
+        let mut total_freed = 0u64;
+        let mut total_removed = 0u64;
+        let mut skipped_list = Vec::new();
+
+        for (id, inst_path) in instance_dirs {
+            let (f, r, skip) = clean_single_instance_dirs(
+                &id,
+                &inst_path,
+                "instance_natives",
+                &["natives"],
+                running_instances_state.as_deref(),
+                task_manager_state.as_deref(),
+            )
+            .await
+            .map_err(AppError::from)?;
+            total_freed = total_freed.saturating_add(f);
+            total_removed = total_removed.saturating_add(r);
+            if let Some(s) = skip {
+                skipped_list.push(s);
             }
+        }
 
-            (total_freed, total_removed, skipped_list)
-        })
-        .await
-        .map_err(|e| AppError::from(format!("Natives cleanup task failed: {}", e)))?;
-
-        report.freed_bytes = report.freed_bytes.saturating_add(freed);
-        report.removed_files = report.removed_files.saturating_add(removed);
+        report.freed_bytes = report.freed_bytes.saturating_add(total_freed);
+        report.removed_files = report.removed_files.saturating_add(total_removed);
         report
             .category_freed_bytes
-            .insert("instance_natives".to_string(), freed);
-        report.skipped_items.extend(skipped);
+            .insert("instance_natives".to_string(), total_freed);
+        report.skipped_items.extend(skipped_list);
     }
 
     tracing::info!(
@@ -1647,6 +1777,9 @@ pub async fn delete_storage_item(
             if let Some(custom) = roots.custom_java_dir {
                 allowed_roots.push(custom);
             }
+            // Exclude concurrent launch startup until the JDK deletion completes so a launch
+            // cannot resolve or spawn a game from a JDK being removed.
+            let _launch_startup_guard = crate::core::launcher::LAUNCH_STARTUP_LOCK.write().await;
             let running_java_paths = if let Some(ri) = app.try_state::<RunningInstances>() {
                 ri.get_running_java_paths().await
             } else {
@@ -1670,6 +1803,7 @@ pub async fn delete_storage_item(
             .await
             .map_err(|e| AppError::from(format!("JDK delete task failed: {}", e)))?
             .map_err(AppError::from)?;
+            drop(_launch_startup_guard);
 
             let _ = clear_java_cache().await;
             tracing::info!(
@@ -1978,11 +2112,101 @@ mod tests {
         )
         .unwrap();
 
-        let (bg_freed, bg_removed) = clean_stale_backgrounds(&app_data);
+        let (bg_freed, bg_removed, bg_skip) = clean_stale_backgrounds(&app_data);
         assert_eq!(bg_freed, b"stale".len() as u64);
         assert_eq!(bg_removed, 1);
+        assert!(bg_skip.is_none());
         assert!(bg_dir.join("bg-keep.png").exists());
         assert!(!bg_dir.join("bg-stale.png").exists());
+    }
+
+    #[test]
+    fn test_unreadable_or_corrupt_background_config_skips_cleanup_and_protects_scan() {
+        let tmp = TempDir::new().unwrap();
+        let mc_base = tmp.path().join(".minecraft");
+        let dawnland = tmp.path().join(".dawnland");
+        let app_data = tmp.path().join("app_data");
+        let bg_dir = app_data.join("backgrounds");
+        std::fs::create_dir_all(&mc_base).unwrap();
+        std::fs::create_dir_all(&dawnland).unwrap();
+        std::fs::create_dir_all(&bg_dir).unwrap();
+
+        let active_img = bg_dir.join("bg-current.png");
+        std::fs::write(&active_img, vec![9u8; 400]).unwrap();
+        std::fs::write(app_data.join("background.json"), b"{corrupt json").unwrap();
+
+        let roots = StorageRoots {
+            minecraft_base: mc_base,
+            dawnland_dir: dawnland,
+            app_data_dir: Some(app_data.clone()),
+            custom_java_dir: None,
+        };
+        let overview = build_storage_overview_blocking(
+            &roots,
+            &HashSet::new(),
+            &[],
+            false,
+            |_, _, _| {},
+        );
+        assert_eq!(overview.stale_backgrounds_bytes, 0);
+        assert_eq!(overview.active_background_bytes, 400);
+
+        let (freed, removed, skipped) = clean_stale_backgrounds(&app_data);
+        assert_eq!(freed, 0);
+        assert_eq!(removed, 0);
+        let skip = skipped.expect("expected background skip item");
+        assert_eq!(skip.reason, "background_config_unreadable");
+        assert!(active_img.exists());
+    }
+
+    #[tokio::test]
+    async fn test_per_instance_cleanup_skips_when_instance_lock_held() {
+        let tmp = TempDir::new().unwrap();
+        let inst_path = tmp.path().join("LockedInst");
+        let logs_dir = inst_path.join("logs");
+        let crash_dir = inst_path.join("crash-reports");
+        let natives_dir = inst_path.join("natives");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::create_dir_all(&crash_dir).unwrap();
+        std::fs::create_dir_all(&natives_dir).unwrap();
+        std::fs::write(logs_dir.join("latest.log"), b"log").unwrap();
+        std::fs::write(crash_dir.join("crash.txt"), b"crash").unwrap();
+        std::fs::write(natives_dir.join("lwjgl.dll"), b"native").unwrap();
+
+        let lock = crate::core::drop_install::get_instance_lock("LockedInst");
+        let _guard = lock.lock().await;
+
+        let (f1, r1, s1) = clean_single_instance_dirs(
+            "LockedInst",
+            &inst_path,
+            "logs_and_crashes",
+            &["logs", "crash-reports"],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(f1, 0);
+        assert_eq!(r1, 0);
+        assert_eq!(s1.unwrap().reason, "instance_running");
+
+        let (f2, r2, s2) = clean_single_instance_dirs(
+            "LockedInst",
+            &inst_path,
+            "instance_natives",
+            &["natives"],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(f2, 0);
+        assert_eq!(r2, 0);
+        assert_eq!(s2.unwrap().reason, "instance_running");
+
+        assert!(logs_dir.join("latest.log").exists());
+        assert!(crash_dir.join("crash.txt").exists());
+        assert!(natives_dir.join("lwjgl.dll").exists());
     }
 
     #[test]
