@@ -499,11 +499,11 @@ pub async fn scan_installed_instances_internal(
                         }
 
                         // Resolve actual MC version if it's pointing to a loader instance
-                        if !mc_version.starts_with("1.") {
+                        if !is_known_mc_version(&mc_version) {
                             let mut current_version = mc_version.clone();
                             let mut depth = 0;
                             let mut reached_root = false;
-                            while !current_version.starts_with("1.") && depth < 5 {
+                            while !is_known_mc_version(&current_version) && depth < 5 {
                                 let inherited_path = versions_dir
                                     .join(&current_version)
                                     .join(format!("{}.json", current_version));
@@ -523,7 +523,7 @@ pub async fn scan_installed_instances_internal(
                                 depth += 1;
                             }
 
-                            if current_version.starts_with("1.") || reached_root {
+                            if is_known_mc_version(&current_version) || reached_root {
                                 mc_version = current_version;
                             } else if let Some(extracted) =
                                 extract_mc_version_from_id(&current_version)
@@ -889,22 +889,122 @@ pub fn parse_version_json(
     }
 }
 
+/// Covers 2026-2035 year-based Minecraft versions without colliding with
+/// Forge major versions (37.x-60.x+, e.g. 47.1.0, 55.0.1).
+const YEAR_BASED_MC_VERSION_RANGE: std::ops::RangeInclusive<u32> = 26..=35;
+
+fn is_classic_snapshot(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() >= 5
+        && token.is_ascii()
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[2] == b'w'
+        && bytes[3].is_ascii_digit()
+        && bytes[4].is_ascii_digit()
+        && (bytes.len() == 5 || bytes[5].is_ascii_alphabetic())
+}
+
+/// Returns true if `ver` looks like a concrete Minecraft version string
+/// (classic `1.x`, year-based `26.x+`, or classic snapshot `YYwWWa`),
+/// rejecting loader/wrapper instance IDs.
+pub(crate) fn is_known_mc_version(ver: &str) -> bool {
+    let trimmed = ver.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    if ["fabric", "forge", "neoforge", "quilt", "optifine", "loader"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+    {
+        return false;
+    }
+    if is_classic_snapshot(trimmed) {
+        return true;
+    }
+
+    let numeric_prefix = trimmed.split('-').next().unwrap_or(trimmed);
+    let segments: Vec<&str> = numeric_prefix.split('.').collect();
+    if !(2..=3).contains(&segments.len()) {
+        return false;
+    }
+    if segments
+        .iter()
+        .any(|seg| seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+
+    if segments[0] == "1" {
+        return true;
+    }
+    if let Ok(major) = segments[0].parse::<u32>() {
+        return YEAR_BASED_MC_VERSION_RANGE.contains(&major);
+    }
+    false
+}
+
 /// Extract Minecraft version from instance ID string.
 fn extract_mc_version_from_id(id: &str) -> Option<String> {
-    // Common patterns: "1.20.1", "1.20.1-Fabric", "Fabric-1.20.1-0.15.11"
-    // Match version pattern like "1.20.1" or "1.20"
+    // Common patterns: "1.20.1", "1.20.1-Fabric", "Fabric-1.20.1-0.15.11",
+    // "26.1-neoforge-26.1.0.5", "fabric-loader-0.16.9-26.1.2", "forge-26.1-55.0.1".
     let parts: Vec<&str> = id.split(['-', '_']).collect();
 
-    for part in parts {
-        // Check if it looks like a version (starts with digit, contains dots)
-        // Ensure it starts with "1." to filter out Forge/NeoForge version numbers like 26.1.2 or 47.1.0
-        if part.starts_with("1.") && part.contains('.') {
-            // Basic validation: should have at least major.minor
+    // Pass 1: Classic "1.x" numeric version tokens.
+    for part in &parts {
+        if part.starts_with("1.")
+            && part.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && !part.ends_with('.')
+        {
             let dots = part.matches('.').count();
             if (1..=3).contains(&dots) {
-                return Some(part.to_string());
+                return Some((*part).to_string());
             }
         }
+    }
+
+    // Pass 2: Classic snapshot tokens (e.g. "24w14a").
+    for part in &parts {
+        if is_classic_snapshot(part) {
+            return Some((*part).to_string());
+        }
+    }
+
+    // Pass 3: Year-based version tokens ("26.1", "26.1.2", etc.) with loader-version guards.
+    for (i, part) in parts.iter().enumerate() {
+        let segments: Vec<&str> = part.split('.').collect();
+        if !(2..=3).contains(&segments.len())
+            || segments
+                .iter()
+                .any(|seg| seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        let Ok(major) = segments[0].parse::<u32>() else {
+            continue;
+        };
+        if !YEAR_BASED_MC_VERSION_RANGE.contains(&major) {
+            continue;
+        }
+
+        if let Some(prev) = i.checked_sub(1).and_then(|idx| parts.get(idx)) {
+            let prev_lower = prev.to_lowercase();
+            if prev_lower == "loader" {
+                continue;
+            }
+            if prev_lower == "forge" || prev_lower == "neoforge" {
+                let next_starts_digit = parts
+                    .get(i + 1)
+                    .and_then(|s| s.bytes().next())
+                    .is_some_and(|b| b.is_ascii_digit());
+                if !next_starts_digit {
+                    continue;
+                }
+            }
+        }
+
+        return Some((*part).to_string());
     }
 
     None
@@ -987,10 +1087,11 @@ pub(crate) async fn get_instance_details_in_base(
     }
 
     // Resolve actual MC version if still missing or invalid
-    if !mc_version.starts_with("1.") {
+    if !is_known_mc_version(&mc_version) {
         let mut current_version = mc_version.clone();
         let mut depth = 0;
-        while !current_version.starts_with("1.") && depth < 5 {
+        let mut reached_root = false;
+        while !is_known_mc_version(&current_version) && depth < 5 {
             let inherited_path = base_dir
                 .join("versions")
                 .join(&current_version)
@@ -998,6 +1099,7 @@ pub(crate) async fn get_instance_details_in_base(
             if let Ok(inherited_content) = tokio::fs::read_to_string(&inherited_path).await {
                 let (real_mc, ..) = parse_version_json(&inherited_content, &current_version);
                 if real_mc == current_version || real_mc.is_empty() {
+                    reached_root = true;
                     break;
                 }
                 current_version = real_mc;
@@ -1007,7 +1109,7 @@ pub(crate) async fn get_instance_details_in_base(
             depth += 1;
         }
 
-        if current_version.starts_with("1.") {
+        if is_known_mc_version(&current_version) || reached_root {
             mc_version = current_version;
         } else if let Some(extracted) = extract_mc_version_from_id(&current_version) {
             mc_version = extracted;
@@ -4910,6 +5012,121 @@ mod tests {
             parse_version_json(neoforge_json, "1.20.4-neoforge-20.4.80");
         assert_eq!(mc, "1.20.4");
         assert_eq!(loader, "NeoForge");
+    }
+
+    #[test]
+    fn test_is_known_mc_version_and_extract_year_based() {
+        for valid in [
+            "1.20",
+            "1.20.1",
+            "1.21.4-pre1",
+            "1.21.4-rc1",
+            "26.1",
+            "26.1.2",
+            "26.2-pre-1",
+            "26.3-snapshot-4",
+            "26.1-rc-1",
+            "24w14a",
+        ] {
+            assert!(is_known_mc_version(valid), "expected valid: {valid}");
+        }
+
+        for invalid in [
+            "",
+            "26.1.0.5",
+            "47.1.0",
+            "55.0.1",
+            "fabric-loader-0.16.9-26.1.2",
+            "forge-26.1-55.0.1",
+            "26.1-neoforge-26.1.0.5",
+            "DawnlandPack",
+            "quilt-loader-0.25.0-1.20.4",
+            "1.20.1-optifine",
+        ] {
+            assert!(!is_known_mc_version(invalid), "expected invalid: {invalid}");
+        }
+
+        assert_eq!(
+            extract_mc_version_from_id("1.20.4-neoforge-20.4.80").as_deref(),
+            Some("1.20.4")
+        );
+        assert_eq!(
+            extract_mc_version_from_id("1.20.1-forge-47.2.20").as_deref(),
+            Some("1.20.1")
+        );
+        assert_eq!(
+            extract_mc_version_from_id("fabric-loader-0.15.7-1.20.1").as_deref(),
+            Some("1.20.1")
+        );
+        assert_eq!(
+            extract_mc_version_from_id("26.1-neoforge-26.1.0.5").as_deref(),
+            Some("26.1")
+        );
+        assert_eq!(
+            extract_mc_version_from_id("fabric-loader-0.16.9-26.1.2").as_deref(),
+            Some("26.1.2")
+        );
+        assert_eq!(
+            extract_mc_version_from_id("forge-26.1-55.0.1").as_deref(),
+            Some("26.1")
+        );
+        assert_eq!(
+            extract_mc_version_from_id("neoforge-26.1"),
+            None
+        );
+        assert_eq!(
+            extract_mc_version_from_id("24w14a-custom").as_deref(),
+            Some("24w14a")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_instance_details_resolves_year_based_mc_versions() {
+        use tempfile::tempdir;
+
+        let temp = tempdir().expect("tempdir");
+        let versions_dir = temp.path().join("versions");
+
+        for (inst_id, json, expected_mc) in [
+            (
+                "26.1",
+                r#"{"id":"26.1","type":"release"}"#,
+                "26.1",
+            ),
+            (
+                "26.2-pre-1",
+                r#"{"id":"26.2-pre-1","type":"snapshot"}"#,
+                "26.2-pre-1",
+            ),
+            (
+                "26.3-snapshot-4",
+                r#"{"id":"26.3-snapshot-4","type":"snapshot"}"#,
+                "26.3-snapshot-4",
+            ),
+            (
+                "fabric-loader-0.16.9-26.1.2",
+                r#"{"id":"fabric-loader-0.16.9-26.1.2","inheritsFrom":"26.1.2"}"#,
+                "26.1.2",
+            ),
+            (
+                "forge-26.1-55.0.1",
+                r#"{"id":"forge-26.1-55.0.1","inheritsFrom":"26.1"}"#,
+                "26.1",
+            ),
+        ] {
+            let inst_dir = versions_dir.join(inst_id);
+            tokio::fs::create_dir_all(&inst_dir)
+                .await
+                .expect("create dir");
+            tokio::fs::write(inst_dir.join(format!("{inst_id}.json")), json)
+                .await
+                .expect("write version json");
+
+            let item = get_instance_details_in_base(temp.path(), inst_id)
+                .await
+                .expect("get_instance_details_in_base");
+            assert_eq!(item.mc_version, expected_mc, "mc_version for {inst_id}");
+        }
     }
 
     #[tokio::test]
