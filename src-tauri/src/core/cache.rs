@@ -345,6 +345,394 @@ pub async fn clean_global_mod_cache(app: AppHandle) -> Result<u64, String> {
     Ok(report.freed_bytes)
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TargetedGcFlags {
+    pub pool_orphans: bool,
+    pub mod_cache: bool,
+    pub version_cache: bool,
+    pub shared_assets_libraries: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct StorageGcEstimate {
+    pub pool_orphan_bytes: u64,
+    pub pool_orphan_files: u64,
+    pub shared_assets_orphan_bytes: u64,
+    pub shared_libraries_orphan_bytes: u64,
+    pub mod_cache_bytes: u64,
+    pub version_cache_bytes: u64,
+}
+
+pub(crate) async fn check_storage_gc_barrier(app: Option<&AppHandle>) -> Option<String> {
+    let paths = CachePaths::current();
+    check_non_gate_barriers(app, &paths).await
+}
+
+pub(crate) async fn run_targeted_gc(
+    app: &AppHandle,
+    targets: TargetedGcFlags,
+) -> Result<CacheGcReport, String> {
+    register_app_handle(app);
+    let _guard = GC_LOCK.lock().await;
+    let paths = CachePaths::current();
+    let sweep_guard = match try_enter_gc_sweep(Some(app), &paths).await {
+        Ok(guard) => guard,
+        Err(reason) => {
+            return Ok(CacheGcReport {
+                skipped_reason: Some(reason),
+                ..Default::default()
+            });
+        }
+    };
+
+    let trust_runtime_barriers = has_verified_runtime_state(Some(app));
+    let paths_clone = paths.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let mut report = CacheGcReport::default();
+        let now_secs = now_epoch_secs();
+        let mut retention = RetentionState::load(&paths_clone);
+
+        if targets.pool_orphans {
+            match clean_pools_objects(&paths_clone, 0, 0, now_secs, &mut retention) {
+                Ok((freed, objects, tmps)) => {
+                    report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                    report.removed_pool_objects = objects;
+                    report.removed_tmp_files = tmps;
+                }
+                Err(err) => {
+                    tracing::warn!("Targeted pool GC aborted safely: {}", err);
+                }
+            }
+        }
+
+        if targets.mod_cache {
+            match ModParser::prune_unreferenced(&paths_clone.minecraft_base, 0) {
+                Ok(stats) => {
+                    report.freed_bytes = report.freed_bytes.saturating_add(stats.freed_bytes);
+                    report.removed_mod_cache_entries = stats.removed_entries;
+                    report.removed_mod_icons = stats.removed_icons;
+                }
+                Err(err) => {
+                    tracing::warn!("Targeted mod cache GC aborted safely: {}", err);
+                }
+            }
+        }
+
+        if targets.version_cache {
+            match clean_dawnland_cache_smart(
+                &paths_clone,
+                0,
+                true,
+                now_secs,
+                &mut retention,
+                trust_runtime_barriers,
+            ) {
+                Ok((freed, removed)) => {
+                    report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                    report.removed_version_caches = removed;
+                }
+                Err(err) => {
+                    tracing::warn!("Targeted version cache GC aborted safely: {}", err);
+                }
+            }
+        }
+
+        if targets.shared_assets_libraries {
+            match clean_shared_minecraft_assets(&paths_clone, 0, 0, now_secs, &mut retention) {
+                Ok((freed, assets, libraries)) => {
+                    report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                    report.removed_assets = assets;
+                    report.removed_libraries = libraries;
+                }
+                Err(err) => {
+                    tracing::warn!("Targeted shared assets/libraries GC aborted safely: {}", err);
+                }
+            }
+        }
+
+        retention.save(&paths_clone);
+        report
+    })
+    .await
+    .map_err(|e| format!("Targeted GC task join error: {}", e))?;
+
+    drop(sweep_guard);
+
+    if report.skipped_reason.is_none() {
+        let _ = app.emit("cache-gc-completed", &report);
+    }
+
+    Ok(report)
+}
+
+pub(crate) fn estimate_reclaimable_gc(paths: &CachePaths) -> StorageGcEstimate {
+    let mut est = StorageGcEstimate::default();
+
+    // 1. Orphan pool objects (.dawnland/pools/objects)
+    let objects_dir = paths.pools_objects_dir();
+    if is_real_dir_path(&objects_dir) {
+        if let Ok(live_hashes) = collect_live_pool_hashes(&paths.versions_dir()) {
+            if let Ok(top_entries) = std::fs::read_dir(&objects_dir) {
+                for top_entry in top_entries.flatten() {
+                    let Ok(top_ft) = top_entry.file_type() else {
+                        continue;
+                    };
+                    if top_ft.is_symlink() {
+                        continue;
+                    }
+                    let top_path = top_entry.path();
+                    if top_ft.is_file() {
+                        let name = top_entry.file_name().to_string_lossy().to_string();
+                        if name.ends_with(".tmp") || name.ends_with(".part") {
+                            if let Ok(meta) = std::fs::symlink_metadata(&top_path) {
+                                est.pool_orphan_bytes = est.pool_orphan_bytes.saturating_add(meta.len());
+                                est.pool_orphan_files = est.pool_orphan_files.saturating_add(1);
+                            }
+                        }
+                        continue;
+                    }
+                    if !top_ft.is_dir() {
+                        continue;
+                    }
+                    if let Ok(files) = std::fs::read_dir(&top_path) {
+                        for file_entry in files.flatten() {
+                            let Ok(file_ft) = file_entry.file_type() else {
+                                continue;
+                            };
+                            if file_ft.is_symlink() || !file_ft.is_file() {
+                                continue;
+                            }
+                            let file_path = file_entry.path();
+                            let Ok(meta) = std::fs::symlink_metadata(&file_path) else {
+                                continue;
+                            };
+                            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                                continue;
+                            }
+                            let file_name = file_entry.file_name().to_string_lossy().to_string();
+                            let is_temp = file_name.ends_with(".tmp") || file_name.ends_with(".part");
+                            let base_hash = file_name
+                                .trim_end_matches(".part")
+                                .trim_end_matches(".tmp")
+                                .to_ascii_lowercase();
+                            if is_temp {
+                                est.pool_orphan_bytes = est.pool_orphan_bytes.saturating_add(meta.len());
+                                est.pool_orphan_files = est.pool_orphan_files.saturating_add(1);
+                                continue;
+                            }
+                            if live_hashes.contains(&base_hash) {
+                                continue;
+                            }
+                            if matches!(file_hardlink_count(&file_path), Ok(nlink) if nlink <= 1) {
+                                est.pool_orphan_bytes = est.pool_orphan_bytes.saturating_add(meta.len());
+                                est.pool_orphan_files = est.pool_orphan_files.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Shared assets & libraries
+    if let Ok(refs) = collect_shared_asset_references(paths) {
+        let assets_dir = paths.assets_dir();
+        if is_real_dir_path(&assets_dir) {
+            let objects_dir = assets_dir.join("objects");
+            if is_real_dir_path(&objects_dir) {
+                if let Ok(subdirs) = std::fs::read_dir(&objects_dir) {
+                    for sub_entry in subdirs.flatten() {
+                        let Ok(sub_ft) = sub_entry.file_type() else {
+                            continue;
+                        };
+                        if sub_ft.is_symlink() {
+                            continue;
+                        }
+                        let sub_path = sub_entry.path();
+                        if sub_ft.is_file() {
+                            let name = sub_entry.file_name().to_string_lossy().to_string();
+                            if (name.ends_with(".tmp") || name.ends_with(".part"))
+                                && !sub_ft.is_symlink()
+                            {
+                                if let Ok(meta) = std::fs::symlink_metadata(&sub_path) {
+                                    est.shared_assets_orphan_bytes =
+                                        est.shared_assets_orphan_bytes.saturating_add(meta.len());
+                                }
+                            }
+                            continue;
+                        }
+                        if !sub_ft.is_dir() {
+                            continue;
+                        }
+                        if let Ok(files) = std::fs::read_dir(&sub_path) {
+                            for file_entry in files.flatten() {
+                                let Ok(file_ft) = file_entry.file_type() else {
+                                    continue;
+                                };
+                                if file_ft.is_symlink() || !file_ft.is_file() {
+                                    continue;
+                                }
+                                let name = file_entry.file_name().to_string_lossy().to_string();
+                                let is_temp = name.ends_with(".tmp") || name.ends_with(".part");
+                                let hash_lower = name.to_ascii_lowercase();
+                                if is_temp || !refs.asset_hashes.contains(&hash_lower) {
+                                    if let Ok(meta) = std::fs::symlink_metadata(file_entry.path()) {
+                                        est.shared_assets_orphan_bytes =
+                                            est.shared_assets_orphan_bytes.saturating_add(meta.len());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let indexes_dir = assets_dir.join("indexes");
+            if is_real_dir_path(&indexes_dir) {
+                if let Ok(entries) = std::fs::read_dir(&indexes_dir) {
+                    for entry in entries.flatten() {
+                        let Ok(ft) = entry.file_type() else {
+                            continue;
+                        };
+                        if ft.is_symlink() || !ft.is_file() {
+                            continue;
+                        }
+                        let path = entry.path();
+                        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                            continue;
+                        }
+                        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                            continue;
+                        };
+                        if !refs.asset_index_ids.contains(stem) {
+                            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                                est.shared_assets_orphan_bytes =
+                                    est.shared_assets_orphan_bytes.saturating_add(meta.len());
+                            }
+                        }
+                    }
+                }
+            }
+
+            let log_configs_dir = assets_dir.join("log_configs");
+            if is_real_dir_path(&log_configs_dir) {
+                if let Ok(entries) = std::fs::read_dir(&log_configs_dir) {
+                    for entry in entries.flatten() {
+                        let Ok(ft) = entry.file_type() else {
+                            continue;
+                        };
+                        if ft.is_symlink() || !ft.is_file() {
+                            continue;
+                        }
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if !refs.log_configs.contains(&name) {
+                            if let Ok(meta) = std::fs::symlink_metadata(entry.path()) {
+                                est.shared_assets_orphan_bytes =
+                                    est.shared_assets_orphan_bytes.saturating_add(meta.len());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let libs_dir = paths.libraries_dir();
+        if is_real_dir_path(&libs_dir) {
+            estimate_unreferenced_libraries(&libs_dir, &libs_dir, &refs, &mut est.shared_libraries_orphan_bytes);
+        }
+    }
+
+    // 3. Mod cache (.minecraft/.mod_cache) — only unreferenced icons (mirrors prune_unreferenced)
+    est.mod_cache_bytes = ModParser::estimate_unreferenced_icon_bytes(&paths.minecraft_base).unwrap_or(0);
+
+    // 4. Version cache under .dawnland/cache (exclude screenshot_thumbs and active inheritsFrom targets)
+    let version_cache_dir = paths.version_cache_dir();
+    if is_real_dir_path(&version_cache_dir) {
+        if let Ok(refs) = collect_version_cache_references(paths) {
+            if let Ok(entries) = std::fs::read_dir(&version_cache_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name == "screenshot_thumbs" || refs.inherits_targets.contains(&name) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
+                        continue;
+                    }
+                    if newest_content_mtime_secs_no_symlinks(&path).is_none() {
+                        continue;
+                    }
+                    if ft.is_file() {
+                        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                            est.version_cache_bytes =
+                                est.version_cache_bytes.saturating_add(meta.len());
+                        }
+                    } else if ft.is_dir() {
+                        for sub in walkdir::WalkDir::new(&path)
+                            .follow_links(false)
+                            .into_iter()
+                            .flatten()
+                        {
+                            if sub.file_type().is_file() {
+                                if let Ok(meta) = std::fs::symlink_metadata(sub.path()) {
+                                    est.version_cache_bytes =
+                                        est.version_cache_bytes.saturating_add(meta.len());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    est
+}
+
+fn estimate_unreferenced_libraries(
+    root: &Path,
+    current: &Path,
+    refs: &SharedAssetReferences,
+    bytes: &mut u64,
+) {
+    let Ok(entries) = std::fs::read_dir(current) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            estimate_unreferenced_libraries(root, &path, refs, bytes);
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel_norm = normalize_rel_path(&rel.to_string_lossy());
+        let name = entry.file_name().to_string_lossy().to_string();
+        let is_temp = name.ends_with(".tmp") || name.ends_with(".part");
+        if is_temp
+            || (!refs.library_relpaths.contains(&rel_norm)
+                && !is_protected_fml_processor_lib(&rel_norm, &refs.mc_versions))
+        {
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                *bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+}
+
 /// Run an immediate user-initiated cache GC pass across Tier 1 (and Tier 2 if opted in).
 #[tauri::command]
 pub async fn clean_unreferenced_cache(app: AppHandle) -> Result<CacheGcReport, String> {
@@ -917,8 +1305,16 @@ fn collect_live_pool_hashes(versions_dir: &Path) -> Result<HashSet<String>, Stri
     Ok(live_hashes)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct FileIdentity {
+    pub volume_id: u64,
+    pub file_id: u64,
+    pub nlink: u64,
+    pub size: u64,
+}
+
 #[cfg(windows)]
-fn file_hardlink_count(path: &Path) -> std::io::Result<u64> {
+pub(crate) fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
 
@@ -953,13 +1349,45 @@ fn file_hardlink_count(path: &Path) -> std::io::Result<u64> {
         return Err(std::io::Error::last_os_error());
     }
     let info = unsafe { info.assume_init() };
-    Ok(u64::from(info.n_number_of_links))
+    Ok(FileIdentity {
+        volume_id: u64::from(info.dw_volume_serial_number),
+        file_id: (u64::from(info.n_file_index_high) << 32) | u64::from(info.n_file_index_low),
+        nlink: u64::from(info.n_number_of_links),
+        size: (u64::from(info.n_file_size_high) << 32) | u64::from(info.n_file_size_low),
+    })
+}
+
+#[cfg(windows)]
+fn file_hardlink_count(path: &Path) -> std::io::Result<u64> {
+    file_identity(path).map(|id| id.nlink)
+}
+
+#[cfg(unix)]
+pub(crate) fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok(FileIdentity {
+        volume_id: meta.dev(),
+        file_id: meta.ino(),
+        nlink: meta.nlink(),
+        size: meta.len(),
+    })
 }
 
 #[cfg(unix)]
 fn file_hardlink_count(path: &Path) -> std::io::Result<u64> {
-    use std::os::unix::fs::MetadataExt;
-    Ok(std::fs::symlink_metadata(path)?.nlink())
+    file_identity(path).map(|id| id.nlink)
+}
+
+#[cfg(not(any(windows, unix)))]
+pub(crate) fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok(FileIdentity {
+        volume_id: 0,
+        file_id: 0,
+        nlink: 1,
+        size: meta.len(),
+    })
 }
 
 #[cfg(not(any(windows, unix)))]

@@ -35,5 +35,6 @@ pub mod resource_naming;
 pub mod resource_rename_ops;
 pub mod screenshots;
 pub mod statistics;
+pub mod storage;
 pub mod drop_install;
 pub mod translation;

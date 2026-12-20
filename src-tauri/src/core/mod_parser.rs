@@ -651,8 +651,117 @@ impl ModParser {
         Ok(prefixes)
     }
 
-    /// Prune unreferenced `cache.db` entries and orphaned icon PNGs under `<base_dir>/.mod_cache`.
-    /// Prune unreferenced `cache.db` entries and orphaned icon PNGs under `<base_dir>/.mod_cache`.
+    /// Estimate bytes occupied by orphaned icon PNGs under `<base_dir>/.mod_cache/icons`
+    /// without mutating the database or deleting any files.
+    pub fn estimate_unreferenced_icon_bytes(base_dir: &Path) -> Result<u64, String> {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Self::estimate_unreferenced_icon_bytes_at(base_dir, now_secs)
+    }
+
+    fn estimate_unreferenced_icon_bytes_at(base_dir: &Path, now_secs: u64) -> Result<u64, String> {
+        let cache_dir = base_dir.join(".mod_cache");
+        let cache_meta = match fs::symlink_metadata(&cache_dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(format!("Failed to inspect mod cache directory {}: {}", cache_dir.display(), e)),
+        };
+        if cache_meta.file_type().is_symlink() || !cache_meta.file_type().is_dir() {
+            return Ok(0);
+        }
+
+        let icons_dir = cache_dir.join("icons");
+        let icons_meta = match fs::symlink_metadata(&icons_dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(format!("Failed to inspect mod icon directory {}: {}", icons_dir.display(), e)),
+        };
+        if icons_meta.file_type().is_symlink() || !icons_meta.file_type().is_dir() {
+            return Ok(0);
+        }
+
+        let live_prefixes = Self::collect_live_mod_key_prefixes(base_dir)?;
+        let sanitized_prefixes: Vec<String> = live_prefixes
+            .iter()
+            .map(|p| icon_match_key(&sanitize_icon_stem(p)))
+            .collect();
+
+        let mut live_icon_names: HashSet<String> = HashSet::new();
+        let db_path = cache_dir.join("cache.db");
+        if let Ok(db_meta) = fs::symlink_metadata(&db_path) {
+            if !db_meta.file_type().is_symlink() && db_meta.file_type().is_file() {
+                if let Ok(conn) = open_db_with_timeout(&db_path) {
+                    if let Ok(mut stmt) = conn.prepare("SELECT cache_key, mod_id FROM mod_cache") {
+                        if let Ok(mapped) = stmt.query_map([], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                        }) {
+                            for (key, mod_id_opt) in mapped.flatten() {
+                                if live_prefixes.iter().any(|prefix| key.starts_with(prefix)) {
+                                    live_icon_names.insert(icon_match_key(&format!(
+                                        "{}.png",
+                                        sanitize_icon_stem(&key)
+                                    )));
+                                    let resolved_stem = resolve_icon_stem(mod_id_opt.as_deref(), &key);
+                                    live_icon_names.insert(icon_match_key(&format!(
+                                        "{}.png",
+                                        sanitize_icon_stem(resolved_stem)
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let entries = fs::read_dir(&icons_dir)
+            .map_err(|e| format!("Failed to read icons dir {}: {}", icons_dir.display(), e))?;
+        let mut reclaimable_bytes = 0u64;
+
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                continue;
+            }
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            if file_name.starts_with(".tmp_") && file_name.ends_with(".png") {
+                let is_recent_tmp = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| now_secs.saturating_sub(d.as_secs()) < TMP_ICON_ORPHAN_GRACE_SECS)
+                    .unwrap_or(true);
+                if is_recent_tmp {
+                    continue;
+                }
+            }
+            let stem = Path::new(&file_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let match_name = icon_match_key(&file_name);
+            let match_stem = icon_match_key(stem);
+            if !live_icon_names.contains(&match_name)
+                && !sanitized_prefixes.iter().any(|p| match_stem.starts_with(p))
+            {
+                reclaimable_bytes = reclaimable_bytes.saturating_add(metadata.len());
+            }
+        }
+
+        Ok(reclaimable_bytes)
+    }
+
     pub fn prune_unreferenced(
         base_dir: &Path,
         retention_secs: u64,
@@ -2366,5 +2475,58 @@ logoFile="./icon.png"
         assert_eq!(loaded.get("v4_mod_0").unwrap().mod_id.as_deref(), Some("mod_0"));
         assert_eq!(loaded.get("v4_mod_618").unwrap().mod_id.as_deref(), Some("mod_618"));
         assert!(!loaded.contains_key("v4_mod_1"));
+    }
+
+    #[test]
+    fn test_estimate_unreferenced_icon_bytes_excludes_live_mod_icons() {
+        let temp = tempfile::tempdir().unwrap();
+        let base_dir = temp.path();
+        let mods_dir = base_dir.join("versions").join("Inst1").join("mods");
+        let icons_dir = base_dir.join(".mod_cache").join("icons");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::create_dir_all(&icons_dir).unwrap();
+
+        let jar_path = mods_dir.join("live-mod.jar");
+        let jar_bytes = b"live-jar-content";
+        fs::write(&jar_path, jar_bytes).unwrap();
+        let meta = fs::metadata(&jar_path).unwrap();
+        let mtime = meta
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let live_icon_key = format!(
+            "{}_{}_{}_{}_hash",
+            MOD_PARSER_CACHE_VERSION,
+            "live-mod.jar",
+            meta.len(),
+            mtime
+        );
+
+        let parser = ModParser::new(base_dir);
+        parser.set_cache_entry(
+            &live_icon_key,
+            &ModMetadata {
+                mod_id: Some("live_mod".to_string()),
+                name: Some("Live Mod".to_string()),
+                has_icon: true,
+                ..Default::default()
+            },
+        );
+
+        let live_icon = icons_dir.join("live_mod.png");
+        let orphan_icon = icons_dir.join("orphan_mod.png");
+        let recent_tmp = icons_dir.join(".tmp_recent.png");
+        fs::write(&live_icon, vec![1u8; 400]).unwrap();
+        fs::write(&orphan_icon, vec![2u8; 750]).unwrap();
+        fs::write(&recent_tmp, vec![3u8; 200]).unwrap();
+
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let est = ModParser::estimate_unreferenced_icon_bytes_at(base_dir, now_secs).unwrap();
+        assert_eq!(est, 750);
     }
 }

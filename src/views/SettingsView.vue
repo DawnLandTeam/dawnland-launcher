@@ -6,8 +6,9 @@ import { open, save } from '@tauri-apps/plugin-dialog';
 import DInput from '../components/ui/DInput.vue';
 import DCombobox from "../components/ui/DCombobox.vue";
 import DSidebarTabs, { type SidebarTab } from '../components/ui/DSidebarTabs.vue';
-import { Loader2, Download, Coffee, Trash2, FolderOpen, Plus, Search, Package, Languages, Settings, Shield, Info, Bot, ScrollText, Edit, X, RefreshCw, Gauge, CircleHelp, Sparkles, Palette, FlaskConical, ChevronDown, AlertTriangle } from "@lucide/vue";
+import { Loader2, Download, Coffee, Trash2, FolderOpen, Plus, Search, Package, Languages, Settings, Shield, Info, Bot, ScrollText, Edit, X, RefreshCw, Gauge, CircleHelp, Sparkles, Palette, FlaskConical, ChevronDown, AlertTriangle, HardDrive } from "@lucide/vue";
 import AppearanceSettings from '../components/settings/AppearanceSettings.vue';
+import StorageSettings from '../components/settings/StorageSettings.vue';
 import { useI18n } from 'vue-i18n';
 import DSelect from '../components/ui/DSelect.vue';
 import DMultiSelect from '../components/ui/DMultiSelect.vue';
@@ -148,6 +149,7 @@ const tabs = [
   { id: 'general', name: 'settings.tabs.general', icon: Settings },
   { id: 'appearance', name: 'settings.tabs.appearance', icon: Palette },
   { id: 'java', name: 'settings.tabs.java', icon: Coffee },
+  { id: 'storage', name: 'settings.tabs.storage', icon: HardDrive },
   { id: 'ai', name: 'settings.ai.tab', icon: Bot },
   { id: 'experimental', name: 'settings.tabs.experimental', icon: FlaskConical },
   { id: 'logs', name: 'settings.tabs.logs', icon: ScrollText },
@@ -234,12 +236,6 @@ const enableJvmTuner = ref(true);
 const showAdvancedSettings = ref(false);
 const enableEmbeddedLlm = ref(false);
 const enableAutoRenameResources = ref(false);
-
-const cacheRetentionOptions = computed(() => [
-  { label: t('settings.general.cacheRetentionImmediate'), value: 'immediate' },
-  { label: t('settings.general.cacheRetention24h'), value: '24h' },
-  { label: t('settings.general.cacheRetention7d'), value: '7d' },
-]);
 
 // Community resource naming & translation state
 const filenameMode = ref<FilenameFormatMode>(DEFAULT_RESOURCE_NAMING_SETTINGS.filenameMode);
@@ -377,27 +373,6 @@ watch(
 const showGlobalGameSettingsModal = ref(false);
 const globalGameSettingsContent = ref('');
 const isSavingGlobalSettings = ref(false);
-const isCleaningCache = ref(false);
-
-async function cleanGlobalModCache() {
-  if (isCleaningCache.value) return;
-  isCleaningCache.value = true;
-  try {
-    const report = await invoke<CacheGcReport>('clean_unreferenced_cache');
-    if (report.skippedReason === 'active_task') {
-      toast.info(t('settings.general.cleanCacheSkippedActive'));
-      return;
-    }
-    lastGcReport.value = report;
-    const formattedSize = formatBytes(report.freedBytes, 2);
-    toast.success(t('settings.general.cleanCacheSuccess', { size: formattedSize }));
-  } catch (e) {
-    logger.error('Failed to clean cache:', e);
-    toast.error(t('settings.general.cleanCacheFailed'), getErrorMessage(e));
-  } finally {
-    isCleaningCache.value = false;
-  }
-}
 
 async function openGlobalGameSettings() {
   try {
@@ -1281,55 +1256,6 @@ watch(selectedLogFile, (name) => {
         </div>
       </div>
 
-      <!-- Global Mod Cache -->
-      <div class="relative z-20 rounded-lg border border-white/20 bg-white/60 p-4 dark:bg-zinc-900/60 backdrop-blur-md space-y-2 shadow-sm">
-        <div class="flex items-center justify-between gap-4">
-          <div class="flex items-center gap-2.5">
-            <RefreshCw class="w-[18px] h-[18px] text-primary shrink-0" />
-            <h2 class="text-base font-semibold flex items-center gap-1.5 text-foreground">
-              {{ $t('settings.general.globalModCacheTitle') }}
-              <DTooltip :content="$t('settings.general.globalModCacheDesc')">
-                <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
-                  <CircleHelp :size="15" />
-                </span>
-              </DTooltip>
-            </h2>
-          </div>
-          <div class="flex items-center gap-3 shrink-0">
-            <DButton
-              v-if="enableGlobalModCache"
-              variant="outline"
-              size="sm"
-              @click="cleanGlobalModCache"
-              :disabled="isCleaningCache"
-            >
-              <Loader2 v-if="isCleaningCache" class="w-4 h-4 mr-1.5 animate-spin" />
-              <Trash2 v-else class="w-4 h-4 mr-1.5" />
-              {{ $t('settings.general.cleanGlobalModCache') }}
-            </DButton>
-            <label class="relative inline-flex items-center cursor-pointer">
-              <span class="sr-only">{{ $t('settings.general.globalModCacheTitle') }}</span>
-              <input type="checkbox" v-model="enableGlobalModCache" @change="saveLauncherSettings" class="sr-only peer">
-              <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
-            </label>
-          </div>
-        </div>
-        <p
-          v-if="enableGlobalModCache && lastGcReport && lastGcReport.freedBytes > 0"
-          class="text-xs text-muted-foreground pt-1"
-        >
-          {{
-            $t('settings.general.lastCacheCleaned', {
-              size: formatBytes(lastGcReport.freedBytes, 2),
-              pools: lastGcReport.removedPoolObjects + lastGcReport.removedTmpFiles,
-              modCache: lastGcReport.removedModCacheEntries + lastGcReport.removedModIcons,
-              versions: lastGcReport.removedVersionCaches,
-              shared: lastGcReport.removedAssets + lastGcReport.removedLibraries,
-            })
-          }}
-        </p>
-      </div>
-
       <!-- Telemetry Settings -->
       <div class="relative z-15 rounded-lg border border-white/20 bg-white/60 p-4 dark:bg-zinc-900/60 backdrop-blur-md flex items-center justify-between shadow-sm">
         <div class="flex items-center gap-2.5">
@@ -1450,54 +1376,6 @@ watch(selectedLogFile, (name) => {
             </label>
           </div>
 
-          <!-- Cache Auto-Clean Details -->
-          <div v-if="enableGlobalModCache" class="space-y-3 pt-3 border-t border-black/5 dark:border-white/5">
-            <div class="flex items-center justify-between gap-4">
-              <span class="text-sm font-medium flex items-center gap-1.5 text-foreground">
-                {{ $t('settings.general.autoCleanCacheTitle') }}
-                <DTooltip :content="$t('settings.general.autoCleanCacheDesc')">
-                  <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
-                    <CircleHelp :size="14" />
-                  </span>
-                </DTooltip>
-              </span>
-              <label class="relative inline-flex items-center cursor-pointer shrink-0">
-                <span class="sr-only">{{ $t('settings.general.autoCleanCacheTitle') }}</span>
-                <input type="checkbox" v-model="autoCleanCache" @change="saveLauncherSettings" class="sr-only peer">
-                <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
-              </label>
-            </div>
-
-            <div class="flex items-center justify-between gap-4">
-              <span class="text-sm font-medium text-foreground">
-                {{ $t('settings.general.cacheRetentionPolicyTitle') }}
-              </span>
-              <DSelect
-                v-model="cacheRetentionPolicy"
-                :options="cacheRetentionOptions"
-                :disabled="!autoCleanCache"
-                @update:model-value="saveLauncherSettings"
-                class="min-w-[240px]"
-              />
-            </div>
-
-            <div class="flex items-center justify-between gap-4">
-              <span class="text-sm font-medium flex items-center gap-1.5 text-foreground">
-                {{ $t('settings.general.autoCleanSharedAssetsTitle') }}
-                <DTooltip :content="$t('settings.general.autoCleanSharedAssetsDesc')">
-                  <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
-                    <CircleHelp :size="14" />
-                  </span>
-                </DTooltip>
-              </span>
-              <label class="relative inline-flex items-center cursor-pointer shrink-0">
-                <span class="sr-only">{{ $t('settings.general.autoCleanSharedAssetsTitle') }}</span>
-                <input type="checkbox" v-model="autoCleanSharedAssets" @change="saveLauncherSettings" class="sr-only peer">
-                <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/30 dark:peer-focus:ring-primary/80 rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
-              </label>
-            </div>
-          </div>
-
           <!-- Management Display Style -->
           <div v-if="enableOnlineTranslation" class="flex items-center justify-between gap-4 pt-3 border-t border-black/5 dark:border-white/5">
             <span class="text-sm font-medium text-foreground">
@@ -1517,6 +1395,18 @@ watch(selectedLogFile, (name) => {
     <!-- Appearance Settings Tab -->
     <div v-if="activeTab === 'appearance'" class="space-y-4">
       <AppearanceSettings />
+    </div>
+
+    <!-- Storage & Cleanup Tab -->
+    <div v-if="activeTab === 'storage'" class="space-y-4">
+      <StorageSettings
+        v-model:enable-global-mod-cache="enableGlobalModCache"
+        v-model:auto-clean-cache="autoCleanCache"
+        v-model:cache-retention-policy="cacheRetentionPolicy"
+        v-model:auto-clean-shared-assets="autoCleanSharedAssets"
+        :last-gc-report="lastGcReport"
+        @save-policy="saveLauncherSettings"
+      />
     </div>
 
     <!-- Java Management Tab -->

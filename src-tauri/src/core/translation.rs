@@ -134,6 +134,23 @@ pub fn get_translations_db_path() -> PathBuf {
     get_dawnland_dir().join("translations.db")
 }
 
+/// Checkpoint WAL and compact `translations.db` if it exists on disk.
+pub async fn vacuum_default_db() -> Result<(), String> {
+    let path = get_translations_db_path();
+    tokio::task::spawn_blocking(move || {
+        if !path.exists() {
+            return Ok(());
+        }
+        let conn = rusqlite::Connection::open(&path)
+            .map_err(|e| format!("Failed to open translations database: {}", e))?;
+        conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| format!("Failed to vacuum translations database: {}", e))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Translations DB vacuum join error: {}", e))?
+}
+
 fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

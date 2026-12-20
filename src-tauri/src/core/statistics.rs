@@ -194,6 +194,17 @@ impl StatisticsDb {
             .await
             .map_err(|e| e.to_string())
     }
+
+    /// Checkpoint WAL and compact the database file on disk.
+    pub async fn vacuum(&self) -> Result<(), String> {
+        self.conn
+            .call(|conn| -> rusqlite::Result<()> {
+                conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]

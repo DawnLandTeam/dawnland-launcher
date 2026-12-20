@@ -56,6 +56,11 @@ pub struct RunningInstances(pub Arc<Mutex<HashMap<String, InstanceProcessHandle>
 static AUTHLIB_INJECTOR_LOCK: std::sync::LazyLock<Mutex<()>> =
     std::sync::LazyLock::new(|| Mutex::new(()));
 
+/// Coordinates instance launch startup (shared read lock) with portable JDK deletion
+/// (exclusive write lock) so a JDK cannot be removed while a launch is resolving or spawning it.
+pub(crate) static LAUNCH_STARTUP_LOCK: std::sync::LazyLock<tokio::sync::RwLock<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::RwLock::new(()));
+
 impl RunningInstances {
     /// Checks if an instance is running, and validates that the PID is actually still alive in the OS.
     /// If the process has already exited or crashed, it automatically purges the stale entry.
@@ -103,6 +108,36 @@ impl RunningInstances {
     /// Returns true if at least one tracked game process is still alive.
     pub async fn has_running_instances(&self) -> bool {
         !self.get_running_instances().await.is_empty()
+    }
+
+    /// Returns canonicalized executable paths for all currently alive tracked game processes.
+    pub async fn get_running_java_paths(&self) -> Vec<PathBuf> {
+        let mut map = self.0.lock().await;
+        let pids: Vec<(String, u32)> = map.iter().map(|(k, v)| (k.clone(), v.pid)).collect();
+        let mut dead = Vec::new();
+        let mut exe_paths = Vec::new();
+        if !pids.is_empty() {
+            let pid_objs: Vec<sysinfo::Pid> =
+                pids.iter().map(|(_, p)| sysinfo::Pid::from_u32(*p)).collect();
+            let mut sys = sysinfo::System::new();
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&pid_objs), true);
+            for (name, pid) in pids {
+                match sys.process(sysinfo::Pid::from_u32(pid)) {
+                    Some(proc_info) if pid > 0 => {
+                        if let Some(exe) = proc_info.exe() {
+                            exe_paths.push(exe.to_path_buf());
+                        }
+                    }
+                    _ => {
+                        dead.push(name);
+                    }
+                }
+            }
+        }
+        for name in dead {
+            map.remove(&name);
+        }
+        exe_paths
     }
 
     /// Removes the instance entry only if it still belongs to `launch_flag`.
@@ -3199,6 +3234,8 @@ pub async fn launch_instance(
     // Acquire per-instance lock shared with modpack install/update tasks
     let instance_lock = crate::core::drop_install::get_instance_lock(&version_id);
     let _instance_guard = instance_lock.lock().await;
+    // Hold shared startup lock until the spawned process PID is registered in RunningInstances.
+    let _launch_startup_guard = LAUNCH_STARTUP_LOCK.read().await;
 
     // Re-verify that no install task began while waiting for the lock
     if let Some(task_manager) = app.try_state::<crate::core::task::TaskManager>() {
@@ -4148,6 +4185,7 @@ pub async fn launch_instance(
             },
         );
     }
+    drop(_launch_startup_guard);
     drop(_instance_guard);
 
     // Apply window behavior AFTER process is successfully spawned

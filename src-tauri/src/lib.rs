@@ -591,6 +591,12 @@ pub fn run() {
             commands::log::read_log_file,
             commands::log::open_log_directory,
             commands::log::export_diagnostic_logs,
+            // Storage & Cleanup Commands
+            core::storage::scan_storage_overview,
+            core::storage::clean_storage_categories,
+            core::storage::delete_storage_item,
+            core::storage::compact_storage_databases,
+            core::storage::open_storage_path,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
