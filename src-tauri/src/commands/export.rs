@@ -117,6 +117,37 @@ pub struct CfFileMatch {
 }
 
 
+fn extract_loader_version_from_id(current_id: &str) -> Option<String> {
+    let lower = current_id.to_lowercase();
+    if lower.starts_with("fabric-loader-") {
+        let parts: Vec<&str> = current_id.split('-').collect();
+        if parts.len() >= 3 {
+            return Some(parts[2].to_string());
+        }
+    } else if lower.starts_with("forge-") || lower.starts_with("neoforge-") {
+        let parts: Vec<&str> = current_id.split('-').collect();
+        if parts.len() >= 2 {
+            // Some IDs are forge-<loader>-<mc>, some are forge-<mc>-<loader>.
+            // Disambiguate legacy Forge majors (e.g. forge-35.1.4-1.16.4) from
+            // year-based MC versions (e.g. forge-26.1-55.0.1) using classic MC position.
+            let p1_is_classic = crate::core::manager::is_classic_mc_version(parts[1]);
+            let p2_is_classic = parts
+                .get(2)
+                .is_some_and(|p| crate::core::manager::is_classic_mc_version(p));
+            if parts.len() >= 3
+                && (p1_is_classic
+                    || (!p2_is_classic
+                        && crate::core::manager::is_known_mc_version(parts[1])))
+            {
+                return Some(parts[2].to_string());
+            } else {
+                return Some(parts[1].to_string());
+            }
+        }
+    }
+    None
+}
+
 async fn get_instance_env(instance_dir: &std::path::Path, version_id: &str) -> Result<(String, String, String), String> {
     let details = crate::core::manager::get_instance_details(version_id.to_string()).await?;
     
@@ -180,23 +211,8 @@ async fn get_instance_env(instance_dir: &std::path::Path, version_id: &str) -> R
 
                 // 3. Fallback to extracting from inherited IDs
                 if loader_version == "latest" {
-                    let lower = current_id.to_lowercase();
-                    if lower.starts_with("fabric-loader-") {
-                        let parts: Vec<&str> = current_id.split('-').collect();
-                        if parts.len() >= 3 {
-                            loader_version = parts[2].to_string();
-                        }
-                    } else if lower.starts_with("forge-") || lower.starts_with("neoforge-") {
-                        let parts: Vec<&str> = current_id.split('-').collect();
-                        if parts.len() >= 2 {
-                            // Some IDs are forge-<loader>-<mc>, some are forge-<mc>-<loader>.
-                            // We can check if parts[1] looks like MC version (e.g. starts with "1.")
-                            if parts[1].starts_with("1.") && parts.len() >= 3 {
-                                loader_version = parts[2].to_string();
-                            } else {
-                                loader_version = parts[1].to_string();
-                            }
-                        }
+                    if let Some(parsed) = extract_loader_version_from_id(&current_id) {
+                        loader_version = parsed;
                     }
                 }
                 
@@ -879,8 +895,8 @@ pub async fn build_export_instance(
 
     let zip_file = std::fs::File::create(&output_path).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipWriter::new(zip_file);
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
+    let file_options = zip_file_options();
+    let dir_options = zip_dir_options();
 
     for entry in walkdir::WalkDir::new(&temp_dir) {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -893,11 +909,11 @@ pub async fn build_export_instance(
             .replace("\\", "/");
 
         if path.is_file() {
-            zip.start_file(name, options).map_err(|e| e.to_string())?;
+            zip.start_file(name, file_options).map_err(|e| e.to_string())?;
             let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
             std::io::copy(&mut f, &mut zip).map_err(|e| e.to_string())?;
         } else if !name.is_empty() {
-            zip.add_directory(name, options).map_err(|e| e.to_string())?;
+            zip.add_directory(name, dir_options).map_err(|e| e.to_string())?;
         }
     }
 
@@ -1267,6 +1283,18 @@ fn restore_export_rel_path(
     }
 }
 
+fn zip_file_options() -> zip::write::SimpleFileOptions {
+    zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .unix_permissions(0o644)
+}
+
+fn zip_dir_options() -> zip::write::SimpleFileOptions {
+    zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .unix_permissions(0o755)
+}
+
 #[cfg(test)]
 mod export_naming_tests {
     use super::*;
@@ -1330,6 +1358,70 @@ mod export_naming_tests {
         assert_eq!(
             restore_export_rel_path(&manifest, "resourcepacks/[清爽界面] ClearUI.zip", ""),
             "resourcepacks/ClearUI.zip"
+        );
+    }
+
+    #[test]
+    fn test_export_zip_options_set_explicit_unix_permissions() {
+        use std::io::{Cursor, Write};
+
+        let mut buf = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(Cursor::new(&mut buf));
+            writer
+                .add_directory("overrides/mods/", zip_dir_options())
+                .expect("add dir");
+            writer
+                .start_file("overrides/mods/example.jar", zip_file_options())
+                .expect("start file");
+            writer.write_all(b"jar-bytes").expect("write file");
+            writer.finish().expect("finish zip");
+        }
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(&buf)).expect("open zip");
+        let dir_entry = archive.by_name("overrides/mods/").expect("dir entry");
+        assert_eq!(dir_entry.unix_mode().expect("dir mode") & 0o777, 0o755);
+        drop(dir_entry);
+
+        let file_entry = archive
+            .by_name("overrides/mods/example.jar")
+            .expect("file entry");
+        assert_eq!(file_entry.unix_mode().expect("file mode") & 0o777, 0o644);
+    }
+
+    #[test]
+    fn test_extract_loader_version_from_id_handles_classic_and_year_based_mc_versions() {
+        assert_eq!(
+            extract_loader_version_from_id("forge-26.1-55.0.1").as_deref(),
+            Some("55.0.1")
+        );
+        assert_eq!(
+            extract_loader_version_from_id("forge-55.0.1-26.1").as_deref(),
+            Some("55.0.1")
+        );
+        assert_eq!(
+            extract_loader_version_from_id("neoforge-26.1-26.1.0.5").as_deref(),
+            Some("26.1.0.5")
+        );
+        assert_eq!(
+            extract_loader_version_from_id("forge-1.20.1-47.2.20").as_deref(),
+            Some("47.2.20")
+        );
+        assert_eq!(
+            extract_loader_version_from_id("fabric-loader-0.16.9-26.1.2").as_deref(),
+            Some("0.16.9")
+        );
+        assert_eq!(
+            extract_loader_version_from_id("forge-35.1.4-1.16.4").as_deref(),
+            Some("35.1.4")
+        );
+        assert_eq!(
+            extract_loader_version_from_id("forge-31.2.63-1.15.2").as_deref(),
+            Some("31.2.63")
+        );
+        assert_eq!(
+            extract_loader_version_from_id("forge-26.0.63-1.14.2").as_deref(),
+            Some("26.0.63")
         );
     }
 }

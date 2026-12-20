@@ -307,14 +307,29 @@ async fn get_xbox_live_token(ms_token: &str) -> Result<String, AppError> {
     let raw_text = response.text().await.unwrap_or_default();
 
     if !status.is_success() {
+        let sanitized_body = sanitize_ms_log_text(&raw_text);
+        if is_transient_http_status(status) {
+            tracing::warn!(
+                target: "dawnland_launcher_lib::auth",
+                "Xbox Live auth temporarily unavailable ({}): {}",
+                status,
+                sanitized_body
+            );
+            return Err(DawnlandError::TransientRemoteError(format!(
+                "Xbox Live auth temporarily unavailable ({})",
+                status
+            ))
+            .into());
+        }
         tracing::error!(
+            target: "dawnland_launcher_lib::auth",
             "Xbox Live auth failed: {} - {}",
             status,
-            crate::logger::redact::truncate_for_log(&raw_text, 512)
+            sanitized_body
         );
         return Err(DawnlandError::Unknown(format!(
             "Xbox Live auth failed: {} - {}",
-            status, raw_text
+            status, sanitized_body
         ))
         .into());
     }
@@ -381,10 +396,25 @@ async fn get_xsts_token(xbl_token: &str) -> Result<(String, String), AppError> {
     tracing::debug!("XSTS response status: {}", status);
 
     if !status.is_success() {
+        let sanitized_body = sanitize_ms_log_text(&raw_text);
+        if is_transient_http_status(status) {
+            tracing::warn!(
+                target: "dawnland_launcher_lib::auth",
+                "XSTS auth temporarily unavailable ({}): body='{}'",
+                status,
+                sanitized_body
+            );
+            return Err(DawnlandError::TransientRemoteError(format!(
+                "XSTS auth temporarily unavailable ({})",
+                status
+            ))
+            .into());
+        }
         tracing::error!(
+            target: "dawnland_launcher_lib::auth",
             "XSTS auth failed ({}): body='{}'",
             status,
-            crate::logger::redact::truncate_for_log(&raw_text, 512)
+            sanitized_body
         );
         // Try to parse the error as XErr for more details
         #[derive(Deserialize)]
@@ -412,7 +442,8 @@ async fn get_xsts_token(xbl_token: &str) -> Result<(String, String), AppError> {
             }
         }
         return Err(
-            DawnlandError::Unknown(format!("XSTS auth failed: {} - {}", status, raw_text)).into(),
+            DawnlandError::Unknown(format!("XSTS auth failed: {} - {}", status, sanitized_body))
+                .into(),
         );
     }
 
@@ -508,14 +539,29 @@ async fn get_minecraft_token(xsts_token: &str, uhs: &str) -> Result<(String, Opt
     let raw_text = response.text().await.unwrap_or_default();
 
     if !status.is_success() {
+        let sanitized_body = sanitize_ms_log_text(&raw_text);
+        if is_transient_http_status(status) {
+            tracing::warn!(
+                target: "dawnland_launcher_lib::auth",
+                "Minecraft auth temporarily unavailable ({}): {}",
+                status,
+                sanitized_body
+            );
+            return Err(DawnlandError::TransientRemoteError(format!(
+                "Minecraft auth temporarily unavailable ({})",
+                status
+            ))
+            .into());
+        }
         tracing::error!(
+            target: "dawnland_launcher_lib::auth",
             "Minecraft auth failed: {} - {}",
             status,
-            crate::logger::redact::truncate_for_log(&raw_text, 512)
+            sanitized_body
         );
         return Err(DawnlandError::Unknown(format!(
             "Minecraft auth failed: {} - {}",
-            status, raw_text
+            status, sanitized_body
         ))
         .into());
     }
@@ -597,7 +643,7 @@ pub async fn get_minecraft_profile(mc_token: &str) -> Result<(String, String, Op
             ))
             .into());
         }
-        if code_u16 == 408 || code_u16 == 429 || status.is_server_error() {
+        if is_transient_http_status(status) {
             tracing::warn!(
                 target: "dawnland_launcher_lib::auth",
                 "Minecraft profile temporarily unavailable ({})",
@@ -810,6 +856,11 @@ fn sanitize_ms_log_text(raw: &str) -> String {
     crate::logger::redact::truncate_for_log(&redacted, 256)
 }
 
+fn is_transient_http_status(status: reqwest::StatusCode) -> bool {
+    let code = status.as_u16();
+    code == 408 || code == 429 || status.is_server_error()
+}
+
 fn parse_oauth_refresh_response(
     raw_text: &str,
     fallback_refresh_token: &str,
@@ -886,10 +937,25 @@ async fn refresh_ms_oauth_pkce(refresh_token: &str) -> Result<(String, String), 
         .await
         .map_err(DawnlandError::Network)?;
 
+    let status = response.status();
     let raw_text = response
         .text()
         .await
         .map_err(|e| format!("Failed to read refresh response: {e}"))?;
+
+    if is_transient_http_status(status) {
+        tracing::warn!(
+            target: "dawnland_launcher_lib::auth",
+            "Microsoft OAuth refresh temporarily unavailable ({}): {}",
+            status,
+            sanitize_ms_log_text(&raw_text)
+        );
+        return Err(DawnlandError::TransientRemoteError(format!(
+            "Microsoft OAuth refresh temporarily unavailable ({})",
+            status
+        ))
+        .into());
+    }
 
     parse_oauth_refresh_response(&raw_text, refresh_token)
 }
@@ -917,9 +983,24 @@ async fn refresh_ms_oauth_device_code(refresh_token: &str) -> Result<(String, St
         }
     })?;
 
+    let status = response.status();
     let raw_text = response
         .text()
         .map_err(|e| format!("Failed to read device-code refresh response: {e}"))?;
+
+    if is_transient_http_status(status) {
+        tracing::warn!(
+            target: "dawnland_launcher_lib::auth",
+            "Microsoft OAuth refresh temporarily unavailable ({}): {}",
+            status,
+            sanitize_ms_log_text(&raw_text)
+        );
+        return Err(DawnlandError::TransientRemoteError(format!(
+            "Microsoft OAuth refresh temporarily unavailable ({})",
+            status
+        ))
+        .into());
+    }
 
     parse_oauth_refresh_response(&raw_text, refresh_token)
 }
@@ -934,6 +1015,11 @@ async fn exchange_microsoft_refresh_token(
             Err(e) if e.code == "MICROSOFT_REAUTH_REQUIRED" => {
                 match refresh_ms_oauth_pkce(refresh_token).await {
                     Ok((ms, rt)) => Ok((ms, rt, "pkce")),
+                    Err(fallback_err)
+                        if crate::error::is_transient_remote_error(&fallback_err) =>
+                    {
+                        Err(fallback_err)
+                    }
                     Err(_) => Err(DawnlandError::MicrosoftReauthRequired.into()),
                 }
             }
@@ -948,6 +1034,11 @@ async fn exchange_microsoft_refresh_token(
             Err(e) if e.code == "MICROSOFT_REAUTH_REQUIRED" => {
                 match refresh_ms_oauth_device_code(refresh_token).await {
                     Ok((ms, rt)) => Ok((ms, rt, "device_code")),
+                    Err(fallback_err)
+                        if crate::error::is_transient_remote_error(&fallback_err) =>
+                    {
+                        Err(fallback_err)
+                    }
                     Err(_) => Err(DawnlandError::MicrosoftReauthRequired.into()),
                 }
             }
@@ -2124,5 +2215,157 @@ mod tests {
         let stored = crate::auth::get_accounts().await.unwrap();
         assert_eq!(stored[0].access_token.as_deref(), Some("newer_mc_tok"));
         assert_eq!(stored[0].refresh_token.as_deref(), Some("newer_rt"));
+    }
+
+    #[tokio::test]
+    async fn test_refresh_microsoft_token_oauth_503_html_is_transient_and_keeps_account() {
+        let _guard = TEST_MUTEX.lock().await;
+        let mut server = Server::new_async().await;
+        {
+            let mut url = MOCK_SERVER_URL.write().unwrap();
+            *url = server.url();
+        }
+        clear_pending_rotated_refresh_token("ms-oauth-503");
+        clear_accounts().await;
+
+        let account = Account {
+            id: "ms-oauth-503".to_string(),
+            username: "OutagePlayer".to_string(),
+            account_type: AccountType::Microsoft,
+            access_token: Some("existing_mc_tok".to_string()),
+            refresh_token: Some("existing_rt".to_string()),
+            textures: None,
+            authlib_url: None,
+            authlib_server_name: None,
+            client_token: None,
+            authlib_email: None,
+            expires_at: Some(current_unix_secs() - 60),
+            ms_auth_flow: Some("pkce".to_string()),
+            authlib_profile_bound: None,
+        };
+        crate::auth::save_accounts(&[account]).await.unwrap();
+
+        let mock_oauth_503 = server
+            .mock("POST", "/oauth20_token.srf")
+            .with_status(503)
+            .with_header("content-type", "text/html")
+            .with_body("<html><body>503 Service Unavailable</body></html>")
+            .expect(1)
+            .create_async()
+            .await;
+
+        let err = refresh_microsoft_token("ms-oauth-503").await.unwrap_err();
+        assert_eq!(err.code, "TRANSIENT_REMOTE_ERROR");
+        mock_oauth_503.assert_async().await;
+
+        let stored = crate::auth::get_accounts().await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, "ms-oauth-503");
+        assert_eq!(stored[0].refresh_token.as_deref(), Some("existing_rt"));
+    }
+
+    #[tokio::test]
+    async fn test_refresh_microsoft_token_mc_auth_503_is_transient_and_keeps_account() {
+        let _guard = TEST_MUTEX.lock().await;
+        let mut server = Server::new_async().await;
+        {
+            let mut url = MOCK_SERVER_URL.write().unwrap();
+            *url = server.url();
+        }
+        clear_pending_rotated_refresh_token("ms-mc-503");
+        clear_accounts().await;
+
+        let account = Account {
+            id: "ms-mc-503".to_string(),
+            username: "McOutagePlayer".to_string(),
+            account_type: AccountType::Microsoft,
+            access_token: Some("existing_mc_tok".to_string()),
+            refresh_token: Some("existing_rt".to_string()),
+            textures: None,
+            authlib_url: None,
+            authlib_server_name: None,
+            client_token: None,
+            authlib_email: None,
+            expires_at: Some(current_unix_secs() - 60),
+            ms_auth_flow: Some("pkce".to_string()),
+            authlib_profile_bound: None,
+        };
+        crate::auth::save_accounts(&[account]).await.unwrap();
+
+        let mock_oauth = server
+            .mock("POST", "/oauth20_token.srf")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"access_token":"new_ms_tok","refresh_token":"rotated_rt"}"#)
+            .create_async()
+            .await;
+        let mock_xbl = server
+            .mock("POST", "/user/authenticate")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"Token":"xbl_tok"}"#)
+            .create_async()
+            .await;
+        let mock_xsts = server
+            .mock("POST", "/xsts/authorize")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"Token":"xsts_tok","DisplayClaims":{"xui":[{"uhs":"uhs123"}]}}"#)
+            .create_async()
+            .await;
+        let mock_mc_503 = server
+            .mock("POST", "/authentication/login_with_xbox")
+            .with_status(503)
+            .with_header("content-type", "text/html")
+            .with_body("<html>503 Service Unavailable</html>")
+            .create_async()
+            .await;
+
+        let err = refresh_microsoft_token("ms-mc-503").await.unwrap_err();
+        assert_eq!(err.code, "TRANSIENT_REMOTE_ERROR");
+
+        mock_oauth.assert_async().await;
+        mock_xbl.assert_async().await;
+        mock_xsts.assert_async().await;
+        mock_mc_503.assert_async().await;
+
+        let stored = crate::auth::get_accounts().await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, "ms-mc-503");
+        assert_eq!(stored[0].refresh_token.as_deref(), Some("rotated_rt"));
+    }
+
+    #[tokio::test]
+    async fn test_exchange_refresh_legacy_fallback_propagates_transient_503() {
+        let _guard = TEST_MUTEX.lock().await;
+        let mut server = Server::new_async().await;
+        {
+            let mut url = MOCK_SERVER_URL.write().unwrap();
+            *url = server.url();
+        }
+
+        let mock_pkce_invalid = server
+            .mock("POST", "/oauth20_token.srf")
+            .with_status(400)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"error":"invalid_grant","error_description":"wrong client"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let mock_device_503 = server
+            .mock("POST", "/api/microsoft/refresh")
+            .with_status(503)
+            .with_header("content-type", "text/html")
+            .with_body("<html>503 Bad Gateway</html>")
+            .expect(1)
+            .create_async()
+            .await;
+
+        let err = exchange_microsoft_refresh_token("legacy_rt", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "TRANSIENT_REMOTE_ERROR");
+        mock_pkce_invalid.assert_async().await;
+        mock_device_503.assert_async().await;
     }
 }
