@@ -3616,4 +3616,103 @@ mod tests {
             Some(crate::core::launcher::InstanceStatus::Installing)
         );
     }
+
+    #[tokio::test]
+    async fn test_task_spawn_guard_drop_removes_only_matching_token_when_unfinished() {
+        let task_type = TaskType::Generic {
+            name: "guard-test".to_string(),
+        };
+        let token_a = Arc::new(CancellationToken::new());
+        let token_b = Arc::new(CancellationToken::new());
+        let (done_tx_a, done_rx_a) = tokio::sync::watch::channel(false);
+        let (done_tx_b, done_rx_b) = tokio::sync::watch::channel(false);
+        let active_tasks = Arc::new(RwLock::new(HashMap::from([
+            (
+                "task-a".to_string(),
+                Arc::new(TaskWorkerHandle {
+                    cancel_token: token_a.clone(),
+                    done_rx: done_rx_a.clone(),
+                    instance_id: None,
+                    task_type: task_type.clone(),
+                    state: Arc::new(RwLock::new(TaskState::new("task-a".to_string(), task_type.clone()))),
+                }),
+            ),
+            (
+                "task-b".to_string(),
+                Arc::new(TaskWorkerHandle {
+                    cancel_token: token_b.clone(),
+                    done_rx: done_rx_b.clone(),
+                    instance_id: None,
+                    task_type: task_type.clone(),
+                    state: Arc::new(RwLock::new(TaskState::new("task-b".to_string(), task_type.clone()))),
+                }),
+            ),
+        ])));
+
+        // Dropping unfinished guard with matching token signals done and removes task-a
+        let guard_a = TaskSpawnGuard {
+            done_tx: Some(done_tx_a),
+            task_id: "task-a".to_string(),
+            active_tasks: active_tasks.clone(),
+            task_token: token_a,
+            finished: false,
+            op_permit: None,
+        };
+        drop(guard_a);
+        assert!(*done_rx_a.borrow());
+
+        // Dropping unfinished guard with stale token must NOT remove task-b
+        let stale_token = Arc::new(CancellationToken::new());
+        let guard_b_stale = TaskSpawnGuard {
+            done_tx: Some(done_tx_b),
+            task_id: "task-b".to_string(),
+            active_tasks: active_tasks.clone(),
+            task_token: stale_token,
+            finished: false,
+            op_permit: None,
+        };
+        drop(guard_b_stale);
+        assert!(*done_rx_b.borrow());
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let map = active_tasks.read().await;
+        assert!(!map.contains_key("task-a"));
+        assert!(map.contains_key("task-b"));
+        drop(map);
+
+        // Dropping finished guard signals done without removing task-b
+        let (done_tx_f, done_rx_f) = tokio::sync::watch::channel(false);
+        let guard_f = TaskSpawnGuard {
+            done_tx: Some(done_tx_f),
+            task_id: "task-b".to_string(),
+            active_tasks: active_tasks.clone(),
+            task_token: token_b,
+            finished: true,
+            op_permit: None,
+        };
+        drop(guard_f);
+        assert!(*done_rx_f.borrow());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(active_tasks.read().await.contains_key("task-b"));
+    }
+
+    #[test]
+    fn test_task_state_cancel_and_progress_skip_helpers() {
+        let mut state = TaskState::new(
+            "t1".to_string(),
+            TaskType::Generic {
+                name: "helper-test".to_string(),
+            },
+        );
+        assert!(!should_skip_progress_update_state(false, &state));
+        assert!(should_skip_progress_update_state(true, &state));
+        assert!(apply_cancel_to_state(&mut state));
+        assert_eq!(state.status, TaskStatus::Cancelling);
+        assert!(!apply_cancel_to_state(&mut state));
+        assert!(should_skip_progress_update_state(false, &state));
+        assert!(apply_force_cancel_to_state(&mut state));
+        assert_eq!(state.status, TaskStatus::Cancelled);
+        assert!(!apply_force_cancel_to_state(&mut state));
+        assert!(should_skip_progress_update_state(false, &state));
+    }
 }

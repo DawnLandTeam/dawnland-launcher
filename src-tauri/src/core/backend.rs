@@ -1452,4 +1452,124 @@ mod tests {
         mock_healthy.assert_async().await;
         handle.abort();
     }
+
+    #[test]
+    fn test_backend_error_traits_response_helpers_and_endpoint_validation() {
+        use std::error::Error;
+
+        let req_unconf = BackendRequestError::NotConfigured;
+        assert!(req_unconf.to_string().contains("not configured"));
+        assert!(req_unconf.source().is_none());
+
+        let dl_unconf = BackendDownloadError::NotConfigured;
+        assert!(dl_unconf.to_string().contains("not configured"));
+        assert!(dl_unconf.source().is_none());
+
+        let dl_status = BackendDownloadError::HttpStatus(reqwest::StatusCode::NOT_FOUND);
+        assert!(dl_status.to_string().contains("404"));
+        assert!(dl_status.source().is_none());
+
+        let dl_io = BackendDownloadError::Io(std::io::Error::other("disk full"));
+        assert!(dl_io.to_string().contains("disk full"));
+        assert!(dl_io.source().is_some());
+
+        let dl_cancel = BackendDownloadError::Cancelled;
+        assert!(dl_cancel.to_string().contains("cancelled"));
+        assert!(dl_cancel.source().is_none());
+
+        let resp = BackendResponse {
+            endpoint: "https://api.example.com".to_string(),
+            status: reqwest::StatusCode::OK,
+            body: vec![0xff, 0xfe, b'o', b'k'],
+        };
+        assert_eq!(resp.endpoint(), "https://api.example.com");
+        assert!(resp.text_lossy().contains("ok"));
+        assert!(resp.json::<serde_json::Value>().is_err());
+
+        assert!(!is_allowed_backend_endpoint("not-a-url"));
+        assert!(!is_allowed_backend_endpoint("ftp://example.com"));
+        assert!(!is_allowed_backend_endpoint("http://example.com"));
+        assert!(is_allowed_backend_endpoint("https://api.example.com"));
+        assert!(is_allowed_backend_endpoint("http://localhost:3000"));
+        assert!(is_allowed_backend_endpoint("http://127.0.0.1:8080"));
+        assert!(is_allowed_backend_endpoint("http://[::1]:8080"));
+
+        let normalized = normalize_endpoint_list(vec![
+            "".to_string(),
+            "  http://insecure.example.com  ".to_string(),
+            " https://a.example.com/ ".to_string(),
+            "https://a.example.com".to_string(),
+        ]);
+        assert_eq!(normalized, vec!["https://a.example.com".to_string()]);
+        assert_eq!(normalize_path_and_query("api/test"), "/api/test");
+        assert_eq!(normalize_path_and_query("/api/test"), "/api/test");
+    }
+
+    #[tokio::test]
+    async fn test_backend_empty_endpoints_cancel_404_and_reuse_complete_file() {
+        let empty = BackendEndpointManager::new(vec![]);
+        let req_err = empty
+            .send_request(
+                get_http_client(),
+                reqwest::Method::GET,
+                "/ping",
+                &BackendRequestOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(req_err, BackendRequestError::NotConfigured));
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dest = temp_dir.path().join("file.bin");
+        let dl_err = empty
+            .download_to_file(get_http_client(), "/file", &dest, false, |_, _| {}, || false)
+            .await
+            .unwrap_err();
+        assert!(matches!(dl_err, BackendDownloadError::NotConfigured));
+
+        let mut server = Server::new_async().await;
+        let _ping = server.mock("GET", "/ping").with_status(200).create_async().await;
+        let _nf = server.mock("GET", "/missing").with_status(404).create_async().await;
+        let _ok = server
+            .mock("GET", "/data")
+            .with_status(200)
+            .with_body("1234567890")
+            .create_async()
+            .await;
+
+        let manager = BackendEndpointManager::new(vec![server.url()]);
+        let cancelled = manager
+            .download_to_file(get_http_client(), "/data", &dest, false, |_, _| {}, || true)
+            .await
+            .unwrap_err();
+        assert!(matches!(cancelled, BackendDownloadError::Cancelled));
+
+        let not_found = manager
+            .download_to_file(get_http_client(), "/missing", &dest, false, |_, _| {}, || false)
+            .await
+            .unwrap_err();
+        assert!(matches!(not_found, BackendDownloadError::HttpStatus(reqwest::StatusCode::NOT_FOUND)));
+
+        // Pre-seed destination with matching size to cover try_reuse_complete_file
+        tokio::fs::write(&dest, b"abcdefghij").await.unwrap();
+        let seen = Arc::new(AtomicU64::new(0));
+        let seen_clone = seen.clone();
+        manager
+            .download_to_file(
+                get_http_client(),
+                "/data",
+                &dest,
+                false,
+                move |dl, total| {
+                    if dl == total {
+                        seen_clone.store(dl, Ordering::Relaxed);
+                    }
+                },
+                || false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(seen.load(Ordering::Relaxed), 10);
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), b"abcdefghij");
+    }
 }

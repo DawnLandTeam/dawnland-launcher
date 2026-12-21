@@ -1949,4 +1949,161 @@ mod tests {
         ));
         assert_eq!(other_rec.source_type, AssetSourceType::LocalImport);
     }
+
+    fn write_minimal_fabric_jar(path: &Path, mod_id: &str, name: &str) {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("fabric.mod.json", opts).unwrap();
+        let json = serde_json::json!({
+            "schemaVersion": 1,
+            "id": mod_id,
+            "version": "1.0.0",
+            "name": name
+        })
+        .to_string();
+        zip.write_all(json.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_load_manifest_work_items_mod_meta_lookup_specs_and_empty_resolvers() {
+        let tmp = tempdir().unwrap();
+        let inst_dir = tmp.path().join("versions").join("Inst1");
+        let mods_dir = inst_dir.join("mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+
+        let jar_enabled = mods_dir.join("alpha.jar");
+        let jar_disabled = mods_dir.join("beta.jar.disable");
+        write_minimal_fabric_jar(&jar_enabled, "alpha_mod", "Alpha Mod");
+        write_minimal_fabric_jar(&jar_disabled, "beta_mod", "Beta Mod");
+
+        // Missing manifest returns empty default
+        let assets_path = inst_dir.join("assets.json");
+        let empty_manifest = load_and_sanitize_manifest(&inst_dir, &assets_path).await;
+        assert!(empty_manifest.assets.is_empty());
+
+        // Seed manifest with one existing sha1 record for alpha.jar
+        let mut manifest = AssetManifest::default();
+        manifest.assets.insert(
+            "mods/alpha.jar".to_string(),
+            AssetRecord {
+                category: AssetCategory::Mod,
+                source_type: AssetSourceType::Modrinth,
+                project_id: Some("MR123".to_string()),
+                version_id: None,
+                download_url: None,
+                hash_sha1: Some("AABBCCDD".to_string()),
+                hash_sha512: Some("SHA512VAL".to_string()),
+                size: None,
+                enabled: true,
+                managed_by_modpack: false,
+                original_filename: None,
+                original_rel_path: None,
+                display_name_zh: None,
+            },
+        );
+        manifest.assets.insert(
+            "mods/beta.jar".to_string(),
+            AssetRecord {
+                category: AssetCategory::Mod,
+                source_type: AssetSourceType::CurseForge,
+                project_id: None,
+                version_id: None,
+                download_url: None,
+                hash_sha1: None,
+                hash_sha512: None,
+                size: None,
+                enabled: false,
+                managed_by_modpack: false,
+                original_filename: None,
+                original_rel_path: None,
+                display_name_zh: None,
+            },
+        );
+
+        let scanned = vec![
+            ScannedResourceFile {
+                category: AssetCategory::Mod,
+                rel_path: "mods/alpha.jar".to_string(),
+                disk_path: jar_enabled,
+                enabled: true,
+                base_filename: "alpha.jar".to_string(),
+                size: 100,
+                mtime: 1,
+            },
+            ScannedResourceFile {
+                category: AssetCategory::Mod,
+                rel_path: "mods/beta.jar.disable".to_string(),
+                disk_path: jar_disabled,
+                enabled: false,
+                base_filename: "beta.jar".to_string(),
+                size: 100,
+                mtime: 1,
+            },
+        ];
+
+        let work_items = build_resolve_work_items(scanned, &manifest).await;
+        assert_eq!(work_items.len(), 2);
+        assert_eq!(work_items[0].sha1, "aabbccdd");
+        assert_eq!(work_items[1].manifest_key, "mods/beta.jar");
+        assert!(!work_items[1].sha1.is_empty());
+
+        // First call parses jar & populates ModParser cache; second call hits cache
+        let meta_1 = extract_mod_metadata_and_author_translations(tmp.path(), &work_items, "fabric").await;
+        let meta_2 = extract_mod_metadata_and_author_translations(tmp.path(), &work_items, "fabric").await;
+        assert_eq!(meta_1.get("mods/alpha.jar").and_then(|m| m.mod_id.as_deref()), Some("alpha_mod"));
+        assert_eq!(meta_2.get("mods/alpha.jar").and_then(|m| m.mod_id.as_deref()), Some("alpha_mod"));
+
+        let mut all_hash_map = HashMap::new();
+        all_hash_map.insert(
+            work_items[1].sha1.clone(),
+            HashMappingEntry {
+                sha1: work_items[1].sha1.clone(),
+                cf_murmur2: None,
+                source: "curseforge".to_string(),
+                project_id: "99999".to_string(),
+                slug: "beta-slug".to_string(),
+                version_id: Some("v2".to_string()),
+                category: "mod".to_string(),
+                raw_name: Some("Beta Raw".to_string()),
+            },
+        );
+        let specs = build_lookup_specs(&work_items, &manifest, &all_hash_map, &meta_1);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].source.as_deref(), Some("modrinth"));
+        assert_eq!(specs[0].project_id.as_deref(), Some("MR123"));
+        assert_eq!(specs[0].mod_id.as_deref(), Some("alpha_mod"));
+        assert_eq!(specs[1].source.as_deref(), Some("curseforge"));
+        assert_eq!(specs[1].slug.as_deref(), Some("beta-slug"));
+
+        // Empty resolver calls return immediately without network access
+        let mut new_mappings = Vec::new();
+        let mut newly_resolved = HashSet::new();
+        resolve_missing_via_modrinth(vec![], &work_items, &mut new_mappings, &mut newly_resolved).await;
+        resolve_missing_via_curseforge(vec![], &work_items, &mut new_mappings, &mut newly_resolved).await;
+        assert!(new_mappings.is_empty());
+    }
+
+    #[test]
+    fn test_author_entry_from_mod_meta_variants() {
+        let mut meta = crate::core::mod_parser::ModMetadata::default();
+        assert!(author_entry_from_mod_meta(&meta).is_none());
+
+        meta.zh_name_embedded = Some("   ".to_string());
+        assert!(author_entry_from_mod_meta(&meta).is_none());
+
+        meta.mod_id = Some("create".to_string());
+        meta.name = Some("Create".to_string());
+        meta.zh_name_embedded = Some("机械动力 (Create)".to_string());
+        let entry = author_entry_from_mod_meta(&meta).expect("expected author entry");
+        assert_eq!(entry.trust_level, TRUST_AUTHOR_LANG);
+        assert_eq!(entry.source_tag, "author_lang");
+        assert_eq!(entry.mod_ids, "create");
+        assert_eq!(entry.zh_short_name, "机械动力");
+    }
 }

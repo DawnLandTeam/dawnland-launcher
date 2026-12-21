@@ -122,4 +122,65 @@ describe('useAnnouncementStore', () => {
     expect(store.error.value).toBe('Network unavailable');
     expect(store.hasUnread.value).toBe(false);
   });
+
+  it('handles non-array responses, concurrent calls, toggleCenter, and persistence errors', async () => {
+    let resolveRead: (v: unknown) => void = () => {};
+    let resolveFetch: (v: unknown) => void = () => {};
+
+    vi.mocked(invoke).mockImplementation((cmd: string) => {
+      if (cmd === 'get_read_announcements') {
+        return new Promise((resolve) => { resolveRead = resolve; });
+      }
+      if (cmd === 'fetch_launcher_announcement') {
+        return new Promise((resolve) => { resolveFetch = resolve; });
+      }
+      if (cmd === 'mark_announcements_read') {
+        return Promise.reject(new Error('disk readonly'));
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const store = useAnnouncementStore();
+    // No-op when announcements list is empty
+    store.markAllAsRead();
+    // Toggle open while empty
+    store.toggleCenter();
+    expect(store.isCenterOpen.value).toBe(true);
+
+    // Concurrent loadReadState & fetchAnnouncements reuse active promises
+    const r1 = store.loadReadState();
+    const r2 = store.loadReadState();
+    const f1 = store.fetchAnnouncements();
+    const f2 = store.fetchAnnouncements();
+
+    resolveRead('invalid-not-array');
+    resolveFetch({ announcements: [42, 'Fresh while open'] });
+    await Promise.all([r1, r2, f1, f2]);
+    await Promise.resolve();
+
+    expect(
+      vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'get_read_announcements'),
+    ).toHaveLength(1);
+    expect(
+      vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'fetch_launcher_announcement'),
+    ).toHaveLength(1);
+
+    expect(store.announcements.value).toEqual(['Fresh while open']);
+    expect(store.isNewlyReadInSession('Fresh while open')).toBe(true);
+    expect(store.hasUnread.value).toBe(false);
+
+    // Already-loaded read state short-circuits
+    expect(await store.loadReadState()).toContain('Fresh while open');
+    // Calling markAllAsRead again is a no-op when nothing new
+    store.markAllAsRead();
+    // Toggle closes center
+    store.toggleCenter();
+    expect(store.isCenterOpen.value).toBe(false);
+  });
+
+  it('falls back gracefully when loading persisted read announcements fails', async () => {
+    vi.mocked(invoke).mockRejectedValueOnce(new Error('io failed'));
+    const store = useAnnouncementStore();
+    expect(await store.loadReadState()).toEqual([]);
+  });
 });
