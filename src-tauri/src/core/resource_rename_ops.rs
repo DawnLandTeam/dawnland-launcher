@@ -842,6 +842,25 @@ fn build_lookup_specs(
         .collect()
 }
 
+fn apply_project_source_from_hash(
+    record: &mut AssetRecord,
+    pid: &str,
+    hmap: Option<&HashMappingEntry>,
+) {
+    record.project_id = Some(pid.to_string());
+    let Some(h) = hmap else {
+        return;
+    };
+    if h.source.eq_ignore_ascii_case("modrinth") {
+        record.source_type = AssetSourceType::Modrinth;
+    } else if h.source.eq_ignore_ascii_case("curseforge") {
+        record.source_type = AssetSourceType::CurseForge;
+    }
+    if record.version_id.is_none() {
+        record.version_id = h.version_id.clone();
+    }
+}
+
 fn apply_resolved_entry_to_record(
     record: &mut AssetRecord,
     w: &ResolveWorkItem,
@@ -860,19 +879,7 @@ fn apply_resolved_entry_to_record(
     }
     if record.project_id.is_none() {
         if let Some(pid) = &spec.project_id {
-            record.project_id = Some(pid.clone());
-            if let Some(h) = hmap {
-                record.source_type = if h.source.eq_ignore_ascii_case("modrinth") {
-                    AssetSourceType::Modrinth
-                } else if h.source.eq_ignore_ascii_case("curseforge") {
-                    AssetSourceType::CurseForge
-                } else {
-                    record.source_type.clone()
-                };
-                if record.version_id.is_none() {
-                    record.version_id = h.version_id.clone();
-                }
-            }
+            apply_project_source_from_hash(record, pid, hmap);
             changed = true;
         }
     }
@@ -1817,5 +1824,129 @@ mod tests {
             )
             .unwrap();
         assert_eq!(legitimate.zh_short_name, "机械动力");
+    }
+
+    #[test]
+    fn test_apply_resolved_entry_to_record_sources_and_fields() {
+        let make_work_item = |base_filename: &str, sha512: Option<&str>| ResolveWorkItem {
+            file: ScannedResourceFile {
+                category: AssetCategory::Mod,
+                rel_path: format!("mods/{}", base_filename),
+                disk_path: PathBuf::from(format!("mods/{}", base_filename)),
+                enabled: true,
+                base_filename: base_filename.to_string(),
+                size: 10,
+                mtime: 0,
+            },
+            manifest_key: format!("mods/{}", base_filename),
+            sha1: "abc123".to_string(),
+            sha512: sha512.map(str::to_string),
+            murmur2: 42,
+        };
+        let make_record = || AssetRecord {
+            category: AssetCategory::Mod,
+            source_type: AssetSourceType::LocalImport,
+            project_id: None,
+            version_id: None,
+            download_url: None,
+            hash_sha1: None,
+            hash_sha512: None,
+            size: Some(10),
+            enabled: true,
+            managed_by_modpack: false,
+            original_filename: None,
+            original_rel_path: None,
+            display_name_zh: None,
+        };
+        let spec = ResolveItemLookupSpec {
+            manifest_key: "mods/[钠] sodium-0.6.jar".to_string(),
+            category: AssetCategory::Mod,
+            source: Some("modrinth".to_string()),
+            project_id: Some("AANobbMI".to_string()),
+            slug: Some("sodium".to_string()),
+            mod_id: Some("sodium".to_string()),
+            raw_name: Some("Sodium".to_string()),
+        };
+
+        // Modrinth mapping backfills sha1, sha512, project_id, source_type, version_id, original_filename, display_name_zh
+        let mut mr_rec = make_record();
+        let mr_hash = HashMappingEntry {
+            sha1: "abc123".to_string(),
+            source: "modrinth".to_string(),
+            project_id: "AANobbMI".to_string(),
+            slug: "sodium".to_string(),
+            version_id: Some("v0.6.0".to_string()),
+            raw_name: Some("Sodium".to_string()),
+            cf_murmur2: None,
+            category: "Mod".to_string(),
+        };
+        let changed = apply_resolved_entry_to_record(
+            &mut mr_rec,
+            &make_work_item("[钠] sodium-0.6.jar", Some("sha512hex")),
+            &spec,
+            Some(&mr_hash),
+            Some("钠".to_string()),
+        );
+        assert!(changed);
+        assert_eq!(mr_rec.hash_sha1.as_deref(), Some("abc123"));
+        assert_eq!(mr_rec.hash_sha512.as_deref(), Some("sha512hex"));
+        assert_eq!(mr_rec.source_type, AssetSourceType::Modrinth);
+        assert_eq!(mr_rec.project_id.as_deref(), Some("AANobbMI"));
+        assert_eq!(mr_rec.version_id.as_deref(), Some("v0.6.0"));
+        assert_eq!(mr_rec.original_filename.as_deref(), Some("sodium-0.6.jar"));
+        assert_eq!(mr_rec.display_name_zh.as_deref(), Some("钠"));
+
+        // Second call with identical state makes no changes
+        let changed_again = apply_resolved_entry_to_record(
+            &mut mr_rec,
+            &make_work_item("[钠] sodium-0.6.jar", Some("sha512hex")),
+            &spec,
+            Some(&mr_hash),
+            Some("钠".to_string()),
+        );
+        assert!(!changed_again);
+
+        // CurseForge mapping updates source_type to CurseForge
+        let mut cf_rec = make_record();
+        let cf_hash = HashMappingEntry {
+            sha1: "abc123".to_string(),
+            source: "curseforge".to_string(),
+            project_id: "328085".to_string(),
+            slug: "create".to_string(),
+            version_id: Some("cf-v1".to_string()),
+            raw_name: Some("Create".to_string()),
+            cf_murmur2: None,
+            category: "Mod".to_string(),
+        };
+        assert!(apply_resolved_entry_to_record(
+            &mut cf_rec,
+            &make_work_item("create.jar", None),
+            &spec,
+            Some(&cf_hash),
+            None,
+        ));
+        assert_eq!(cf_rec.source_type, AssetSourceType::CurseForge);
+        assert_eq!(cf_rec.version_id.as_deref(), Some("cf-v1"));
+
+        // Unknown source preserves existing source_type
+        let mut other_rec = make_record();
+        let other_hash = HashMappingEntry {
+            sha1: "abc123".to_string(),
+            source: "custom".to_string(),
+            project_id: "p1".to_string(),
+            slug: "s1".to_string(),
+            version_id: None,
+            raw_name: None,
+            cf_murmur2: None,
+            category: "Mod".to_string(),
+        };
+        assert!(apply_resolved_entry_to_record(
+            &mut other_rec,
+            &make_work_item("mod.jar", None),
+            &spec,
+            Some(&other_hash),
+            None,
+        ));
+        assert_eq!(other_rec.source_type, AssetSourceType::LocalImport);
     }
 }

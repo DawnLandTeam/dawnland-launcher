@@ -803,36 +803,36 @@ async fn rename_dir_with_retries(src: &Path, dst: &Path) -> Result<(), String> {
     Err(last_err)
 }
 
-async fn disable_mods_for_uninstall(
-    mods_dir: &Path,
-    assets_path: &Path,
-    state: &mut UninstallModsState,
-) {
-    if let Ok(mut entries) = tokio::fs::read_dir(mods_dir).await {
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let p = entry.path();
-            let is_jar = p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("jar"));
-            if !is_jar {
-                continue;
-            }
-            let Some(file_name) = p.file_name() else {
-                continue;
-            };
-            let disabled_path = mods_dir.join(format!("{}.disable", file_name.to_string_lossy()));
-            if tokio::fs::rename(&p, &disabled_path).await.is_ok() {
-                state.disabled_renames.push((disabled_path, p));
-            }
+async fn rename_enabled_jars_to_disabled(mods_dir: &Path, state: &mut UninstallModsState) {
+    let Ok(mut entries) = tokio::fs::read_dir(mods_dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let p = entry.path();
+        let is_jar = p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("jar"));
+        if !is_jar {
+            continue;
+        }
+        let Some(file_name) = p.file_name() else {
+            continue;
+        };
+        let disabled_path = mods_dir.join(format!("{}.disable", file_name.to_string_lossy()));
+        if tokio::fs::rename(&p, &disabled_path).await.is_ok() {
+            state.disabled_renames.push((disabled_path, p));
         }
     }
+}
 
+async fn disable_mod_records_in_manifest(assets_path: &Path, state: &mut UninstallModsState) {
     let Ok(content) = tokio::fs::read_to_string(assets_path).await else {
         return;
     };
     state.original_assets_content = Some(content.clone());
-    let Ok(mut manifest) = serde_json::from_str::<crate::models::instance::AssetManifest>(&content) else {
+    let Ok(mut manifest) = serde_json::from_str::<crate::models::instance::AssetManifest>(&content)
+    else {
         return;
     };
     for (key, record) in manifest.assets.iter_mut() {
@@ -843,9 +843,19 @@ async fn disable_mods_for_uninstall(
     }
     if !state.previously_enabled_asset_keys.is_empty() {
         if let Ok(serialized) = serde_json::to_string_pretty(&manifest) {
-            let _ = crate::core::fs_utils::write_file_atomic(assets_path, serialized.as_bytes()).await;
+            let _ =
+                crate::core::fs_utils::write_file_atomic(assets_path, serialized.as_bytes()).await;
         }
     }
+}
+
+async fn disable_mods_for_uninstall(
+    mods_dir: &Path,
+    assets_path: &Path,
+    state: &mut UninstallModsState,
+) {
+    rename_enabled_jars_to_disabled(mods_dir, state).await;
+    disable_mod_records_in_manifest(assets_path, state).await;
 }
 
 async fn delete_mods_for_uninstall(
@@ -913,10 +923,9 @@ async fn apply_mods_handling_for_uninstall(
     }
 }
 
-async fn rollback_uninstall_mods(instance_dir: &Path, state: &UninstallModsState) {
+async fn restore_mod_files_from_rollback(instance_dir: &Path, state: &UninstallModsState) {
     let mods_dir = instance_dir.join("mods");
     let mods_trash = instance_dir.join(".mods_trash_tmp");
-    let assets_path = instance_dir.join("assets.json");
     if state.moved_to_trash && mods_trash.exists() {
         let _ = tokio::fs::rename(&mods_trash, &mods_dir).await;
     }
@@ -930,22 +939,36 @@ async fn rollback_uninstall_mods(instance_dir: &Path, state: &UninstallModsState
             let _ = tokio::fs::rename(disabled_path, orig_path).await;
         }
     }
+}
+
+async fn restore_assets_manifest_from_rollback(assets_path: &Path, state: &UninstallModsState) {
     if let Some(ref orig_content) = state.original_assets_content {
-        let _ = crate::core::fs_utils::write_file_atomic(&assets_path, orig_content.as_bytes()).await;
-    } else if !state.previously_enabled_asset_keys.is_empty() && assets_path.exists() {
-        if let Ok(content) = tokio::fs::read_to_string(&assets_path).await {
-            if let Ok(mut manifest) = serde_json::from_str::<crate::models::instance::AssetManifest>(&content) {
-                for key in &state.previously_enabled_asset_keys {
-                    if let Some(record) = manifest.assets.get_mut(key) {
-                        record.enabled = true;
-                    }
-                }
-                if let Ok(serialized) = serde_json::to_string_pretty(&manifest) {
-                    let _ = crate::core::fs_utils::write_file_atomic(&assets_path, serialized.as_bytes()).await;
-                }
-            }
+        let _ = crate::core::fs_utils::write_file_atomic(assets_path, orig_content.as_bytes()).await;
+        return;
+    }
+    if state.previously_enabled_asset_keys.is_empty() || !assets_path.exists() {
+        return;
+    }
+    let Ok(content) = tokio::fs::read_to_string(assets_path).await else {
+        return;
+    };
+    let Ok(mut manifest) = serde_json::from_str::<crate::models::instance::AssetManifest>(&content)
+    else {
+        return;
+    };
+    for key in &state.previously_enabled_asset_keys {
+        if let Some(record) = manifest.assets.get_mut(key) {
+            record.enabled = true;
         }
     }
+    if let Ok(serialized) = serde_json::to_string_pretty(&manifest) {
+        let _ = crate::core::fs_utils::write_file_atomic(assets_path, serialized.as_bytes()).await;
+    }
+}
+
+async fn rollback_uninstall_mods(instance_dir: &Path, state: &UninstallModsState) {
+    restore_mod_files_from_rollback(instance_dir, state).await;
+    restore_assets_manifest_from_rollback(&instance_dir.join("assets.json"), state).await;
 }
 
 async fn rollback_uninstall_profile(
@@ -997,6 +1020,42 @@ async fn restore_vanilla_profile_json(
     Ok(parsed)
 }
 
+async fn validate_uninstall_preconditions(
+    ctx: &TaskContext,
+    instance_dir: &Path,
+    instance_id: &str,
+) -> Result<(), TaskError> {
+    if !instance_dir.exists() {
+        return Err(TaskError::ExecutionError(format!(
+            "Instance '{}' does not exist",
+            instance_id
+        )));
+    }
+    if let Some(running_state) = ctx
+        .app_handle
+        .try_state::<crate::core::launcher::RunningInstances>()
+    {
+        if running_state.is_instance_running(instance_id).await {
+            return Err(TaskError::ExecutionError("GAME_IS_RUNNING".to_string()));
+        }
+    }
+    Ok(())
+}
+
+async fn backup_profile_for_uninstall(
+    json_path: &Path,
+    json_bak: &Path,
+    config_path: &Path,
+    config_bak: &Path,
+) {
+    if json_path.exists() {
+        let _ = crate::core::fs_utils::copy_file_atomic(json_path, json_bak).await;
+    }
+    if config_path.exists() {
+        let _ = crate::core::fs_utils::copy_file_atomic(config_path, config_bak).await;
+    }
+}
+
 #[async_trait::async_trait]
 impl ExecutableTask for UninstallInstanceLoaderTask {
     async fn execute(&self, ctx: TaskContext) -> Result<(), TaskError> {
@@ -1005,14 +1064,7 @@ impl ExecutableTask for UninstallInstanceLoaderTask {
 
         let base_dir = crate::core::mojang::get_minecraft_base();
         let instance_dir = base_dir.join("versions").join(instance_id);
-        if !instance_dir.exists() {
-            return Err(TaskError::ExecutionError(format!("Instance '{}' does not exist", instance_id)));
-        }
-        if let Some(running_state) = ctx.app_handle.try_state::<crate::core::launcher::RunningInstances>() {
-            if running_state.is_instance_running(instance_id).await {
-                return Err(TaskError::ExecutionError("GAME_IS_RUNNING".to_string()));
-            }
-        }
+        validate_uninstall_preconditions(&ctx, &instance_dir, instance_id).await?;
 
         let json_path = instance_dir.join(format!("{}.json", instance_id));
         let config_path = instance_dir.join("dlml.json");
@@ -1022,12 +1074,7 @@ impl ExecutableTask for UninstallInstanceLoaderTask {
 
         let json_bak = instance_dir.join(format!("{}.json.bak", instance_id));
         let config_bak = instance_dir.join("dlml.json.bak");
-        if json_path.exists() {
-            let _ = crate::core::fs_utils::copy_file_atomic(&json_path, &json_bak).await;
-        }
-        if config_path.exists() {
-            let _ = crate::core::fs_utils::copy_file_atomic(&config_path, &config_bak).await;
-        }
+        backup_profile_for_uninstall(&json_path, &json_bak, &config_path, &config_bak).await;
 
         if let Err(e) = crate::core::launcher::InstanceConfig::ensure_updating(&instance_dir).await {
             let _ = tokio::fs::remove_file(&json_bak).await;

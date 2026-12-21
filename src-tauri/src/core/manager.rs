@@ -569,6 +569,84 @@ async fn handle_stale_busy_instance(
     (status, false)
 }
 
+fn build_modpack_icon_backfill_candidate(
+    id: &str,
+    path: &std::path::Path,
+    meta: &InstanceMetaFields,
+    needs_backfill: bool,
+) -> Option<crate::core::instance_icon::IconBackfillCandidate> {
+    if !needs_backfill {
+        return None;
+    }
+    let (Some(mp_type), Some(pid)) = (&meta.modpack_type, &meta.modpack_project_id) else {
+        return None;
+    };
+    if pid.trim().is_empty() {
+        return None;
+    }
+    Some(crate::core::instance_icon::IconBackfillCandidate {
+        instance_id: id.to_string(),
+        instance_dir: path.to_path_buf(),
+        modpack_type: mp_type.clone(),
+        project_id: pid.clone(),
+    })
+}
+
+async fn resolve_instance_meta_for_scan(
+    versions_dir: &std::path::Path,
+    path: &std::path::Path,
+    id: &str,
+    json_path: &std::path::Path,
+    config_opt: Option<&crate::core::launcher::InstanceConfig>,
+    needs_backfill: bool,
+) -> (
+    InstanceMetaFields,
+    Option<crate::core::instance_icon::IconBackfillCandidate>,
+) {
+    let content = match tokio::fs::read_to_string(json_path).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("Failed to read version JSON for {}: {}", id, e);
+            let mut meta = InstanceMetaFields {
+                mc_version: extract_mc_version_from_id(id).unwrap_or_default(),
+                loader_type: "Vanilla".to_string(),
+                loader_version: None,
+                modpack_version: None,
+                modpack_type: None,
+                modpack_project_id: None,
+            };
+            if let Some(config) = config_opt {
+                apply_config_overrides_to_meta(config, &mut meta);
+            }
+            return (meta, None);
+        }
+    };
+
+    let parsed_json_opt: Option<serde_json::Value> = serde_json::from_str(&content).ok();
+    let (mc_version, loader_type, modpack_version, modpack_type, modpack_project_id) =
+        parse_version_json(&content, id);
+    let mut meta = InstanceMetaFields {
+        mc_version,
+        loader_type,
+        loader_version: None,
+        modpack_version,
+        modpack_type,
+        modpack_project_id,
+    };
+    if let Some(config) = config_opt {
+        apply_config_overrides_to_meta(config, &mut meta);
+    }
+    if meta.loader_version.is_none() && meta.loader_type != "Vanilla" {
+        if let Some(ref json) = parsed_json_opt {
+            meta.loader_version =
+                crate::core::mod_loader::extract_loader_version_from_json(json, id);
+        }
+    }
+    meta.mc_version = resolve_mc_version_chain(versions_dir, &meta.mc_version).await;
+    let backfill = build_modpack_icon_backfill_candidate(id, path, &meta, needs_backfill);
+    (meta, backfill)
+}
+
 async fn scan_single_instance_dir(
     versions_dir: &std::path::Path,
     path: &std::path::Path,
@@ -633,63 +711,16 @@ async fn scan_single_instance_dir(
         return None;
     }
 
-    let (meta, backfill) = match tokio::fs::read_to_string(&json_path).await {
-        Ok(content) => {
-            let parsed_json_opt: Option<serde_json::Value> = serde_json::from_str(&content).ok();
-            let (mc_version, loader_type, modpack_version, modpack_type, modpack_project_id) =
-                parse_version_json(&content, &id);
-            let mut meta = InstanceMetaFields {
-                mc_version,
-                loader_type,
-                loader_version: None,
-                modpack_version,
-                modpack_type,
-                modpack_project_id,
-            };
-            if let Some(ref config) = config_opt {
-                apply_config_overrides_to_meta(config, &mut meta);
-            }
-            if meta.loader_version.is_none() && meta.loader_type != "Vanilla" {
-                if let Some(ref json) = parsed_json_opt {
-                    meta.loader_version =
-                        crate::core::mod_loader::extract_loader_version_from_json(json, &id);
-                }
-            }
-            meta.mc_version = resolve_mc_version_chain(versions_dir, &meta.mc_version).await;
-
-            let backfill = if icon_path.is_none() && !status.is_busy() {
-                match (&meta.modpack_type, &meta.modpack_project_id) {
-                    (Some(mp_type), Some(pid)) if !pid.trim().is_empty() => {
-                        Some(crate::core::instance_icon::IconBackfillCandidate {
-                            instance_id: id.clone(),
-                            instance_dir: path.to_path_buf(),
-                            modpack_type: mp_type.clone(),
-                            project_id: pid.clone(),
-                        })
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            (meta, backfill)
-        }
-        Err(e) => {
-            tracing::warn!("Failed to read version JSON for {}: {}", id, e);
-            let mut meta = InstanceMetaFields {
-                mc_version: extract_mc_version_from_id(&id).unwrap_or_default(),
-                loader_type: "Vanilla".to_string(),
-                loader_version: None,
-                modpack_version: None,
-                modpack_type: None,
-                modpack_project_id: None,
-            };
-            if let Some(ref config) = config_opt {
-                apply_config_overrides_to_meta(config, &mut meta);
-            }
-            (meta, None)
-        }
-    };
+    let needs_backfill = icon_path.is_none() && !status.is_busy();
+    let (meta, backfill) = resolve_instance_meta_for_scan(
+        versions_dir,
+        path,
+        &id,
+        &json_path,
+        config_opt.as_ref(),
+        needs_backfill,
+    )
+    .await;
 
     let item = InstanceItem {
         id: id.clone(),
@@ -3366,6 +3397,75 @@ async fn load_mod_manifest_records(
     manifest_records
 }
 
+type ModParseJob = (usize, std::path::PathBuf, String, bool);
+type ModParseOutcome = (usize, String, Option<crate::core::mod_parser::ModMetadata>);
+
+async fn run_parallel_mod_parse_jobs(
+    scanned: &[ScannedModEntry],
+    parse_jobs: Vec<ModParseJob>,
+    parser: &crate::core::mod_parser::ModParser,
+    loader_type: &str,
+) -> Vec<ModParseOutcome> {
+    use futures_util::StreamExt;
+    futures_util::stream::iter(parse_jobs.into_iter().map(
+        |(idx, path_clone, key_clone, had_cached_details)| {
+            let parser_clone = parser.clone();
+            let loader_clone = loader_type.to_string();
+            async move {
+                let parsed_opt = tokio::task::spawn_blocking(move || {
+                    let parsed = parser_clone.try_parse_mod(
+                        &path_clone,
+                        &key_clone,
+                        Some(loader_clone.as_str()),
+                    )?;
+                    if had_cached_details && parsed.is_empty() {
+                        return None;
+                    }
+                    Some(parsed)
+                })
+                .await
+                .ok()
+                .flatten();
+                (idx, parsed_opt)
+            }
+        },
+    ))
+    .buffer_unordered(4)
+    .map(|(idx, parsed_opt)| (idx, scanned[idx].cache_key.clone(), parsed_opt))
+    .collect()
+    .await
+}
+
+async fn merge_parsed_mod_results(
+    parsed_results: Vec<ModParseOutcome>,
+    parser: &crate::core::mod_parser::ModParser,
+    cache_entries: &mut std::collections::HashMap<String, crate::core::mod_parser::ModMetadata>,
+    resolved_metas: &mut [Option<crate::core::mod_parser::ModMetadata>],
+    resolved_icons: &mut [Option<String>],
+) {
+    let mut newly_parsed_for_cache = Vec::new();
+    for (idx, key, parsed_opt) in parsed_results {
+        let final_meta = match parsed_opt {
+            Some(parsed) => {
+                newly_parsed_for_cache.push((key.clone(), parsed.clone()));
+                cache_entries.insert(key.clone(), parsed.clone());
+                parsed
+            }
+            None => cache_entries.get(&key).cloned().unwrap_or_default(),
+        };
+        resolved_icons[idx] = get_mod_icon_url(&final_meta, parser, &key).await;
+        resolved_metas[idx] = Some(final_meta);
+    }
+
+    if !newly_parsed_for_cache.is_empty() {
+        let parser_for_save = parser.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            parser_for_save.set_cache_entries_batch(&newly_parsed_for_cache);
+        })
+        .await;
+    }
+}
+
 async fn resolve_mod_entries_metadata(
     scanned: &[ScannedModEntry],
     parser: &crate::core::mod_parser::ModParser,
@@ -3415,57 +3515,16 @@ async fn resolve_mod_entries_metadata(
     }
 
     if !parse_jobs.is_empty() {
-        use futures_util::StreamExt;
-        let parsed_results: Vec<(usize, String, Option<crate::core::mod_parser::ModMetadata>)> =
-            futures_util::stream::iter(parse_jobs.into_iter().map(
-                |(idx, path_clone, key_clone, had_cached_details)| {
-                    let parser_clone = parser.clone();
-                    let loader_clone = loader_type.to_string();
-                    async move {
-                        let parsed_opt = tokio::task::spawn_blocking(move || {
-                            let parsed = parser_clone.try_parse_mod(
-                                &path_clone,
-                                &key_clone,
-                                Some(loader_clone.as_str()),
-                            )?;
-                            if had_cached_details && parsed.is_empty() {
-                                return None;
-                            }
-                            Some(parsed)
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                        (idx, parsed_opt)
-                    }
-                },
-            ))
-            .buffer_unordered(4)
-            .map(|(idx, parsed_opt)| (idx, scanned[idx].cache_key.clone(), parsed_opt))
-            .collect()
-            .await;
-
-        let mut newly_parsed_for_cache = Vec::new();
-        for (idx, key, parsed_opt) in parsed_results {
-            let final_meta = match parsed_opt {
-                Some(parsed) => {
-                    newly_parsed_for_cache.push((key.clone(), parsed.clone()));
-                    cache_entries.insert(key.clone(), parsed.clone());
-                    parsed
-                }
-                None => cache_entries.get(&key).cloned().unwrap_or_default(),
-            };
-            resolved_icons[idx] = get_mod_icon_url(&final_meta, parser, &key).await;
-            resolved_metas[idx] = Some(final_meta);
-        }
-
-        if !newly_parsed_for_cache.is_empty() {
-            let parser_for_save = parser.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                parser_for_save.set_cache_entries_batch(&newly_parsed_for_cache);
-            })
-            .await;
-        }
+        let parsed_results =
+            run_parallel_mod_parse_jobs(scanned, parse_jobs, parser, loader_type).await;
+        merge_parsed_mod_results(
+            parsed_results,
+            parser,
+            &mut cache_entries,
+            &mut resolved_metas,
+            &mut resolved_icons,
+        )
+        .await;
     }
 
     (resolved_metas, resolved_icons)
