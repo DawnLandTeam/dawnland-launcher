@@ -128,40 +128,43 @@ const resolutionLabel = computed(() => {
 <template>
   <div
     ref="cardRef"
-    data-testid="screenshot-card"
-    tabindex="0"
-    class="group relative flex flex-col overflow-hidden rounded-xl border bg-white/80 dark:bg-zinc-900/80 backdrop-blur-sm shadow-sm transition-all duration-200 hover:shadow-md cursor-pointer select-none"
+    class="group relative flex flex-col overflow-hidden rounded-xl border bg-white/80 dark:bg-zinc-900/80 backdrop-blur-sm shadow-sm transition-all duration-200 hover:shadow-md select-none"
     :class="[
       selected
         ? 'border-emerald-500 ring-2 ring-emerald-500/40'
         : 'border-neutral-200/70 dark:border-zinc-800/80 hover:border-emerald-500/50',
     ]"
-    @click="handleCardClick"
-    @keydown.enter.self="handleCardClick"
-    @keydown.space.self.prevent="handleCardClick"
   >
     <!-- Thumbnail Preview Area -->
     <div class="relative aspect-video w-full overflow-hidden bg-neutral-200/70 dark:bg-zinc-800/80">
-      <img
-        v-if="resolvedSrc"
-        :src="resolvedSrc"
-        :alt="item.filename"
-        loading="lazy"
-        draggable="false"
-        class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-        @error="handleImageError"
-      />
-      <div
-        v-else
-        class="flex h-full w-full items-center justify-center text-xs text-muted-foreground"
+      <button
+        type="button"
+        data-testid="screenshot-card"
+        :aria-label="item.filename"
+        class="block h-full w-full text-left cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-500"
+        @click="handleCardClick"
       >
-        {{ t('screenshots.imageUnavailable') }}
-      </div>
+        <img
+          v-if="resolvedSrc"
+          :src="resolvedSrc"
+          :alt="item.filename"
+          loading="lazy"
+          draggable="false"
+          class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+          @error="handleImageError"
+        />
+        <span
+          v-else
+          class="flex h-full w-full items-center justify-center text-xs text-muted-foreground"
+        >
+          {{ t('screenshots.imageUnavailable') }}
+        </span>
 
-      <!-- Subtle gradient scrim for legible overlay controls -->
-      <div
-        class="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/55 via-transparent to-black/30 opacity-0 transition-opacity duration-200 group-hover:opacity-100"
-      />
+        <!-- Subtle gradient scrim for legible overlay controls -->
+        <span
+          class="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/55 via-transparent to-black/30 opacity-0 transition-opacity duration-200 group-hover:opacity-100"
+        />
+      </button>
 
       <!-- Top-left selection checkbox -->
       <button

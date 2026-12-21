@@ -881,6 +881,79 @@ impl TaskManager {
         }
     }
 
+    async fn execute_spawned_worker<T: ExecutableTask + 'static>(
+        &self,
+        id: String,
+        executable: T,
+        ctx: TaskContext,
+        state_arc: Arc<RwLock<TaskState>>,
+        task_token: Arc<CancellationToken>,
+        mut spawn_guard: TaskSpawnGuard,
+    ) {
+        let start_cancelled = {
+            let mut state = state_arc.write().await;
+            if task_token.is_cancelled() || state.status != TaskStatus::Pending {
+                true
+            } else {
+                let _ = state.transition_to(TaskStatus::Running);
+                self.emit_state(&state).await;
+                false
+            }
+        };
+
+        let res = run_task_catching_panic(executable, ctx, &id, start_cancelled).await;
+        match res {
+            Ok(()) => {
+                self.handle_worker_ok(&id, &state_arc, &task_token).await;
+                spawn_guard.mark_done();
+            }
+            Err(e) => {
+                let is_replaced_by_retry = self
+                    .active_tasks
+                    .read()
+                    .await
+                    .get(&id)
+                    .is_some_and(|h| {
+                        !Arc::ptr_eq(&h.cancel_token, &task_token)
+                            && !h.cancel_token.is_cancelled()
+                    });
+                if is_replaced_by_retry {
+                    spawn_guard.finished = true;
+                    return;
+                }
+                if task_token.is_cancelled() {
+                    self.handle_worker_cancelled(&id, &state_arc, &task_token)
+                        .await;
+                    spawn_guard.mark_done();
+                } else {
+                    self.handle_worker_failure(&id, &state_arc, e, &mut spawn_guard)
+                        .await;
+                }
+            }
+        }
+
+        spawn_guard.mark_done();
+        spawn_guard.finished = true;
+        let mut active = self.active_tasks.write().await;
+        if active
+            .get(&id)
+            .is_some_and(|h| Arc::ptr_eq(&h.cancel_token, &task_token))
+        {
+            active.remove(&id);
+        }
+        drop(active);
+        drop(spawn_guard.op_permit.take());
+
+        let is_instance_mutating = {
+            let state = state_arc.read().await;
+            state.task_type.is_core_installation() || state.task_type.is_update()
+        };
+        if is_instance_mutating {
+            let _ = self.app_handle.emit("instances-changed", ());
+        }
+        crate::core::cache::on_active_task_finished(self.app_handle.clone());
+    }
+
     pub async fn spawn_task_with_id<T: ExecutableTask + 'static>(
         &self,
         id: String,
@@ -935,84 +1008,22 @@ impl TaskManager {
             sub_task_key: None,
             last_emit_time: Arc::new(RwLock::new(tokio::time::Instant::now())),
         };
+        let spawn_guard = TaskSpawnGuard {
+            done_tx: Some(done_tx),
+            task_id: id_clone.clone(),
+            active_tasks: manager.active_tasks.clone(),
+            task_token: task_token.clone(),
+            finished: false,
+            op_permit: Some(op_permit),
+        };
 
         use tracing::Instrument;
         let span = tracing::info_span!("task", task_id = %id_clone);
         tokio::spawn(
             async move {
-                let mut spawn_guard = TaskSpawnGuard {
-                    done_tx: Some(done_tx),
-                    task_id: id_clone.clone(),
-                    active_tasks: manager.active_tasks.clone(),
-                    task_token: task_token.clone(),
-                    finished: false,
-                    op_permit: Some(op_permit),
-                };
-
-                let start_cancelled = {
-                    let mut state = state_arc.write().await;
-                    if task_token.is_cancelled() || state.status != TaskStatus::Pending {
-                        true
-                    } else {
-                        let _ = state.transition_to(TaskStatus::Running);
-                        manager.emit_state(&state).await;
-                        false
-                    }
-                };
-
-                let res = run_task_catching_panic(executable, ctx, &id_clone, start_cancelled).await;
-                match res {
-                    Ok(()) => {
-                        manager.handle_worker_ok(&id_clone, &state_arc, &task_token).await;
-                        spawn_guard.mark_done();
-                    }
-                    Err(e) => {
-                        let is_replaced_by_retry = manager
-                            .active_tasks
-                            .read()
-                            .await
-                            .get(&id_clone)
-                            .is_some_and(|h| {
-                                !Arc::ptr_eq(&h.cancel_token, &task_token)
-                                    && !h.cancel_token.is_cancelled()
-                            });
-                        if is_replaced_by_retry {
-                            spawn_guard.finished = true;
-                            return;
-                        }
-                        if task_token.is_cancelled() {
-                            manager
-                                .handle_worker_cancelled(&id_clone, &state_arc, &task_token)
-                                .await;
-                            spawn_guard.mark_done();
-                        } else {
-                            manager
-                                .handle_worker_failure(&id_clone, &state_arc, e, &mut spawn_guard)
-                                .await;
-                        }
-                    }
-                }
-
-                spawn_guard.mark_done();
-                spawn_guard.finished = true;
-                let mut active = manager.active_tasks.write().await;
-                if active
-                    .get(&id_clone)
-                    .is_some_and(|h| Arc::ptr_eq(&h.cancel_token, &task_token))
-                {
-                    active.remove(&id_clone);
-                }
-                drop(active);
-                drop(spawn_guard.op_permit.take());
-
-                let is_instance_mutating = {
-                    let state = state_arc.read().await;
-                    state.task_type.is_core_installation() || state.task_type.is_update()
-                };
-                if is_instance_mutating {
-                    let _ = manager.app_handle.emit("instances-changed", ());
-                }
-                crate::core::cache::on_active_task_finished(manager.app_handle.clone());
+                manager
+                    .execute_spawned_worker(id_clone, executable, ctx, state_arc, task_token, spawn_guard)
+                    .await;
             }
             .instrument(span),
         );

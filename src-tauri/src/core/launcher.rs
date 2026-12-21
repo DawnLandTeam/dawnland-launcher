@@ -3852,6 +3852,87 @@ async fn verify_authlib_injector_sha256(
     }
 }
 
+fn inject_authlib_javaagent(
+    base_dir: &std::path::Path,
+    account: &crate::auth::Account,
+    jvm_args: &mut Vec<String>,
+) {
+    if account.account_type != crate::auth::AccountType::Authlib {
+        return;
+    }
+    let injector_path = base_dir.join("authlib-injector.jar");
+    if !injector_path.exists() {
+        tracing::warn!(
+            "Authlib injector not found at {:?}, game may fail to connect to custom skin server.",
+            injector_path
+        );
+        return;
+    }
+    if let Some(authlib_url) = &account.authlib_url {
+        jvm_args.insert(
+            0,
+            format!(
+                "-javaagent:{}={}",
+                injector_path.to_string_lossy(),
+                authlib_url
+            ),
+        );
+        tracing::info!("Injected authlib-injector for URL: {}", authlib_url);
+    }
+}
+
+fn filter_unsupported_jvm_args(jvm_args: &mut Vec<String>, java_major_version: u32) {
+    if java_major_version >= 23 {
+        return;
+    }
+    let original_count = jvm_args.len();
+    jvm_args.retain(|arg| {
+        if arg.starts_with("--sun-misc-unsafe-memory-access") {
+            tracing::warn!(
+                "Filtering unsupported JVM arg for Java {}: {}",
+                java_major_version,
+                arg
+            );
+            return false;
+        }
+        true
+    });
+    if jvm_args.len() < original_count {
+        tracing::info!(
+            "Filtered {} JVM args not supported by Java {}",
+            original_count - jvm_args.len(),
+            java_major_version
+        );
+    }
+}
+
+fn resolve_tuned_jvm_args(
+    instance_config: &InstanceConfig,
+    global_tuner_enabled: bool,
+    max_mem: u32,
+    java_major_version: u32,
+    is_openj9: bool,
+) -> Vec<String> {
+    if !instance_config.jvm_tuner_mode.resolves_to(global_tuner_enabled) {
+        return Vec::new();
+    }
+    let tuning_input = crate::core::jvm_tuner::TuningInput {
+        max_memory_mb: max_mem,
+        java_major: java_major_version,
+        is_openj9,
+        cpu_cores: std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(4),
+    };
+    let result = crate::core::jvm_tuner::generate_tuned_args(&tuning_input);
+    tracing::debug!(
+        "JVM tuner active: profile={:?}, generated {} flags",
+        result.profile,
+        result.args.len()
+    );
+    result.args
+}
+
 async fn build_final_jvm_args(
     base_dir: &std::path::Path,
     instance_config: &InstanceConfig,
@@ -3861,49 +3942,8 @@ async fn build_final_jvm_args(
     is_openj9: bool,
 ) -> Result<(Vec<String>, u32, u32), AppError> {
     let mut jvm_args = parse_jvm_arguments(version_meta, launch_config)?;
-    if launch_config.account.account_type == crate::auth::AccountType::Authlib {
-        let injector_path = base_dir.join("authlib-injector.jar");
-        if injector_path.exists() {
-            if let Some(authlib_url) = &launch_config.account.authlib_url {
-                jvm_args.insert(
-                    0,
-                    format!(
-                        "-javaagent:{}={}",
-                        injector_path.to_string_lossy(),
-                        authlib_url
-                    ),
-                );
-                tracing::info!("Injected authlib-injector for URL: {}", authlib_url);
-            }
-        } else {
-            tracing::warn!(
-                "Authlib injector not found at {:?}, game may fail to connect to custom skin server.",
-                injector_path
-            );
-        }
-    }
-
-    if java_major_version < 23 {
-        let original_count = jvm_args.len();
-        jvm_args.retain(|arg| {
-            if arg.starts_with("--sun-misc-unsafe-memory-access") {
-                tracing::warn!(
-                    "Filtering unsupported JVM arg for Java {}: {}",
-                    java_major_version,
-                    arg
-                );
-                return false;
-            }
-            true
-        });
-        if jvm_args.len() < original_count {
-            tracing::info!(
-                "Filtered {} JVM args not supported by Java {}",
-                original_count - jvm_args.len(),
-                java_major_version
-            );
-        }
-    }
+    inject_authlib_javaagent(base_dir, &launch_config.account, &mut jvm_args);
+    filter_unsupported_jvm_args(&mut jvm_args, java_major_version);
 
     let launcher_settings = crate::core::settings::get_launcher_settings().await;
     let configured_max_mem = instance_config
@@ -3926,29 +3966,13 @@ async fn build_final_jvm_args(
         get_recommended_max_memory()
     );
 
-    let tuner_enabled = instance_config
-        .jvm_tuner_mode
-        .resolves_to(launcher_settings.enable_jvm_tuner);
-    let tuned_args = if tuner_enabled {
-        let tuning_input = crate::core::jvm_tuner::TuningInput {
-            max_memory_mb: max_mem,
-            java_major: java_major_version,
-            is_openj9,
-            cpu_cores: std::thread::available_parallelism()
-                .map(|n| n.get() as u32)
-                .unwrap_or(4),
-        };
-        let result = crate::core::jvm_tuner::generate_tuned_args(&tuning_input);
-        tracing::debug!(
-            "JVM tuner active: profile={:?}, generated {} flags",
-            result.profile,
-            result.args.len()
-        );
-        result.args
-    } else {
-        Vec::new()
-    };
-
+    let tuned_args = resolve_tuned_jvm_args(
+        instance_config,
+        launcher_settings.enable_jvm_tuner,
+        max_mem,
+        java_major_version,
+        is_openj9,
+    );
     let merged = crate::core::jvm_tuner::merge_args(jvm_args, &tuned_args, user_extra_args);
     Ok((merged, min_mem, max_mem))
 }
@@ -3962,14 +3986,10 @@ struct GameLogPayload {
     line: String,
 }
 
-fn spawn_game_log_forwarders(
-    app: &AppHandle,
-    version_id: &str,
-    stdout: tokio::process::ChildStdout,
-    stderr: tokio::process::ChildStderr,
+fn spawn_game_log_batch_emitter(
+    app: AppHandle,
+    mut gl_rx: tokio::sync::mpsc::Receiver<GameLogPayload>,
 ) {
-    let (gl_tx, mut gl_rx) = tokio::sync::mpsc::channel::<GameLogPayload>(1024);
-    let app_for_logs = app.clone();
     tokio::spawn(async move {
         let mut batch = Vec::with_capacity(64);
         while let Some(item) = gl_rx.recv().await {
@@ -3982,9 +4002,9 @@ fn spawn_game_log_forwarders(
             }
             let hit_cap = batch.len() >= 100;
             if batch.len() == 1 {
-                let _ = app_for_logs.emit("game-log", &batch[0]);
+                let _ = app.emit("game-log", &batch[0]);
             } else {
-                let _ = app_for_logs.emit("game-logs-batch", &batch);
+                let _ = app.emit("game-logs-batch", &batch);
             }
             batch.clear();
             if !hit_cap {
@@ -3992,34 +4012,21 @@ fn spawn_game_log_forwarders(
             }
         }
     });
+}
 
-    let gl_tx_stdout = gl_tx.clone();
-    let version_id_out = version_id.to_string();
+fn spawn_game_stream_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+    reader: R,
+    gl_tx: tokio::sync::mpsc::Sender<GameLogPayload>,
+    version_id: String,
+    stream_type: &'static str,
+) {
     tokio::spawn(async move {
-        let mut reader = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
-            if gl_tx_stdout
-                .send(GameLogPayload {
-                    version_id: version_id_out.clone(),
-                    stream_type: "stdout",
-                    line,
-                })
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-
-    let version_id_err = version_id.to_string();
-    tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
             if gl_tx
                 .send(GameLogPayload {
-                    version_id: version_id_err.clone(),
-                    stream_type: "stderr",
+                    version_id: version_id.clone(),
+                    stream_type,
                     line,
                 })
                 .await
@@ -4029,6 +4036,18 @@ fn spawn_game_log_forwarders(
             }
         }
     });
+}
+
+fn spawn_game_log_forwarders(
+    app: &AppHandle,
+    version_id: &str,
+    stdout: tokio::process::ChildStdout,
+    stderr: tokio::process::ChildStderr,
+) {
+    let (gl_tx, gl_rx) = tokio::sync::mpsc::channel::<GameLogPayload>(1024);
+    spawn_game_log_batch_emitter(app.clone(), gl_rx);
+    spawn_game_stream_reader(stdout, gl_tx.clone(), version_id.to_string(), "stdout");
+    spawn_game_stream_reader(stderr, gl_tx, version_id.to_string(), "stderr");
 }
 
 struct ExitGuardianCtx {
@@ -4038,13 +4057,72 @@ struct ExitGuardianCtx {
     game_dir: PathBuf,
     is_openj9: bool,
     intentionally_killed: Arc<AtomicBool>,
-    launch_permit: crate::core::cache::GcOperationPermit,
 }
 
-fn spawn_game_exit_guardian(mut child: tokio::process::Child, ctx: ExitGuardianCtx) {
+async fn record_exit_playtime_if_succeeded(
+    app: &AppHandle,
+    version_id: &str,
+    start_time: std::time::SystemTime,
+    wait_succeeded: bool,
+) {
+    if !wait_succeeded {
+        return;
+    }
+    let elapsed = start_time.elapsed().unwrap_or_default().as_secs();
+    if let Some(stats_db) = app.try_state::<crate::core::statistics::StatisticsDb>() {
+        if let Err(e) = stats_db
+            .add_playtime(version_id.to_string(), elapsed as i64)
+            .await
+        {
+            tracing::warn!("Failed to add playtime statistics: {}", e);
+        }
+    }
+}
+
+async fn finalize_exited_instance_ui_and_crash(
+    ctx: &ExitGuardianCtx,
+    exit_code: i32,
+    wait_succeeded: bool,
+    start_time: std::time::SystemTime,
+) {
+    let _ = ctx.window.show();
+    let _ = ctx.window.unminimize();
+    let _ = ctx.window.set_focus();
+
+    let was_intentionally_killed = ctx.intentionally_killed.load(Ordering::SeqCst);
+    let mut crash_report_content: Option<String> = None;
+    if wait_succeeded && !was_intentionally_killed {
+        let (report_content, is_real_crash) =
+            crate::core::ai::get_latest_crash_report(&ctx.game_dir, start_time).await;
+        if exit_code != 0 || is_real_crash {
+            crash_report_content = report_content;
+        }
+    }
+
+    let mut payload = serde_json::json!({
+        "versionId": ctx.version_id,
+        "status": "exited",
+        "exitCode": exit_code,
+        "isOpenJ9": ctx.is_openj9,
+        "intentionallyKilled": was_intentionally_killed
+    });
+    if wait_succeeded {
+        payload["crashReport"] = match crash_report_content {
+            Some(report) => serde_json::Value::String(report),
+            None => serde_json::Value::Null,
+        };
+    }
+    let _ = ctx.app.emit("instance-state-changed", payload);
+}
+
+fn spawn_game_exit_guardian(
+    mut child: tokio::process::Child,
+    ctx: ExitGuardianCtx,
+    launch_permit: crate::core::cache::GcOperationPermit,
+) {
     let start_time = std::time::SystemTime::now();
     tokio::spawn(async move {
-        let _launch_permit = ctx.launch_permit;
+        let _launch_permit = launch_permit;
         let (exit_code, wait_succeeded) = match child.wait().await {
             Ok(status) => {
                 let code = status.code().unwrap_or(-1);
@@ -4057,17 +4135,8 @@ fn spawn_game_exit_guardian(mut child: tokio::process::Child, ctx: ExitGuardianC
             }
         };
 
-        if wait_succeeded {
-            let elapsed = start_time.elapsed().unwrap_or_default().as_secs();
-            if let Some(stats_db) = ctx.app.try_state::<crate::core::statistics::StatisticsDb>() {
-                if let Err(e) = stats_db
-                    .add_playtime(ctx.version_id.clone(), elapsed as i64)
-                    .await
-                {
-                    tracing::warn!("Failed to add playtime statistics: {}", e);
-                }
-            }
-        }
+        record_exit_playtime_if_succeeded(&ctx.app, &ctx.version_id, start_time, wait_succeeded)
+            .await;
 
         let is_replaced = if let Some(state) = ctx.app.try_state::<RunningInstances>() {
             state
@@ -4078,34 +4147,7 @@ fn spawn_game_exit_guardian(mut child: tokio::process::Child, ctx: ExitGuardianC
         };
 
         if !is_replaced {
-            let _ = ctx.window.show();
-            let _ = ctx.window.unminimize();
-            let _ = ctx.window.set_focus();
-
-            let was_intentionally_killed = ctx.intentionally_killed.load(Ordering::SeqCst);
-            let mut crash_report_content: Option<String> = None;
-            if wait_succeeded && !was_intentionally_killed {
-                let (report_content, is_real_crash) =
-                    crate::core::ai::get_latest_crash_report(&ctx.game_dir, start_time).await;
-                if exit_code != 0 || is_real_crash {
-                    crash_report_content = report_content;
-                }
-            }
-
-            let mut payload = serde_json::json!({
-                "versionId": ctx.version_id,
-                "status": "exited",
-                "exitCode": exit_code,
-                "isOpenJ9": ctx.is_openj9,
-                "intentionallyKilled": was_intentionally_killed
-            });
-            if wait_succeeded {
-                payload["crashReport"] = match crash_report_content {
-                    Some(report) => serde_json::Value::String(report),
-                    None => serde_json::Value::Null,
-                };
-            }
-            let _ = ctx.app.emit("instance-state-changed", payload);
+            finalize_exited_instance_ui_and_crash(&ctx, exit_code, wait_succeeded, start_time).await;
         } else {
             tracing::info!(
                 "Skipping exit cleanup for instance '{}' (replaced by a newer launch)",
@@ -4116,6 +4158,120 @@ fn spawn_game_exit_guardian(mut child: tokio::process::Child, ctx: ExitGuardianC
         drop(_launch_permit);
         crate::core::cache::on_active_task_finished(ctx.app);
     });
+}
+
+async fn check_disk_status_before_launch(instance_dir: &std::path::Path) -> Result<(), AppError> {
+    let Some(disk_status) = read_instance_status_if_present(instance_dir).await else {
+        return Ok(());
+    };
+    if disk_status.is_busy() {
+        return Err(DawnlandError::Unknown("INSTANCE_BUSY".to_string()).into());
+    }
+    if disk_status.is_install_failed() {
+        return Err(DawnlandError::Unknown("INSTANCE_INSTALL_FAILED".to_string()).into());
+    }
+    Ok(())
+}
+
+fn spawn_minecraft_child(
+    java_executable: &str,
+    game_dir: &std::path::Path,
+    jvm_args: &[String],
+    main_class: &str,
+    game_args: &[String],
+    window: &tauri::WebviewWindow,
+) -> Result<tokio::process::Child, AppError> {
+    let mut cmd = crate::core::utils::create_hidden_command(java_executable);
+    cmd.current_dir(game_dir)
+        .args(jvm_args)
+        .arg(main_class)
+        .args(game_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    match cmd.spawn() {
+        Ok(c) => Ok(c),
+        Err(e) => {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+            Err(format!("Failed to start JVM: {e}").into())
+        }
+    }
+}
+
+async fn register_running_instance_process(
+    app: &AppHandle,
+    version_id: &str,
+    game_dir: &std::path::Path,
+    child: &tokio::process::Child,
+) -> Arc<AtomicBool> {
+    let pid = child.id().unwrap_or(0);
+    tracing::info!("Minecraft process spawned with PID: {}", pid);
+
+    #[cfg(windows)]
+    let job_handle = if let Some(raw_handle) = child.raw_handle() {
+        match create_instance_job_object(raw_handle as windows_sys::Win32::Foundation::HANDLE) {
+            Ok(job) => {
+                tracing::info!("Assigned Minecraft PID {} to Job Object via spawned handle", pid);
+                Some(Arc::new(job))
+            }
+            Err(e) => {
+                tracing::warn!("Failed to assign Job Object to PID {}: {}", pid, e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let intentionally_killed = Arc::new(AtomicBool::new(false));
+    if let Some(state) = app.try_state::<RunningInstances>() {
+        let mut map = state.0.lock().await;
+        map.insert(
+            version_id.to_string(),
+            InstanceProcessHandle {
+                pid,
+                game_dir: game_dir.to_path_buf(),
+                intentionally_killed: intentionally_killed.clone(),
+                #[cfg(windows)]
+                job_handle,
+            },
+        );
+    }
+    intentionally_killed
+}
+
+async fn apply_post_launch_window_and_stats(
+    app: &AppHandle,
+    window: &tauri::WebviewWindow,
+    version_id: &str,
+    window_behavior: &str,
+) {
+    match window_behavior {
+        "hide" => {
+            let _ = window.hide();
+        }
+        "minimize" => {
+            let _ = window.minimize();
+        }
+        _ => {}
+    }
+
+    if let Some(stats_db) = app.try_state::<crate::core::statistics::StatisticsDb>() {
+        if let Err(e) = stats_db.record_launch(version_id.to_string()).await {
+            tracing::warn!("Failed to record instance launch statistics: {}", e);
+        }
+    }
+    let _ = app.emit(
+        "instance-state-changed",
+        serde_json::json!({
+            "versionId": version_id,
+            "status": "running"
+        }),
+    );
 }
 
 #[tauri::command]
@@ -4145,14 +4301,7 @@ pub async fn launch_instance(
 
     let base_dir = get_minecraft_base();
     let instance_dir = base_dir.join("versions").join(&version_id);
-    if let Some(disk_status) = read_instance_status_if_present(&instance_dir).await {
-        if disk_status.is_busy() {
-            return Err(DawnlandError::Unknown("INSTANCE_BUSY".to_string()).into());
-        }
-        if disk_status.is_install_failed() {
-            return Err(DawnlandError::Unknown("INSTANCE_INSTALL_FAILED".to_string()).into());
-        }
-    }
+    check_disk_status_before_launch(&instance_dir).await?;
 
     apply_global_game_settings(&instance_dir).await;
     verify_instance_integrity(&app, &instance_dir).await?;
@@ -4259,85 +4408,22 @@ pub async fn launch_instance(
         classpath.len()
     );
 
-    let mut cmd = crate::core::utils::create_hidden_command(&java_executable);
-    cmd.current_dir(&game_dir)
-        .args(&jvm_args)
-        .arg(&main_class)
-        .args(&game_args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    cmd.process_group(0);
+    let mut child = spawn_minecraft_child(
+        &java_executable,
+        &game_dir,
+        &jvm_args,
+        &main_class,
+        &game_args,
+        &window,
+    )?;
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = window.show();
-            let _ = window.unminimize();
-            let _ = window.set_focus();
-            return Err(format!("Failed to start JVM: {e}").into());
-        }
-    };
-
-    let pid = child.id().unwrap_or(0);
-    tracing::info!("Minecraft process spawned with PID: {}", pid);
-
-    #[cfg(windows)]
-    let job_handle = if let Some(raw_handle) = child.raw_handle() {
-        match create_instance_job_object(raw_handle as windows_sys::Win32::Foundation::HANDLE) {
-            Ok(job) => {
-                tracing::info!("Assigned Minecraft PID {} to Job Object via spawned handle", pid);
-                Some(Arc::new(job))
-            }
-            Err(e) => {
-                tracing::warn!("Failed to assign Job Object to PID {}: {}", pid, e);
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    let intentionally_killed = Arc::new(AtomicBool::new(false));
-    let intentionally_killed_for_waiter = intentionally_killed.clone();
-    if let Some(state) = app.try_state::<RunningInstances>() {
-        let mut map = state.0.lock().await;
-        map.insert(
-            version_id.clone(),
-            InstanceProcessHandle {
-                pid,
-                game_dir: game_dir.clone(),
-                intentionally_killed,
-                #[cfg(windows)]
-                job_handle,
-            },
-        );
-    }
+    let intentionally_killed_for_waiter =
+        register_running_instance_process(&app, &version_id, &game_dir, &child).await;
     drop(_launch_startup_guard);
     drop(_instance_guard);
 
-    match instance_config.window_behavior.as_str() {
-        "hide" => {
-            let _ = window.hide();
-        }
-        "minimize" => {
-            let _ = window.minimize();
-        }
-        _ => {}
-    }
-
-    if let Some(stats_db) = app.try_state::<crate::core::statistics::StatisticsDb>() {
-        if let Err(e) = stats_db.record_launch(version_id.clone()).await {
-            tracing::warn!("Failed to record instance launch statistics: {}", e);
-        }
-    }
-    let _ = app.emit(
-        "instance-state-changed",
-        serde_json::json!({
-            "versionId": version_id,
-            "status": "running"
-        }),
-    );
+    apply_post_launch_window_and_stats(&app, &window, &version_id, &instance_config.window_behavior)
+        .await;
 
     let stdout = child
         .stdout
@@ -4358,8 +4444,8 @@ pub async fn launch_instance(
             game_dir,
             is_openj9,
             intentionally_killed: intentionally_killed_for_waiter,
-            launch_permit,
         },
+        launch_permit,
     );
     Ok(())
 }

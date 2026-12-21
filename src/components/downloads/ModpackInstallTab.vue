@@ -205,7 +205,9 @@ const findCurrentModpackVersionIndex = (cv: string): number => {
   });
 };
 
-const resolveTargetVersionString = (targetVersion?: ModpackVersionTarget | string | null): string => {
+type ModpackTargetVersionInput = ModpackVersionTarget | string | null;
+
+const resolveTargetVersionString = (targetVersion?: ModpackTargetVersionInput): string => {
   if (!targetVersion) {
     return localArchiveVersion.value || "";
   }
@@ -216,7 +218,7 @@ const resolveTargetVersionString = (targetVersion?: ModpackVersionTarget | strin
   return targetVersion.name || targetId || targetVersion.version || "";
 };
 
-const isDowngradeTarget = (targetVersion?: ModpackVersionTarget | string | null): boolean => {
+const isDowngradeTarget = (targetVersion?: ModpackTargetVersionInput): boolean => {
   const cv = currentDisplayVersion.value?.trim();
   if (!cv) return false;
 

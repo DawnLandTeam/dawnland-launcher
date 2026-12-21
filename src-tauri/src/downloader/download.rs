@@ -525,65 +525,41 @@ struct ChunkWorkerShared<C, G> {
     cancel_token: Option<tokio_util::sync::CancellationToken>,
 }
 
-async fn run_single_chunk_worker<C, G>(
-    shared: Arc<ChunkWorkerShared<C, G>>,
-    part_path: std::path::PathBuf,
-    range: (u64, u64),
+async fn prepare_chunk_resume_state(
+    part_path: &std::path::Path,
+    start: u64,
+    expected_size: u64,
+) -> Option<(u64, bool)> {
+    let Ok(meta) = tokio::fs::metadata(part_path).await else {
+        return Some((start, false));
+    };
+    let size = meta.len();
+    if size == expected_size {
+        None
+    } else if size < expected_size {
+        Some((start + size, true))
+    } else {
+        let _ = tokio::fs::remove_file(part_path).await;
+        Some((start, false))
+    }
+}
+
+async fn stream_chunk_body_to_file<C, G>(
+    resp: reqwest::Response,
+    part_path: &std::path::Path,
+    append: bool,
+    shared: &ChunkWorkerShared<C, G>,
 ) -> Result<(), String>
 where
     C: Fn() -> bool + Send + Sync + 'static + Clone,
     G: Fn(u64) + Send + Sync + 'static + Clone,
 {
-    let (start, end) = range;
-    let _permit = shared
-        .inner_sem
-        .acquire()
-        .await
-        .map_err(|e| e.to_string())?;
-    if (shared.is_cancelled)() {
-        return Err("Cancelled".to_string());
-    }
-
-    let expected_size = end - start + 1;
-    let mut current_start = start;
-    let mut append = false;
-
-    if let Ok(meta) = tokio::fs::metadata(&part_path).await {
-        let size = meta.len();
-        if size == expected_size {
-            return Ok(());
-        } else if size < expected_size {
-            current_start = start + size;
-            append = true;
-        } else {
-            let _ = tokio::fs::remove_file(&part_path).await;
-        }
-    }
-
-    let req = attach_curseforge_key_for_url_str(
-        shared
-            .client
-            .get(&shared.url)
-            .header("Range", format!("bytes={}-{}", current_start, end)),
-        &shared.url,
-    );
-    let resp = await_cancellable(req.send(), shared.cancel_token.as_ref(), &shared.is_cancelled)
-        .await?
-        .map_err(|e| e.to_string())?;
-
-    if resp.status() == reqwest::StatusCode::OK && expected_size < shared.total_size {
-        return Err("Server ignored Range header and returned full file".to_string());
-    }
-    if !resp.status().is_success() {
-        return Err(format!("Chunk error: {}", resp.status()));
-    }
-
     let mut file = OpenOptions::new()
         .create(true)
         .write(true)
         .append(append)
         .truncate(!append)
-        .open(&part_path)
+        .open(part_path)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -632,6 +608,53 @@ where
         );
     }
     file.flush().await.map_err(|e| e.to_string())
+}
+
+async fn run_single_chunk_worker<C, G>(
+    shared: Arc<ChunkWorkerShared<C, G>>,
+    part_path: std::path::PathBuf,
+    range: (u64, u64),
+) -> Result<(), String>
+where
+    C: Fn() -> bool + Send + Sync + 'static + Clone,
+    G: Fn(u64) + Send + Sync + 'static + Clone,
+{
+    let (start, end) = range;
+    let _permit = shared
+        .inner_sem
+        .acquire()
+        .await
+        .map_err(|e| e.to_string())?;
+    if (shared.is_cancelled)() {
+        return Err("Cancelled".to_string());
+    }
+
+    let expected_size = end - start + 1;
+    let Some((current_start, append)) =
+        prepare_chunk_resume_state(&part_path, start, expected_size).await
+    else {
+        return Ok(());
+    };
+
+    let req = attach_curseforge_key_for_url_str(
+        shared
+            .client
+            .get(&shared.url)
+            .header("Range", format!("bytes={}-{}", current_start, end)),
+        &shared.url,
+    );
+    let resp = await_cancellable(req.send(), shared.cancel_token.as_ref(), &shared.is_cancelled)
+        .await?
+        .map_err(|e| e.to_string())?;
+
+    if resp.status() == reqwest::StatusCode::OK && expected_size < shared.total_size {
+        return Err("Server ignored Range header and returned full file".to_string());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Chunk error: {}", resp.status()));
+    }
+
+    stream_chunk_body_to_file(resp, &part_path, append, &shared).await
 }
 
 async fn compute_initial_chunk_progress(parts: &[std::path::PathBuf], ranges: &[(u64, u64)]) -> u64 {

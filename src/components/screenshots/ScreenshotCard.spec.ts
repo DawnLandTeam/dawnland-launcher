@@ -27,7 +27,7 @@ describe('ScreenshotCard', () => {
     i18n.global.locale.value = 'zh-CN';
   });
 
-  it('emits open on click, Enter, and Space, and toggle-select in selectionMode', async () => {
+  it('renders native button card, emits open on click, and toggle-select in selectionMode', async () => {
     const wrapper = mount(ScreenshotCard, {
       props: {
         item: sampleItem,
@@ -41,10 +41,9 @@ describe('ScreenshotCard', () => {
     });
 
     const card = wrapper.find('[data-testid="screenshot-card"]');
+    expect(card.element.tagName).toBe('BUTTON');
     await card.trigger('click');
-    await card.trigger('keydown.enter');
-    await card.trigger('keydown.space');
-    expect(wrapper.emitted('open')).toHaveLength(3);
+    expect(wrapper.emitted('open')).toHaveLength(1);
 
     await wrapper.setProps({ selectionMode: true, selected: true });
     await card.trigger('click');

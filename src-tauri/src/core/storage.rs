@@ -671,6 +671,56 @@ fn scan_backgrounds_overview(
     }
 }
 
+fn scan_dawnland_cache_dir_split(
+    dawnland_cache_dir: &Path,
+    thumb_dir: &Path,
+    ledger: &mut PhysicalLedger,
+    caches: &mut SizeBucket,
+) -> (SizeBucket, SizeBucket) {
+    let mut version_cache = SizeBucket::default();
+    let mut screenshot_thumbs = SizeBucket::default();
+    if !dawnland_cache_dir.is_dir() {
+        return (version_cache, screenshot_thumbs);
+    }
+    for sub in WalkDir::new(dawnland_cache_dir).follow_links(false).into_iter().flatten() {
+        if !sub.file_type().is_file() {
+            continue;
+        }
+        let path = sub.path();
+        let fallback = sub.metadata().map(|m| m.len()).unwrap_or(0);
+        let target = if path_is_inside(path, thumb_dir) {
+            &mut screenshot_thumbs
+        } else {
+            &mut version_cache
+        };
+        let (l, p) = target.record(ledger, path, fallback);
+        caches.logical = caches.logical.saturating_add(l);
+        caches.physical = caches.physical.saturating_add(p);
+        caches.files = caches.files.saturating_add(1);
+    }
+    (version_cache, screenshot_thumbs)
+}
+
+fn scan_launcher_logs_dir(launcher_logs_dir: &Path, ledger: &mut PhysicalLedger) -> (SizeBucket, u64) {
+    let mut launcher_logs = SizeBucket::default();
+    let mut reclaimable = 0u64;
+    if !launcher_logs_dir.is_dir() {
+        return (launcher_logs, reclaimable);
+    }
+    for sub in WalkDir::new(launcher_logs_dir).follow_links(false).into_iter().flatten() {
+        if !sub.file_type().is_file() {
+            continue;
+        }
+        let path = sub.path();
+        let fallback = sub.metadata().map(|m| m.len()).unwrap_or(0);
+        let (logical, _) = launcher_logs.record(ledger, path, fallback);
+        if !is_today_active_launcher_log(&sub.file_name().to_string_lossy()) {
+            reclaimable = reclaimable.saturating_add(logical);
+        }
+    }
+    (launcher_logs, reclaimable)
+}
+
 fn scan_caches_and_logs_overview(roots: &StorageRoots, ledger: &mut PhysicalLedger) -> CachesAndLogsScan {
     let mut temp = SizeBucket::default();
     scan_dir_into_bucket(&roots.dawnland_dir.join("temp"), ledger, &mut temp);
@@ -680,45 +730,11 @@ fn scan_caches_and_logs_overview(roots: &StorageRoots, ledger: &mut PhysicalLedg
     scan_dir_into_bucket(&roots.minecraft_base.join(".mod_cache"), ledger, &mut mod_cache);
     caches.add_bucket(&mod_cache);
 
-    let mut version_cache = SizeBucket::default();
-    let mut screenshot_thumbs = SizeBucket::default();
     let thumb_dir = get_thumbnail_cache_dir(&roots.minecraft_base);
-    let dawnland_cache_dir = roots.dawnland_dir.join("cache");
-    if dawnland_cache_dir.is_dir() {
-        for sub in WalkDir::new(&dawnland_cache_dir).follow_links(false).into_iter().flatten() {
-            if !sub.file_type().is_file() {
-                continue;
-            }
-            let path = sub.path();
-            let fallback = sub.metadata().map(|m| m.len()).unwrap_or(0);
-            let target = if path_is_inside(path, &thumb_dir) {
-                &mut screenshot_thumbs
-            } else {
-                &mut version_cache
-            };
-            let (l, p) = target.record(ledger, path, fallback);
-            caches.logical = caches.logical.saturating_add(l);
-            caches.physical = caches.physical.saturating_add(p);
-            caches.files = caches.files.saturating_add(1);
-        }
-    }
-
-    let mut launcher_logs = SizeBucket::default();
-    let mut launcher_logs_reclaimable = 0u64;
-    let launcher_logs_dir = roots.dawnland_dir.join("logs");
-    if launcher_logs_dir.is_dir() {
-        for sub in WalkDir::new(&launcher_logs_dir).follow_links(false).into_iter().flatten() {
-            if !sub.file_type().is_file() {
-                continue;
-            }
-            let path = sub.path();
-            let fallback = sub.metadata().map(|m| m.len()).unwrap_or(0);
-            let (logical, _) = launcher_logs.record(ledger, path, fallback);
-            if !is_today_active_launcher_log(&sub.file_name().to_string_lossy()) {
-                launcher_logs_reclaimable = launcher_logs_reclaimable.saturating_add(logical);
-            }
-        }
-    }
+    let (version_cache, screenshot_thumbs) =
+        scan_dawnland_cache_dir_split(&roots.dawnland_dir.join("cache"), &thumb_dir, ledger, &mut caches);
+    let (launcher_logs, launcher_logs_reclaimable) =
+        scan_launcher_logs_dir(&roots.dawnland_dir.join("logs"), ledger);
 
     let mut active_bg = SizeBucket::default();
     let mut stale_bg = SizeBucket::default();
@@ -866,6 +882,75 @@ fn scan_ai_and_java_overview(
     }
 }
 
+fn scan_single_sqlite_db_entry(
+    dawnland_dir: &Path,
+    db_id: &str,
+    filename: &str,
+    accounted: &mut HashSet<String>,
+    bucket: &mut SizeBucket,
+    ledger: &mut PhysicalLedger,
+) -> DatabaseStorageItem {
+    let db_path = dawnland_dir.join(filename);
+    let wal_path = dawnland_dir.join(format!("{}-wal", filename));
+    let shm_path = dawnland_dir.join(format!("{}-shm", filename));
+    accounted.insert(filename.to_string());
+    accounted.insert(format!("{}-wal", filename));
+    accounted.insert(format!("{}-shm", filename));
+
+    let exists = db_path.is_file();
+    let db_bytes = if exists {
+        let fallback = std::fs::symlink_metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+        bucket.record(ledger, &db_path, fallback).0
+    } else {
+        0
+    };
+    let mut wal_shm_bytes = 0u64;
+    for sidecar in [&wal_path, &shm_path] {
+        if sidecar.is_file() {
+            let fallback = std::fs::symlink_metadata(sidecar).map(|m| m.len()).unwrap_or(0);
+            wal_shm_bytes = wal_shm_bytes.saturating_add(bucket.record(ledger, sidecar, fallback).0);
+        }
+    }
+    DatabaseStorageItem {
+        id: db_id.to_string(),
+        filename: filename.to_string(),
+        size_bytes: db_bytes,
+        wal_shm_bytes,
+        exists,
+        path: clean_display_path(&db_path),
+    }
+}
+
+fn scan_top_level_dawnland_configs(
+    dawnland_dir: &Path,
+    accounted: &HashSet<String>,
+    bucket: &mut SizeBucket,
+    ledger: &mut PhysicalLedger,
+) -> (u64, u64) {
+    let mut bytes = 0u64;
+    let mut count = 0u64;
+    let Ok(entries) = std::fs::read_dir(dawnland_dir) else {
+        return (bytes, count);
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if accounted.contains(&fname) {
+            continue;
+        }
+        let fallback = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let (l, _) = bucket.record(ledger, &entry.path(), fallback);
+        bytes = bytes.saturating_add(l);
+        count = count.saturating_add(1);
+    }
+    (bytes, count)
+}
+
 fn scan_databases_and_configs_overview(
     roots: &StorageRoots,
     active_bg: &SizeBucket,
@@ -876,58 +961,25 @@ fn scan_databases_and_configs_overview(
     let mut accounted: HashSet<String> = HashSet::new();
 
     for (db_id, filename) in SQLITE_DB_FILES {
-        let db_path = roots.dawnland_dir.join(filename);
-        let wal_path = roots.dawnland_dir.join(format!("{}-wal", filename));
-        let shm_path = roots.dawnland_dir.join(format!("{}-shm", filename));
-        accounted.insert(filename.to_string());
-        accounted.insert(format!("{}-wal", filename));
-        accounted.insert(format!("{}-shm", filename));
-
-        let mut db_bytes = 0u64;
-        let mut wal_shm_bytes = 0u64;
-        let exists = db_path.is_file();
-        if exists {
-            let fallback = std::fs::symlink_metadata(&db_path).map(|m| m.len()).unwrap_or(0);
-            db_bytes = db_config_bucket.record(ledger, &db_path, fallback).0;
-        }
-        for sidecar in [&wal_path, &shm_path] {
-            if sidecar.is_file() {
-                let fallback = std::fs::symlink_metadata(sidecar).map(|m| m.len()).unwrap_or(0);
-                wal_shm_bytes = wal_shm_bytes.saturating_add(db_config_bucket.record(ledger, sidecar, fallback).0);
-            }
-        }
-        databases.push(DatabaseStorageItem {
-            id: db_id.to_string(),
-            filename: filename.to_string(),
-            size_bytes: db_bytes,
-            wal_shm_bytes,
-            exists,
-            path: clean_display_path(&db_path),
-        });
+        databases.push(scan_single_sqlite_db_entry(
+            &roots.dawnland_dir,
+            db_id,
+            filename,
+            &mut accounted,
+            &mut db_config_bucket,
+            ledger,
+        ));
     }
 
-    let mut configs_bytes = active_bg.logical;
-    let mut configs_file_count = active_bg.files;
     db_config_bucket.add_bucket(active_bg);
-
-    if let Ok(entries) = std::fs::read_dir(&roots.dawnland_dir) {
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() || !ft.is_file() {
-                continue;
-            }
-            let fname = entry.file_name().to_string_lossy().to_string();
-            if accounted.contains(&fname) {
-                continue;
-            }
-            let fallback = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            let (l, _) = db_config_bucket.record(ledger, &entry.path(), fallback);
-            configs_bytes = configs_bytes.saturating_add(l);
-            configs_file_count = configs_file_count.saturating_add(1);
-        }
-    }
+    let (extra_bytes, extra_count) = scan_top_level_dawnland_configs(
+        &roots.dawnland_dir,
+        &accounted,
+        &mut db_config_bucket,
+        ledger,
+    );
+    let mut configs_bytes = active_bg.logical.saturating_add(extra_bytes);
+    let mut configs_file_count = active_bg.files.saturating_add(extra_count);
 
     let dawnland_instances_dir = roots.dawnland_dir.join("instances");
     if dawnland_instances_dir.is_dir() {
@@ -2561,5 +2613,52 @@ mod tests {
 
         assert!(validate_open_path(&model_file, std::slice::from_ref(&models)).is_ok());
         assert!(validate_open_path(&outside, &[models]).is_err());
+    }
+
+    #[test]
+    fn test_scan_databases_and_configs_and_today_log_exclusion() {
+        let tmp = TempDir::new().unwrap();
+        let mc_base = tmp.path().join(".minecraft");
+        let dawnland = tmp.path().join(".dawnland");
+        std::fs::create_dir_all(&mc_base).unwrap();
+        std::fs::create_dir_all(dawnland.join("logs")).unwrap();
+        std::fs::create_dir_all(dawnland.join("cache").join("1.21.1")).unwrap();
+        std::fs::create_dir_all(get_thumbnail_cache_dir(&mc_base)).unwrap();
+
+        // Write today's log (not reclaimable) and old log (reclaimable)
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        std::fs::write(dawnland.join("logs").join(format!("dawnland.log.{}", today)), vec![1u8; 64]).unwrap();
+        std::fs::write(dawnland.join("logs").join("dawnland.log.2020-01-01"), vec![2u8; 128]).unwrap();
+        std::fs::write(dawnland.join("cache").join("1.21.1").join("v.jar"), vec![3u8; 256]).unwrap();
+        std::fs::write(get_thumbnail_cache_dir(&mc_base).join("a.jpg"), vec![4u8; 32]).unwrap();
+
+        // SQLite DB + wal/shm sidecars + extra top-level config file
+        let first_db = SQLITE_DB_FILES[0].1;
+        std::fs::write(dawnland.join(first_db), vec![5u8; 100]).unwrap();
+        std::fs::write(dawnland.join(format!("{}-wal", first_db)), vec![6u8; 40]).unwrap();
+        std::fs::write(dawnland.join(format!("{}-shm", first_db)), vec![7u8; 20]).unwrap();
+        std::fs::write(dawnland.join("settings.json"), vec![8u8; 55]).unwrap();
+
+        let roots = StorageRoots {
+            minecraft_base: mc_base,
+            dawnland_dir: dawnland,
+            app_data_dir: None,
+            custom_java_dir: None,
+        };
+        let mut ledger = PhysicalLedger::default();
+        let caches_scan = scan_caches_and_logs_overview(&roots, &mut ledger);
+        assert_eq!(caches_scan.launcher_logs.logical, 192);
+        assert_eq!(caches_scan.launcher_logs_reclaimable, 128);
+        assert_eq!(caches_scan.version_cache.logical, 256);
+        assert_eq!(caches_scan.screenshot_thumbs.logical, 32);
+
+        let (_bucket, dbs, configs_bytes, configs_count) =
+            scan_databases_and_configs_overview(&roots, &caches_scan.active_bg, &mut ledger);
+        let db_entry = dbs.iter().find(|d| d.filename == first_db).unwrap();
+        assert!(db_entry.exists);
+        assert_eq!(db_entry.size_bytes, 100);
+        assert_eq!(db_entry.wal_shm_bytes, 60);
+        assert_eq!(configs_bytes, 55);
+        assert_eq!(configs_count, 1);
     }
 }

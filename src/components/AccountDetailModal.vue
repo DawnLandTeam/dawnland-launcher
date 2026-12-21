@@ -92,18 +92,28 @@ async function resolveProxiedTextureUrl(url: string, label: string): Promise<str
   }
 }
 
+async function loadViewerSkinWithFallback(target: SkinViewer, skinUrl: string): Promise<void> {
+  try {
+    await target.loadSkin(skinUrl);
+  } catch (e) {
+    logger.warn("Failed to load updated skin:", e);
+    if (skinUrl !== STEVE_SKIN_BASE64) {
+      try {
+        await target.loadSkin(STEVE_SKIN_BASE64);
+      } catch {
+        // Ignore fallback skin failure
+      }
+    }
+  }
+}
+
 async function applyTexturesToViewer(textures: AccountTextures) {
   if (!viewer) return;
   const skinUrl = textures.skinUrl
     ? await resolveProxiedTextureUrl(textures.skinUrl, 'skin')
     : STEVE_SKIN_BASE64;
 
-  viewer.loadSkin(skinUrl).catch((e) => {
-    logger.warn("Failed to load updated skin:", e);
-    if (skinUrl !== STEVE_SKIN_BASE64) {
-      viewer?.loadSkin(STEVE_SKIN_BASE64).catch(() => {});
-    }
-  });
+  void loadViewerSkinWithFallback(viewer, skinUrl);
 
   if (textures.capeUrl) {
     const capeUrl = await resolveProxiedTextureUrl(textures.capeUrl, 'cape');
