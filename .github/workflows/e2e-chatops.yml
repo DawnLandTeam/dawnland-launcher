@@ -180,6 +180,39 @@ jobs:
           }
           Remove-Item -Force -ErrorAction SilentlyContinue "e2e/tauri-worker-*-last.log"
 
+      - name: Verify Windows interactive desktop session & WebView2
+        shell: powershell
+        run: |
+          $sessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+          Write-Host "Runner User: $env:USERDOMAIN\$env:USERNAME"
+          Write-Host "Windows SessionId: $sessionId"
+
+          $wv2Keys = @(
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+            'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+            'HKCU:\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          )
+          $wv2Version = $null
+          foreach ($key in $wv2Keys) {
+            if (Test-Path $key) {
+              $pv = (Get-ItemProperty -Path $key -ErrorAction SilentlyContinue).pv
+              if ($pv) {
+                $wv2Version = $pv
+                break
+              }
+            }
+          }
+          if ($wv2Version) {
+            Write-Host "WebView2 Runtime Version: $wv2Version"
+          } else {
+            Write-Host "::warning::Microsoft Edge WebView2 Runtime was not detected in standard registry paths."
+          }
+
+          if ($sessionId -eq 0) {
+            Write-Host "::error::Self-hosted Windows runner is running in Session 0 (Windows Service / non-interactive). WebView2 cannot initialize a GUI window or expose --remote-debugging-port in Session 0. Stop the runner service and run it interactively in an active desktop session (e.g., .\run.cmd)."
+            exit 1
+          }
+
       - name: Build E2E binary
         id: build
         run: pnpm run build:e2e

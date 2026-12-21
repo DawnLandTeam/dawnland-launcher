@@ -275,6 +275,27 @@ fn setup_main_window(app: &tauri::App) {
     let _ = window.show();
 }
 
+#[cfg(not(feature = "e2e"))]
+fn apply_single_instance_plugin(
+    builder: tauri::Builder<tauri::Wry>,
+) -> tauri::Builder<tauri::Wry> {
+    builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        use tauri::Manager;
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }))
+}
+
+#[cfg(feature = "e2e")]
+fn apply_single_instance_plugin(
+    builder: tauri::Builder<tauri::Wry>,
+) -> tauri::Builder<tauri::Wry> {
+    builder
+}
+
 fn apply_aptabase_plugin(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     let aptabase_key = option_env!("APTABASE_KEY")
         .map(String::from)
@@ -349,19 +370,12 @@ pub fn run() {
             setup_main_window(app);
             Ok(())
         })
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            use tauri::Manager;
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-        }))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init());
 
+    let builder = apply_single_instance_plugin(builder);
     let builder = apply_aptabase_plugin(builder);
 
     builder
