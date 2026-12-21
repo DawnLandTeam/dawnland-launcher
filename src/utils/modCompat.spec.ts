@@ -96,4 +96,15 @@ describe('findIncompatibleMods', () => {
     expect(forgeMismatch).toHaveLength(1);
     expect(forgeMismatch[0].reasons).toEqual(['mcVersion']);
   });
+
+  it('handles invalid maven bounds, wildcard errors, and 0.x caret ranges', () => {
+    expect(isMcVersionSatisfied('[abc,1.21)', '1.20.1')).toBeNull();
+    expect(isMcVersionSatisfied('[1.21,1.22)', '1.20.1')).toBe(false);
+    expect(isMcVersionSatisfied('1.abc.x', '1.20.1')).toBeNull();
+    expect(isMcVersionSatisfied('^0.2.3', '0.2.9')).toBe(true);
+    expect(isMcVersionSatisfied('^0.2.3', '0.3.0')).toBe(false);
+    expect(isMcVersionSatisfied('^0.0.3', '0.0.3')).toBe(true);
+    expect(isMcVersionSatisfied('^0.0.3', '0.0.4')).toBe(false);
+    expect(isMcVersionSatisfied('*', '1.21.1')).toBe(true);
+  });
 });

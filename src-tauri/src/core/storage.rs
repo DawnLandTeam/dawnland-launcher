@@ -2661,4 +2661,172 @@ mod tests {
         assert_eq!(configs_bytes, 55);
         assert_eq!(configs_count, 1);
     }
+
+    fn make_empty_clean_report() -> StorageCleanReport {
+        StorageCleanReport {
+            freed_bytes: 0,
+            removed_files: 0,
+            category_freed_bytes: HashMap::new(),
+            skipped_items: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_clean_extra_caches_logs_crashes_and_natives_categories() {
+        let tmp = TempDir::new().unwrap();
+        let mc_base = tmp.path().join(".minecraft");
+        let dawnland = tmp.path().join(".dawnland");
+        let app_data = tmp.path().join("app_data");
+        let bg_dir = app_data.join("backgrounds");
+        let thumbs = get_thumbnail_cache_dir(&mc_base);
+
+        std::fs::create_dir_all(&bg_dir).unwrap();
+        std::fs::create_dir_all(&thumbs).unwrap();
+        std::fs::write(thumbs.join("t1.jpg"), vec![1u8; 64]).unwrap();
+        std::fs::write(bg_dir.join("keep.png"), b"keep").unwrap();
+        std::fs::write(bg_dir.join("old.png"), b"stale-bg").unwrap();
+        std::fs::write(
+            app_data.join(BACKGROUND_CONFIG_FILENAME),
+            r#"{"mode":"custom","imageFile":"keep.png","blurPx":0,"fit":"cover"}"#,
+        )
+        .unwrap();
+
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        std::fs::create_dir_all(dawnland.join("logs")).unwrap();
+        let today_log = dawnland.join("logs").join(format!("dawnland.log.{}", today));
+        let old_log = dawnland.join("logs").join("dawnland.log.2020-01-01");
+        std::fs::write(&today_log, b"today").unwrap();
+        std::fs::write(&old_log, b"expired-log").unwrap();
+        std::fs::create_dir_all(dawnland.join("ai_engine")).unwrap();
+        std::fs::write(dawnland.join("ai_engine").join(LLAMA_LOG_FILENAME), b"llama").unwrap();
+        std::fs::create_dir_all(mc_base.join("logs")).unwrap();
+        std::fs::write(mc_base.join("logs").join("a.log"), b"root-log").unwrap();
+        std::fs::create_dir_all(mc_base.join("crash-reports")).unwrap();
+        std::fs::write(mc_base.join("crash-reports").join("c.txt"), b"root-crash").unwrap();
+
+        let versions = mc_base.join("versions");
+        std::fs::create_dir_all(versions.join("CleanInst").join("logs")).unwrap();
+        std::fs::write(versions.join("CleanInst").join("logs").join("i.log"), b"instlog").unwrap();
+        std::fs::create_dir_all(versions.join("CleanInst").join("natives")).unwrap();
+        std::fs::write(versions.join("CleanInst").join("natives").join("a.dll"), b"dllbytes").unwrap();
+        std::fs::create_dir_all(versions.join("NoNativesInst")).unwrap();
+        std::fs::create_dir_all(versions.join("BusyInst").join("natives")).unwrap();
+        std::fs::write(versions.join("BusyInst").join("natives").join("b.so"), b"so").unwrap();
+        std::fs::create_dir_all(versions.join("BusyInst").join("logs")).unwrap();
+        std::fs::write(versions.join("BusyInst").join("logs").join("l.log"), b"ll").unwrap();
+
+        let roots = StorageRoots {
+            minecraft_base: mc_base,
+            dawnland_dir: dawnland,
+            app_data_dir: Some(app_data),
+            custom_java_dir: None,
+        };
+
+        let mut report = make_empty_clean_report();
+        clean_extra_caches_category(&roots, &mut report).await.unwrap();
+        assert_eq!(report.category_freed_bytes.get("caches").copied().unwrap_or(0), 64 + 8);
+        assert!(bg_dir.join("keep.png").exists());
+        assert!(!bg_dir.join("old.png").exists());
+
+        let busy_lock = crate::core::drop_install::get_instance_lock("BusyInst");
+        let _busy_guard = busy_lock.lock().await;
+        clean_logs_and_crashes_category(&roots, None, None, &mut report)
+            .await
+            .unwrap();
+        assert!(today_log.exists());
+        assert!(!old_log.exists());
+        assert!(report.category_freed_bytes.get("logs_and_crashes").copied().unwrap_or(0) > 0);
+        assert!(report.skipped_items.iter().any(|s| s.target == "BusyInst" && s.category == "logs_and_crashes"));
+
+        clean_instance_natives_category(&roots, None, None, &mut report)
+            .await
+            .unwrap();
+        assert!(!versions.join("CleanInst").join("natives").join("a.dll").exists());
+        assert!(versions.join("BusyInst").join("natives").join("b.so").exists());
+        assert_eq!(report.category_freed_bytes.get("instance_natives").copied().unwrap_or(0), 8);
+        assert!(report.skipped_items.iter().any(|s| s.target == "BusyInst" && s.category == "instance_natives"));
+    }
+
+    #[tokio::test]
+    async fn test_storage_measure_validation_and_helpers() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("single.bin");
+        std::fs::write(&file, vec![0u8; 33]).unwrap();
+        assert_eq!(measure_dir_bytes(&file), 33);
+        assert_eq!(measure_dir_bytes(&tmp.path().join("missing")), 0);
+        let nested = tmp.path().join("nested");
+        std::fs::create_dir_all(nested.join("sub")).unwrap();
+        std::fs::write(nested.join("sub").join("x.bin"), vec![0u8; 17]).unwrap();
+        assert_eq!(measure_dir_bytes(&nested), 17);
+
+        let dawnland = tmp.path().join(".dawnland");
+        std::fs::create_dir_all(&dawnland).unwrap();
+        let db_name = SQLITE_DB_FILES[0].1;
+        std::fs::write(dawnland.join(db_name), vec![1u8; 100]).unwrap();
+        std::fs::write(dawnland.join(format!("{}-wal", db_name)), vec![2u8; 25]).unwrap();
+        std::fs::write(dawnland.join(format!("{}-shm", db_name)), vec![3u8; 15]).unwrap();
+        assert_eq!(measure_all_sqlite_bytes(&dawnland), 140);
+
+        let allowed = tmp.path().join("runtimes");
+        let grandchild = allowed.join("sub").join("jdk-21");
+        std::fs::create_dir_all(&grandchild).unwrap();
+        assert!(validate_jdk_deletion_path(&tmp.path().join("nonexistent-jdk"), std::slice::from_ref(&allowed)).is_err());
+        assert!(validate_jdk_deletion_path(&file, std::slice::from_ref(&allowed)).is_err());
+        assert!(validate_jdk_deletion_path(&grandchild, &[allowed]).is_err());
+
+        assert!(delete_ai_model_item("../evil.gguf".to_string()).await.is_err());
+
+        let mut compacted = Vec::new();
+        let mut failed = Vec::new();
+        record_vacuum_outcome::<String>("ok.db", Ok(()), &mut compacted, &mut failed);
+        record_vacuum_outcome("bad.db", Err("locked"), &mut compacted, &mut failed);
+        assert_eq!(compacted, vec!["ok.db".to_string()]);
+        assert_eq!(failed, vec!["bad.db".to_string()]);
+
+        assert!(path_is_strictly_inside(&file, tmp.path()));
+        assert!(!path_is_strictly_inside(tmp.path(), tmp.path()));
+        assert!(!is_today_active_launcher_log("other.log"));
+        assert_eq!(read_active_background_config(&nested), ActiveBackgroundConfig::NoneConfigured);
+        assert_eq!(read_instance_display_name(&nested, "fallback-id"), "fallback-id");
+    }
+
+    #[tokio::test]
+    async fn test_clean_single_instance_dirs_fast_returns_and_nested_removal() {
+        let tmp = TempDir::new().unwrap();
+        let inst = tmp.path().join("FastInst");
+        std::fs::create_dir_all(inst.join("logs").join("archive")).unwrap();
+        std::fs::write(inst.join("logs").join("archive").join("old.log"), b"nested").unwrap();
+        let ri = RunningInstances(std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new())));
+
+        // Missing target subdir returns zero immediately
+        let (f0, r0, s0) = clean_single_instance_dirs("FastInst", &inst, "instance_natives", &["natives"], Some(&ri), None)
+            .await
+            .unwrap();
+        assert_eq!((f0, r0), (0, 0));
+        assert!(s0.is_none());
+
+        // Existing nested directory inside logs gets removed cleanly
+        let (f1, r1, s1) = clean_single_instance_dirs("FastInst", &inst, "logs_and_crashes", &["logs"], Some(&ri), None)
+            .await
+            .unwrap();
+        assert_eq!(f1, 6);
+        assert_eq!(r1, 1);
+        assert!(s1.is_none());
+        assert!(!inst.join("logs").join("archive").exists());
+
+        // Read display name from dlml.json
+        std::fs::write(inst.join("dlml.json"), r#"{"displayName":"My Pack"}"#).unwrap();
+        assert_eq!(read_instance_display_name(&inst, "FastInst"), "My Pack");
+        assert!(now_epoch_ms() > 0);
+        let mut ledger = PhysicalLedger::default();
+        let (fl, fp) = ledger.record_file(&tmp.path().join("does-not-exist"), 42);
+        assert_eq!((fl, fp), (42, 42));
+        let volumes = resolve_disk_volumes(&StorageRoots {
+            minecraft_base: tmp.path().to_path_buf(),
+            dawnland_dir: tmp.path().to_path_buf(),
+            app_data_dir: Some(tmp.path().to_path_buf()),
+            custom_java_dir: Some(tmp.path().to_path_buf()),
+        });
+        assert!(!volumes.is_empty());
+    }
 }

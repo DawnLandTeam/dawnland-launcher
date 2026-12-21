@@ -254,4 +254,39 @@ mod tests {
             TaskStatus::Cancelled
         );
     }
+
+    #[tokio::test]
+    async fn test_clear_history_delete_task_and_vacuum() {
+        let temp = tempdir().expect("tempdir");
+        let db = TaskDatabase::new(temp.path().join("tasks.db"))
+            .await
+            .expect("open db");
+
+        let mk = |id: &str, status: TaskStatus| {
+            let mut t = TaskState::new(
+                id.to_string(),
+                TaskType::Generic {
+                    name: id.to_string(),
+                },
+            );
+            t.status = status;
+            t
+        };
+
+        db.save_task(&mk("done", TaskStatus::Completed)).await.unwrap();
+        db.save_task(&mk("fail", TaskStatus::Failed)).await.unwrap();
+        db.save_task(&mk("active", TaskStatus::Running)).await.unwrap();
+        db.save_task(&mk("single", TaskStatus::Cancelled)).await.unwrap();
+
+        db.delete_task("single".to_string()).await.unwrap();
+        assert!(db.get_task("single").await.unwrap().is_none());
+
+        db.clear_history().await.unwrap();
+        assert!(db.get_task("done").await.unwrap().is_none());
+        assert!(db.get_task("fail").await.unwrap().is_none());
+        assert!(db.get_task("active").await.unwrap().is_some());
+
+        db.vacuum().await.unwrap();
+        assert!(db.get_task("active").await.unwrap().is_some());
+    }
 }

@@ -2863,4 +2863,191 @@ mod tests {
         assert_eq!(fetched.target_version, "v9");
         snap_primary_signed.assert_async().await;
     }
+
+    fn compute_md5_hex(data: &[u8]) -> String {
+        format!("{:x}", md5::compute(data))
+    }
+
+    #[test]
+    fn test_collect_explicit_translation_candidates_and_verify_payload() {
+        let meta = BackendTranslationMetaResponse {
+            snapshot_version: Some("v1".to_string()),
+            download_url: Some("  https://cdn.example/a.json  ".to_string()),
+            mirror_urls: vec![
+                "".to_string(),
+                "https://cdn.example/a.json".to_string(),
+                "  https://mirror.example/b.json ".to_string(),
+            ],
+            snapshot_url: Some("https://mirror.example/b.json".to_string()),
+            md5: None,
+            updated_at: 1,
+        };
+        let candidates = collect_explicit_translation_candidates(&meta);
+        assert_eq!(
+            candidates,
+            vec![
+                "https://cdn.example/a.json".to_string(),
+                "https://mirror.example/b.json".to_string(),
+            ]
+        );
+
+        let payload = b"hello world".to_vec();
+        let good_md5 = compute_md5_hex(&payload);
+        let mut last_error = String::new();
+        assert_eq!(
+            verify_candidate_payload(payload.clone(), "http://x", &good_md5, &mut last_error)
+                .unwrap()
+                .1,
+            good_md5
+        );
+        assert_eq!(
+            verify_candidate_payload(payload.clone(), "http://x", "", &mut last_error)
+                .unwrap()
+                .1,
+            good_md5
+        );
+        assert!(verify_candidate_payload(payload, "http://bad", "00000000000000000000000000000000", &mut last_error).is_none());
+        assert!(last_error.contains("checksum"));
+    }
+
+    #[tokio::test]
+    async fn test_try_direct_and_backend_candidates_and_snapshot_downloads() {
+        let mut server = mockito::Server::new_async().await;
+        let _ping = server.mock("GET", "/ping").with_status(200).create_async().await;
+        let body = b"[]";
+        let good_md5 = compute_md5_hex(body);
+
+        let _ok_direct = server
+            .mock("GET", "/direct-ok.json")
+            .with_status(200)
+            .with_body(body)
+            .create_async()
+            .await;
+        let _err_direct = server
+            .mock("GET", "/direct-500.json")
+            .with_status(500)
+            .create_async()
+            .await;
+
+        let client = get_http_client();
+        let mut last_error = String::new();
+        let ok_url = format!("{}/direct-ok.json", server.url());
+        let err_url = format!("{}/direct-500.json", server.url());
+
+        assert!(try_direct_candidate(client, &ok_url, &good_md5, &mut last_error).await.is_some());
+        assert!(try_direct_candidate(client, &ok_url, "deadbeef", &mut last_error).await.is_none());
+        assert!(last_error.contains("checksum"));
+        assert!(try_direct_candidate(client, &err_url, "", &mut last_error).await.is_none());
+        assert!(last_error.contains("500"));
+
+        let manager = crate::core::backend::BackendEndpointManager::new(vec![server.url()]);
+        let snap_opts = crate::core::backend::BackendRequestOptions::default();
+        let http = TranslationHttpCtx {
+            manager: &manager,
+            client,
+            snap_opts: &snap_opts,
+        };
+
+        // Test try_backend_candidate with non-empty md5 (send_request) and empty md5 (send_request_to_endpoint)
+        assert!(try_backend_candidate(&http, &server.url(), "/direct-ok.json", &ok_url, &good_md5, &mut last_error).await.is_some());
+        assert!(try_backend_candidate(&http, &server.url(), "/direct-ok.json", &ok_url, "", &mut last_error).await.is_some());
+        assert!(try_backend_candidate(&http, &server.url(), "/direct-500.json", &err_url, "", &mut last_error).await.is_none());
+
+        // Test download_snapshot_with_md5 and download_snapshot_from_single_endpoint
+        let _snap_ok = server
+            .mock("GET", "/api/translations/snapshot")
+            .with_status(200)
+            .with_body(body)
+            .create_async()
+            .await;
+        let fetched = download_snapshot_with_md5(&manager, client, &good_md5, "v2", 100, &snap_opts, &mut last_error)
+            .await
+            .expect("valid snapshot download");
+        assert_eq!(fetched.target_version, "v2");
+        assert!(download_snapshot_with_md5(&manager, client, "badmd5", "v2", 100, &snap_opts, &mut last_error).await.is_none());
+        assert!(download_snapshot_from_single_endpoint(&http, &server.url(), &good_md5, "v3", 200, &mut last_error).await.is_some());
+        assert!(download_snapshot_from_single_endpoint(&http, &server.url(), "badmd5", "v3", 200, &mut last_error).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_status_errors_and_fallback_skip_invalid_meta() {
+        let mut s1 = mockito::Server::new_async().await;
+        let mut s2 = mockito::Server::new_async().await;
+        let mut s3 = mockito::Server::new_async().await;
+        let _p1 = s1.mock("GET", "/ping").with_status(200).create_async().await;
+        let _p2 = s2.mock("GET", "/ping").with_status(503).create_async().await;
+        let _p3 = s3.mock("GET", "/ping").with_status(503).create_async().await;
+
+        let _m2 = s2.mock("GET", "/api/translations/meta").with_status(500).create_async().await;
+        let _m3 = s3.mock("GET", "/api/translations/meta").with_status(200).with_body("{not-json").create_async().await;
+        let _snap1 = s1.mock("GET", "/api/translations/snapshot").with_status(503).create_async().await;
+
+        let manager = crate::core::backend::BackendEndpointManager::new(vec![s1.url(), s2.url(), s3.url()]);
+        let opts = crate::core::backend::BackendRequestOptions::default();
+        let mut last_error = String::new();
+        let client = get_http_client();
+
+        assert!(download_snapshot_with_md5(&manager, client, "md5", "v1", 1, &opts, &mut last_error).await.is_none());
+        assert!(try_fallback_endpoints_for_snapshot(&manager, client, &s1.url(), &opts, &opts, &mut last_error).await.is_none());
+
+        let http = TranslationHttpCtx {
+            manager: &manager,
+            client,
+            snap_opts: &opts,
+        };
+        assert!(download_snapshot_from_single_endpoint(&http, &s1.url(), "", "v1", 1, &mut last_error).await.is_none());
+        assert!(download_snapshot_from_single_endpoint(&http, "http://127.0.0.1:1", "", "v1", 1, &mut last_error).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_fetch_translation_snapshot_skip_and_error_paths() {
+        let mut server = mockito::Server::new_async().await;
+        let _ping = server.mock("GET", "/ping").with_status(200).create_async().await;
+        let body = b"[]";
+        let md5 = compute_md5_hex(body);
+
+        // Matching local MD5 skips download
+        let _meta_match = server
+            .mock("GET", "/api/translations/meta")
+            .with_status(200)
+            .with_body(serde_json::json!({
+                "snapshotVersion": "v10",
+                "md5": md5,
+                "updatedAt": 10
+            }).to_string())
+            .create_async()
+            .await;
+
+        let manager = crate::core::backend::BackendEndpointManager::new(vec![server.url()]);
+        let skipped = fetch_translation_snapshot_with_manager(&manager, get_http_client(), "v10", &md5, false, false)
+            .await
+            .unwrap();
+        assert!(skipped.is_none());
+
+        // Forced download with missing snapshot returns Err
+        let _snap_404 = server
+            .mock("GET", "/api/translations/snapshot")
+            .with_status(404)
+            .create_async()
+            .await;
+        let err = fetch_translation_snapshot_with_manager(&manager, get_http_client(), "v10", &md5, false, true)
+            .await
+            .err()
+            .expect("expected download error");
+        assert!(err.contains("Failed to download valid translation package"));
+
+        // Meta 500 returns Err
+        let mut err_server = mockito::Server::new_async().await;
+        let _ep = err_server.mock("GET", "/ping").with_status(200).create_async().await;
+        let _em = err_server.mock("GET", "/api/translations/meta").with_status(500).create_async().await;
+        let err_mgr = crate::core::backend::BackendEndpointManager::new(vec![err_server.url()]);
+        assert!(fetch_translation_snapshot_with_manager(&err_mgr, get_http_client(), "", "", false, false).await.is_err());
+
+        // Meta invalid JSON returns Err
+        let mut bad_json = mockito::Server::new_async().await;
+        let _bp = bad_json.mock("GET", "/ping").with_status(200).create_async().await;
+        let _bm = bad_json.mock("GET", "/api/translations/meta").with_status(200).with_body("nope").create_async().await;
+        let bad_mgr = crate::core::backend::BackendEndpointManager::new(vec![bad_json.url()]);
+        assert!(fetch_translation_snapshot_with_manager(&bad_mgr, get_http_client(), "", "", false, false).await.is_err());
+    }
 }

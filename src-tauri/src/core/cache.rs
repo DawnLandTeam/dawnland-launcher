@@ -3898,4 +3898,81 @@ mod tests {
         assert_eq!(entry_size_no_symlinks(&file, true), 42);
         assert_eq!(entry_size_no_symlinks(dir.path(), false), 42);
     }
+
+    #[test]
+    fn test_run_targeted_gc_blocking_cleans_all_selected_targets() {
+        let dir = tempdir().unwrap();
+        let paths = build_test_paths(dir.path());
+        std::fs::create_dir_all(paths.versions_dir()).unwrap();
+
+        // Orphan pool object + stray temp files
+        let pool_ab = paths.pools_objects_dir().join("ab");
+        std::fs::create_dir_all(&pool_ab).unwrap();
+        let orphan_obj = pool_ab.join("abdeadbeef1111");
+        std::fs::write(&orphan_obj, vec![1u8; 256]).unwrap();
+        std::fs::write(pool_ab.join("stale.part"), vec![2u8; 64]).unwrap();
+        std::fs::write(paths.pools_objects_dir().join("stray.tmp"), vec![3u8; 32]).unwrap();
+
+        // Unreferenced version cache
+        let vc_old = paths.version_cache_dir().join("1.19.4");
+        std::fs::create_dir_all(&vc_old).unwrap();
+        std::fs::write(vc_old.join("1.19.4.jar"), vec![4u8; 512]).unwrap();
+
+        // Unreferenced shared asset index, object, log config, and library
+        let indexes_dir = paths.assets_dir().join("indexes");
+        let objects_cc = paths.assets_dir().join("objects").join("cc");
+        let log_configs_dir = paths.assets_dir().join("log_configs");
+        let orphan_lib = paths.libraries_dir().join("com/example/unused/1.0/unused-1.0.jar");
+        std::fs::create_dir_all(&indexes_dir).unwrap();
+        std::fs::create_dir_all(&objects_cc).unwrap();
+        std::fs::create_dir_all(&log_configs_dir).unwrap();
+        std::fs::create_dir_all(orphan_lib.parent().unwrap()).unwrap();
+        std::fs::write(indexes_dir.join("99.json"), vec![5u8; 48]).unwrap();
+        std::fs::write(objects_cc.join("cc0000000000"), vec![6u8; 72]).unwrap();
+        std::fs::write(log_configs_dir.join("old.xml"), vec![7u8; 24]).unwrap();
+        std::fs::write(&orphan_lib, vec![8u8; 128]).unwrap();
+
+        // Make targeted GC run with all four flags enabled
+        let report = run_targeted_gc_blocking(
+            &paths,
+            TargetedGcFlags {
+                pool_orphans: true,
+                mod_cache: true,
+                version_cache: true,
+                shared_assets_libraries: true,
+            },
+            true,
+        );
+        assert!(report.freed_bytes > 0);
+        assert!(report.removed_pool_objects >= 1 || report.removed_tmp_files >= 1);
+        assert_eq!(report.removed_version_caches, 1);
+        assert!(report.removed_assets >= 1);
+        assert_eq!(report.removed_libraries, 1);
+        assert!(!vc_old.exists());
+        assert!(!orphan_lib.exists());
+    }
+
+    #[test]
+    fn test_run_targeted_gc_blocking_noop_when_all_flags_false() {
+        let dir = tempdir().unwrap();
+        let paths = build_test_paths(dir.path());
+        std::fs::create_dir_all(paths.versions_dir()).unwrap();
+        let vc_old = paths.version_cache_dir().join("1.19.4");
+        std::fs::create_dir_all(&vc_old).unwrap();
+        std::fs::write(vc_old.join("1.19.4.jar"), vec![1u8; 64]).unwrap();
+
+        let report = run_targeted_gc_blocking(
+            &paths,
+            TargetedGcFlags {
+                pool_orphans: false,
+                mod_cache: false,
+                version_cache: false,
+                shared_assets_libraries: false,
+            },
+            true,
+        );
+        assert_eq!(report.freed_bytes, 0);
+        assert_eq!(report.removed_version_caches, 0);
+        assert!(vc_old.exists());
+    }
 }

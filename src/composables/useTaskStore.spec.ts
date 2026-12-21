@@ -337,4 +337,147 @@ describe('useTaskStore composable', () => {
 
     globalThis.removeEventListener('instance-assets-updated', eventSpy);
   });
+
+  it('covers preset asset kinds, Cancelling updates, Cancelled preset refresh, and forceCancelTask error', async () => {
+    const store = useTaskStore();
+    store.tasks.value = [];
+
+    const emitted: Array<{ instanceId: string; kinds: string[] }> = [];
+    const listener = (e: Event) => {
+      emitted.push((e as CustomEvent<{ instanceId: string; kinds: string[] }>).detail);
+    };
+    globalThis.addEventListener('instance-assets-updated', listener);
+
+    try {
+      progressCallback({
+        payload: {
+          id: 'preset-shader',
+          status: 'Completed',
+          task_type: { InstallPreset: { instance_id: 'i1', preset_name: 'S', asset_type: 'shaderpacks' } },
+        },
+      });
+      progressCallback({
+        payload: {
+          id: 'preset-res',
+          status: 'Completed',
+          task_type: { InstallPreset: { instance_id: 'i2', preset_name: 'R', asset_type: 'resourcepacks' } },
+        },
+      });
+      progressCallback({
+        payload: {
+          id: 'task-cancelling-trans',
+          status: 'Running',
+          task_type: { Generic: { name: 'G' } },
+        },
+      });
+      progressCallback({
+        payload: {
+          id: 'task-cancelling-trans',
+          status: 'Cancelling',
+          task_type: { Generic: { name: 'G' } },
+        },
+      });
+      progressCallback({
+        payload: {
+          id: 'preset-cancel',
+          status: 'Running',
+          task_type: { InstallPreset: { instance_id: 'i3', preset_name: 'P', asset_type: 'mods' } },
+        },
+      });
+      progressCallback({
+        payload: {
+          id: 'preset-cancel',
+          status: 'Cancelled',
+          progress: { current: 10, total: 100, step: 1, total_steps: 2, sub_tasks: [] },
+          task_type: { InstallPreset: { instance_id: 'i3', preset_name: 'P', asset_type: 'mods' } },
+        },
+      });
+      // New task arriving already Failed with preset progress
+      progressCallback({
+        payload: {
+          id: 'preset-new-fail',
+          status: 'Failed',
+          progress: { current: 20, total: 100, step: 1, total_steps: 2, sub_tasks: [] },
+          task_type: { InstallPreset: { instance_id: 'i4', preset_name: 'P2', asset_type: 'mods' } },
+        },
+      });
+      expect(emitted).toEqual([
+        { instanceId: 'i1', kinds: ['ShaderPack'] },
+        { instanceId: 'i2', kinds: ['ResourcePack'] },
+        { instanceId: 'i3', kinds: ['Mod'] },
+        { instanceId: 'i4', kinds: ['Mod'] },
+      ]);
+
+      vi.mocked(invoke).mockRejectedValueOnce(new Error('force cancel rejected'));
+      expect(await store.forceCancelTask('task-force-fail')).toBe(false);
+    } finally {
+      globalThis.removeEventListener('instance-assets-updated', listener);
+    }
+  });
+
+  it('merges live progress updates and deletions arriving during init', async () => {
+    vi.resetModules();
+    const { invoke: freshInvoke } = await import('@tauri-apps/api/core');
+    const { listen: freshListen } = await import('@tauri-apps/api/event');
+    const { useTaskStore: useFreshTaskStore } = await import('./useTaskStore');
+
+    let onProgress: ((e: { payload: unknown }) => void) | undefined;
+    let onDelete: ((e: { payload: string }) => void) | undefined;
+    let onInstancesChanged: (() => void) | undefined;
+
+    vi.mocked(freshListen).mockImplementation(async (event: string, cb: unknown) => {
+      if (event === 'task-progress-update') onProgress = cb as (e: { payload: unknown }) => void;
+      if (event === 'task-deleted') onDelete = cb as (e: { payload: string }) => void;
+      if (event === 'instances-changed') onInstancesChanged = cb as () => void;
+      return () => {};
+    });
+
+    let resolveHistory: (value: unknown) => void = () => {};
+    vi.mocked(freshInvoke).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveHistory = resolve; }),
+    );
+
+    const freshStore = useFreshTaskStore();
+    const initPromise = freshStore.init();
+    await vi.waitFor(() => {
+      expect(onInstancesChanged).toBeDefined();
+      expect(vi.mocked(freshInvoke)).toHaveBeenCalledWith('get_task_history');
+    });
+
+    // Simulate live events while get_task_history is in flight
+    onProgress?.({
+      payload: { id: 'newer', status: 'Completed', updated_at: 200, task_type: { Generic: { name: 'Newer' } } },
+    });
+    onProgress?.({
+      payload: { id: 'older', status: 'Running', updated_at: 10, task_type: { Generic: { name: 'Older' } } },
+    });
+    onProgress?.({
+      payload: { id: 'live-only', status: 'Running', updated_at: 50, task_type: { Generic: { name: 'LiveOnly' } } },
+    });
+    onDelete?.({ payload: 'deleted-during-init' });
+
+    const instancesSpy = vi.fn();
+    globalThis.addEventListener('instances-changed', instancesSpy);
+    try {
+      onInstancesChanged?.();
+      expect(instancesSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      globalThis.removeEventListener('instances-changed', instancesSpy);
+    }
+
+    resolveHistory([
+      { id: 'newer', status: 'Running', updated_at: 100, task_type: { Generic: { name: 'Newer' } } },
+      { id: 'older', status: 'Completed', updated_at: 99, task_type: { Generic: { name: 'Older' } } },
+      { id: 'deleted-during-init', status: 'Failed', updated_at: 10, task_type: { Generic: { name: 'Del' } } },
+      { id: 'hist-only', status: 'Completed', updated_at: 5, task_type: { Generic: { name: 'HistOnly' } } },
+    ]);
+    await initPromise;
+
+    const byId = new Map(freshStore.tasks.value.map((t) => [t.id, t]));
+    expect(byId.get('newer')?.status).toBe('Completed');
+    expect(byId.get('older')?.status).toBe('Completed');
+    expect(byId.has('deleted-during-init')).toBe(false);
+    expect(byId.has('live-only')).toBe(true);
+    expect(byId.has('hist-only')).toBe(true);
+  });
 });

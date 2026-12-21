@@ -1823,4 +1823,150 @@ mod tests {
         assert_eq!(scanned[0].width, Some(16));
         assert_eq!(scanned[0].height, Some(16));
     }
+
+    #[tokio::test]
+    async fn test_delete_screenshots_in_base_handles_invalid_and_real_files() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join(".minecraft");
+        let db = ScreenshotsDb::new(tmp.path().join("screenshots.db"))
+            .await
+            .unwrap();
+        let shot = base.join("versions/DelPack/screenshots/to_delete.png");
+        write_test_png(&shot, 32, 32);
+        let _thumb = generate_or_get_thumbnail_in_base(&base, "DelPack", "to_delete.png")
+            .await
+            .unwrap();
+        db.set_favorite("DelPack".to_string(), "to_delete.png".to_string(), true)
+            .await
+            .unwrap();
+
+        let res = delete_screenshots_in_base(
+            &base,
+            &db,
+            vec![
+                ScreenshotRef {
+                    instance_id: "../bad".to_string(),
+                    filename: "missing.png".to_string(),
+                },
+                ScreenshotRef {
+                    instance_id: "DelPack".to_string(),
+                    filename: "to_delete.png".to_string(),
+                },
+            ],
+        )
+        .await;
+        assert!(res.failed.iter().any(|e| e.filename == "missing.png"));
+        assert_eq!(res.deleted.len() + res.failed.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_export_sources_keys_and_copy_resolved_screenshots() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join(".minecraft");
+        let export_dir = tmp.path().join("export");
+        std::fs::create_dir_all(&export_dir).unwrap();
+        let s1 = base.join("versions/InstA/screenshots/shot.png");
+        let s2 = base.join("versions/InstB/screenshots/shot.png");
+        write_test_png(&s1, 16, 16);
+        write_test_png(&s2, 24, 24);
+        std::fs::write(export_dir.join("shot.png"), b"preexisting").unwrap();
+
+        // Single instance valid list
+        let (single_resolved, single_failed, single_multi) = resolve_export_sources(
+            &base,
+            vec![ScreenshotRef {
+                instance_id: "InstA".to_string(),
+                filename: "shot.png".to_string(),
+            }],
+        )
+        .await;
+        assert_eq!(single_resolved.len(), 1);
+        assert!(single_failed.is_empty());
+        assert!(!single_multi);
+
+        // Multi-instance plus missing item
+        let (mut multi_resolved, multi_failed, multi_flag) = resolve_export_sources(
+            &base,
+            vec![
+                ScreenshotRef {
+                    instance_id: "InstA".to_string(),
+                    filename: "shot.png".to_string(),
+                },
+                ScreenshotRef {
+                    instance_id: "InstB".to_string(),
+                    filename: "shot.png".to_string(),
+                },
+                ScreenshotRef {
+                    instance_id: "InstB".to_string(),
+                    filename: "absent.png".to_string(),
+                },
+            ],
+        )
+        .await;
+        assert!(multi_flag);
+        assert_eq!(multi_failed.len(), 1);
+
+        // Append nonexistent source path to exercise copy error handling
+        multi_resolved.push((
+            ScreenshotRef {
+                instance_id: "InstB".to_string(),
+                filename: "vanished.png".to_string(),
+            },
+            tmp.path().join("does-not-exist.png"),
+        ));
+
+        let mut used_names = load_existing_export_keys(&export_dir).await;
+        let mut copy_failed = Vec::new();
+        let exported = copy_resolved_screenshots(
+            &export_dir,
+            multi_resolved,
+            multi_flag,
+            &mut used_names,
+            &mut copy_failed,
+        )
+        .await;
+        assert_eq!(exported, 2);
+        assert_eq!(copy_failed.len(), 1);
+        assert_eq!(copy_failed[0].filename, "vanished.png");
+    }
+
+    #[tokio::test]
+    async fn test_collision_noop_rename_and_corrupt_thumbnail_errors() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join(".minecraft");
+        let db = ScreenshotsDb::new(tmp.path().join("screenshots.db"))
+            .await
+            .unwrap();
+        let ss_dir = base.join("versions/EdgePack/screenshots");
+        let ok_png = ss_dir.join("ok.png");
+        let bad_png = ss_dir.join("corrupt.png");
+        write_test_png(&ok_png, 20, 20);
+        std::fs::write(&bad_png, b"not a valid png stream").unwrap();
+        std::fs::create_dir_all(ss_dir.join("folder.png")).unwrap();
+        db.set_favorite("EdgePack".to_string(), "ok.png".to_string(), true)
+            .await
+            .unwrap();
+
+        // Directory masquerading as screenshot fails resolution
+        assert!(resolve_screenshot_path_in_base(&base, "EdgePack", "folder.png")
+            .await
+            .is_err());
+
+        // Same-name rename returns existing item with favorite preserved
+        let same = rename_screenshot_in_base(&base, &db, "EdgePack", "ok.png", "ok")
+            .await
+            .unwrap();
+        assert_eq!(same.filename, "ok.png");
+        assert!(same.is_favorite);
+
+        // Collision checks
+        assert!(!find_filename_collision(&ss_dir, "ok.png", "ok.png").await.unwrap());
+        assert!(!find_filename_collision(&ss_dir, "ok.png", "fresh.png").await.unwrap());
+        assert!(find_filename_collision(&ss_dir, "ok.png", "corrupt.png").await.unwrap());
+
+        // Corrupt image fails thumbnail decoding cleanly
+        assert!(generate_or_get_thumbnail_in_base(&base, "EdgePack", "corrupt.png")
+            .await
+            .is_err());
+    }
 }

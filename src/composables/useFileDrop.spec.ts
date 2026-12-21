@@ -188,4 +188,43 @@ describe('useFileDrop helpers & state', () => {
     expect(unlistenMock).toHaveBeenCalledTimes(1);
     spy.mockRestore();
   });
+
+  it('imports dropped files and emits instance-assets-updated event for succeeded items', async () => {
+    mockInvoke.mockResolvedValueOnce({
+      succeeded: [
+        { path: 'a.jar', kind: 'Mod' },
+        { path: 'b.zip', kind: 'ResourcePack' },
+      ],
+      failed: [],
+      skipped: [],
+    });
+
+    const events: InstanceAssetsUpdatedDetail[] = [];
+    const listener = (e: Event) => {
+      events.push((e as CustomEvent<InstanceAssetsUpdatedDetail>).detail);
+    };
+    globalThis.addEventListener(INSTANCE_ASSETS_UPDATED_EVENT, listener);
+    try {
+      const { importFilesToInstance } = useFileDrop();
+      const report = await importFilesToInstance('inst-drop', [
+        { path: 'a.jar', filename: 'a.jar', size: 1, isDir: false, kind: 'Mod' },
+        { path: 'b.unknown', filename: 'b.unknown', size: 1, isDir: false, kind: 'Unknown' },
+      ]);
+      expect(report.succeeded).toHaveLength(2);
+      expect(mockInvoke).toHaveBeenCalledWith('import_dropped_files_to_instance', {
+        instanceId: 'inst-drop',
+        items: [
+          { path: 'a.jar', kindOverride: 'Mod' },
+          { path: 'b.unknown', kindOverride: null },
+        ],
+        targetWorld: null,
+        overwrite: false,
+      });
+      expect(events).toEqual([
+        { instanceId: 'inst-drop', kinds: ['Mod', 'ResourcePack'] },
+      ]);
+    } finally {
+      globalThis.removeEventListener(INSTANCE_ASSETS_UPDATED_EVENT, listener);
+    }
+  });
 });
