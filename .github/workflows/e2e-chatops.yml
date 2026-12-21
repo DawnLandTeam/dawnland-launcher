@@ -184,8 +184,10 @@ jobs:
         shell: powershell
         run: |
           $sessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+          $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
           Write-Host "Runner User: $env:USERDOMAIN\$env:USERNAME"
           Write-Host "Windows SessionId: $sessionId"
+          Write-Host "Runner Elevated (Admin): $isAdmin"
 
           $wv2Keys = @(
             'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',

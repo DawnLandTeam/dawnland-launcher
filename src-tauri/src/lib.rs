@@ -255,9 +255,71 @@ async fn init_app_databases(app_handle: tauri::AppHandle, app_dir: std::path::Pa
     }
 }
 
-fn setup_main_window(app: &tauri::App) {
+#[cfg(feature = "e2e")]
+fn apply_e2e_webview_options<'a, R: tauri::Runtime, M: tauri::Manager<R>>(
+    mut builder: tauri::WebviewWindowBuilder<'a, R, M>,
+) -> tauri::WebviewWindowBuilder<'a, R, M> {
+    if let Some(data_dir) = std::env::var("DAWNLAND_E2E_WEBVIEW_DATA_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        builder = builder.data_directory(std::path::PathBuf::from(data_dir));
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some(port) = std::env::var("DAWNLAND_E2E_CDP_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+    {
+        let args = format!(
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port={port}"
+        );
+        tracing::info!("Configuring E2E WebView2 CDP port programmatically: {port}");
+        builder = builder.additional_browser_args(&args);
+    }
+
+    builder
+}
+
+#[cfg(not(feature = "e2e"))]
+fn apply_e2e_webview_options<'a, R: tauri::Runtime, M: tauri::Manager<R>>(
+    builder: tauri::WebviewWindowBuilder<'a, R, M>,
+) -> tauri::WebviewWindowBuilder<'a, R, M> {
+    builder
+}
+
+fn build_main_window(app: &tauri::App) -> Option<tauri::WebviewWindow> {
     use tauri::Manager;
-    let Some(window) = app.get_webview_window("main") else {
+    if let Some(existing) = app.get_webview_window("main") {
+        return Some(existing);
+    }
+    let window_config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .or_else(|| app.config().app.windows.first())?;
+    let builder = match tauri::WebviewWindowBuilder::from_config(app.handle(), window_config) {
+        Ok(b) => apply_e2e_webview_options(b),
+        Err(e) => {
+            tracing::error!("Failed to prepare main window builder from config: {:?}", e);
+            return None;
+        }
+    };
+    match builder.build() {
+        Ok(window) => Some(window),
+        Err(e) => {
+            tracing::error!("Failed to build main window: {:?}", e);
+            None
+        }
+    }
+}
+
+fn setup_main_window(app: &tauri::App) {
+    let Some(window) = build_main_window(app) else {
         return;
     };
     #[cfg(target_os = "windows")]

@@ -251,7 +251,9 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
       const env = { 
         ...process.env,
         WEBVIEW2_USER_DATA_FOLDER: ebWebViewDir,
-        WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --user-data-dir="${ebWebViewDir}"`,
+        WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
+        DAWNLAND_E2E_CDP_PORT: String(port),
+        DAWNLAND_E2E_WEBVIEW_DATA_DIR: ebWebViewDir,
         VITE_WEB_BACKEND_URL: mockBackend.baseUrl,
         VITE_WEB_BACKEND_FALLBACK_URL: '',
         DAWNLAND_E2E_APP_DATA_DIR: appDataDir,
@@ -323,12 +325,12 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
       }
 
       if (!browser) {
+        const exitInfo = childExitState.info;
         await forceKillChildProcess(childProcess, safeWorkerIndex);
         tauriLogStream.end();
         await mockBackend.close().catch(() => {});
         await new Promise(resolve => setTimeout(resolve, 300));
         const diag = persistAndReadTauriDiagnostics(e2eTempDir, tauriLogPath, safeWorkerIndex);
-        const exitInfo = childExitState.info;
         const exitSummary = exitInfo
           ? `Process exited early (code=${exitInfo.code}, signal=${exitInfo.signal}${exitInfo.spawnError ? `, spawnError=${exitInfo.spawnError}` : ''}). `
           : 'Process remained alive without opening CDP (on Windows CI, verify runner is not in Session 0 service mode and WebView2 Runtime is installed). ';
