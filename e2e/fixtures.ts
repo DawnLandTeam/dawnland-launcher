@@ -77,6 +77,68 @@ async function forceKillChildProcess(childProcess: ChildProcess, workerIndex?: n
   }
 }
 
+function readTail(filePath: string, maxChars: number): string {
+  try {
+    if (!fs.existsSync(filePath)) return '';
+    const content = fs.readFileSync(filePath, 'utf8');
+    return content.length > maxChars ? content.slice(-maxChars) : content;
+  } catch {
+    return '';
+  }
+}
+
+function persistAndReadTauriDiagnostics(
+  e2eTempDir: string,
+  tauriLogPath: string,
+  safeWorkerIndex: number,
+): string {
+  const sections: string[] = [];
+  const stdoutStderr = readTail(tauriLogPath, 8000).trim();
+  if (stdoutStderr) {
+    sections.push(`=== stdout/stderr (${path.basename(tauriLogPath)}) ===\n${stdoutStderr}`);
+  }
+
+  try {
+    const logsDir = path.join(e2eTempDir, '.dawnland', 'logs');
+    if (fs.existsSync(logsDir)) {
+      const logFiles = fs
+        .readdirSync(logsDir)
+        .filter((name) => name.startsWith('dawnland.log'))
+        .map((name) => {
+          const full = path.join(logsDir, name);
+          return { name, full, mtimeMs: fs.statSync(full).mtimeMs };
+        })
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+      if (logFiles.length > 0) {
+        const newest = logFiles[0];
+        const fileLog = readTail(newest.full, 4000).trim();
+        if (fileLog) {
+          sections.push(`=== launcher log (${newest.name}) ===\n${fileLog}`);
+        }
+      }
+    }
+  } catch {
+    // Best-effort diagnostic collection
+  }
+
+  const combined = sections.join('\n\n');
+  try {
+    const destLogPath = resolveSafePath(process.cwd(), 'e2e', `tauri-worker-${safeWorkerIndex}-last.log`);
+    fs.writeFileSync(
+      destLogPath,
+      combined || '[e2e] No stdout/stderr or .dawnland/logs/dawnland.log* output captured.\n',
+      'utf8',
+    );
+  } catch {
+    // Ignore write failure during teardown
+  }
+
+  if (!combined) {
+    return '(no Tauri stdout/stderr or .dawnland/logs/dawnland.log* output captured)';
+  }
+  return combined.length > 1200 ? combined.slice(-1200) : combined;
+}
+
 // Export helper function to wait for and dismiss startup updater modal
 export async function waitAndDismissUpdateModal(page: Page, timeoutMs = 7000) {
   // 1. Check and dismiss Privacy Policy if shown
@@ -216,6 +278,18 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
         childProcess.stderr.pipe(tauriLogStream);
       }
 
+      const childExitState: {
+        info: { code: number | null; signal: NodeJS.Signals | null; spawnError?: string } | null;
+      } = { info: null };
+      childProcess.on('error', (err) => {
+        childExitState.info = { code: null, signal: null, spawnError: err.message };
+      });
+      childProcess.on('exit', (code, signal) => {
+        if (!childExitState.info) {
+          childExitState.info = { code, signal };
+        }
+      });
+
       childProcess.on('close', () => {
         tauriLogStream.end();
       });
@@ -225,8 +299,13 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
       const maxRetries = 40;
       const retryDelay = 500;
       let lastError: unknown = null;
+      let attempts = 0;
 
       for (let i = 0; i < maxRetries; i++) {
+        attempts = i + 1;
+        if (childExitState.info !== null) {
+          break;
+        }
         try {
           // Force IPv4 loopback to avoid ECONNREFUSED ::1 issues on Node 17+
           browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 1500 });
@@ -235,16 +314,28 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
           lastError = e;
           // eslint-disable-next-line no-console
           const errMsg = e instanceof Error ? e.message.replace(/\n/g, ' | ') : String(e);
-          console.warn(`[e2e] Waiting for CDP port ${port}... (attempt ${i + 1}/${maxRetries}) - ${errMsg}`);
+          console.warn(`[e2e] Waiting for CDP port ${port}... (attempt ${attempts}/${maxRetries}) - ${errMsg}`);
+          if (childExitState.info !== null) {
+            break;
+          }
           await new Promise(resolve => setTimeout(resolve, retryDelay));
         }
       }
 
       if (!browser) {
         await forceKillChildProcess(childProcess, safeWorkerIndex);
+        tauriLogStream.end();
+        await mockBackend.close().catch(() => {});
+        await new Promise(resolve => setTimeout(resolve, 300));
+        const diag = persistAndReadTauriDiagnostics(e2eTempDir, tauriLogPath, safeWorkerIndex);
+        const exitInfo = childExitState.info;
+        const exitSummary = exitInfo
+          ? `Process exited early (code=${exitInfo.code}, signal=${exitInfo.signal}${exitInfo.spawnError ? `, spawnError=${exitInfo.spawnError}` : ''}). `
+          : 'Process remained alive without opening CDP (on Windows CI, verify runner is not in Session 0 service mode and WebView2 Runtime is installed). ';
         throw new Error(
-          `Failed to connect to CDP port ${port} after ${maxRetries} attempts. ` +
-          `Last error: ${lastError instanceof Error ? lastError.message : String(lastError)}`
+          `Failed to connect to CDP port ${port} after ${attempts} attempt(s). ${exitSummary}` +
+          `Last error: ${lastError instanceof Error ? lastError.message : String(lastError)}\n` +
+          `Recent Tauri diagnostics:\n${diag}`
         );
       }
 
@@ -261,7 +352,14 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
 
       if (!defaultContext || !page) {
         await forceKillChildProcess(childProcess, safeWorkerIndex);
-        throw new Error(`Failed to attach to default CDP context/page after waiting. App may have crashed or failed to load Webview.`);
+        tauriLogStream.end();
+        await mockBackend.close().catch(() => {});
+        await new Promise(resolve => setTimeout(resolve, 300));
+        const diag = persistAndReadTauriDiagnostics(e2eTempDir, tauriLogPath, safeWorkerIndex);
+        throw new Error(
+          `Failed to attach to default CDP context/page after waiting. App may have crashed or failed to load Webview.\n` +
+          `Recent Tauri diagnostics:\n${diag}`
+        );
       }
 
       page.on('console', msg => {
