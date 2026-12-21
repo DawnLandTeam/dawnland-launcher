@@ -100,10 +100,924 @@ impl InstallModpackTask {
     }
 }
 
+struct ModpackTaskBuildCtx<'a> {
+    instance_name: &'a str,
+    instance_dir: &'a std::path::Path,
+    project_id: &'a Option<String>,
+    existing_assets_map: &'a std::collections::HashMap<String, crate::models::instance::AssetRecord>,
+    naming_settings: &'a crate::core::settings::LauncherSettings,
+    mc_version: &'a str,
+    loader: &'a str,
+}
+
+async fn ensure_modpack_not_running(
+    ctx: &TaskContext,
+    instance_name: &str,
+    temp_dir: &std::path::Path,
+) -> Result<(), TaskError> {
+    if let Some(running_state) = ctx
+        .app_handle
+        .try_state::<crate::core::launcher::RunningInstances>()
+    {
+        if running_state.is_instance_running(instance_name).await {
+            let _ = tokio::fs::remove_dir_all(temp_dir).await;
+            return Err(TaskError::ExecutionError("GAME_IS_RUNNING".to_string()));
+        }
+    }
+    Ok(())
+}
+
+async fn ensure_modpack_not_cancelled(
+    ctx: &TaskContext,
+    temp_dir: &std::path::Path,
+) -> Result<(), TaskError> {
+    if ctx.is_cancelled() {
+        tracing::warn!("Modpack installation cancelled, cleaning up...");
+        let _ = tokio::fs::remove_dir_all(temp_dir).await;
+        return Err(TaskError::ExecutionError(
+            "Installation cancelled by user".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_modpack_loader_enum(loader: &str) -> Option<crate::models::instance::LoaderType> {
+    let lower = loader.to_lowercase();
+    if lower.contains("neoforge") {
+        Some(crate::models::instance::LoaderType::NeoForge)
+    } else if lower.contains("forge") {
+        Some(crate::models::instance::LoaderType::Forge)
+    } else if lower.contains("fabric") {
+        Some(crate::models::instance::LoaderType::Fabric)
+    } else if lower.contains("quilt") {
+        Some(crate::models::instance::LoaderType::Quilt)
+    } else {
+        Some(crate::models::instance::LoaderType::Vanilla)
+    }
+}
+
+async fn load_existing_assets_map(
+    instance_dir: &std::path::Path,
+) -> std::collections::HashMap<String, crate::models::instance::AssetRecord> {
+    let assets_json_path = instance_dir.join("assets.json");
+    if !assets_json_path.exists() {
+        return std::collections::HashMap::new();
+    }
+    tokio::fs::read_to_string(&assets_json_path)
+        .await
+        .ok()
+        .and_then(|c| serde_json::from_str::<crate::models::instance::AssetManifest>(&c).ok())
+        .map(|m| m.assets)
+        .unwrap_or_default()
+}
+
+async fn load_existing_manifest(
+    assets_path: &std::path::Path,
+) -> crate::models::instance::AssetManifest {
+    if !assets_path.exists() {
+        return crate::models::instance::AssetManifest::default();
+    }
+    tokio::fs::read_to_string(assets_path)
+        .await
+        .ok()
+        .and_then(|c| serde_json::from_str(&c).ok())
+        .unwrap_or_default()
+}
+
+type ModpackTranslationSpec = (
+    crate::models::instance::AssetCategory,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+async fn lookup_modpack_translations(
+    source: &'static str,
+    specs: Vec<ModpackTranslationSpec>,
+) -> Vec<Option<crate::core::translation::TranslationLookupResult>> {
+    let fallback_len = specs.len();
+    tokio::task::spawn_blocking(move || {
+        let session = crate::core::translation::TranslationDb::open_default()
+            .and_then(|d| d.open_lookup_session())
+            .ok();
+        specs
+            .into_iter()
+            .map(|(cat, pid, slug, title)| {
+                session.as_ref().and_then(|s| {
+                    s.lookup(
+                        &cat,
+                        Some(source),
+                        pid.as_deref().filter(|p| !p.is_empty()),
+                        slug.as_deref(),
+                        None,
+                        title.as_deref(),
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_else(|_| vec![None; fallback_len])
+}
+
+fn plan_safe_modpack_filename(
+    build_ctx: &ModpackTaskBuildCtx<'_>,
+    category: &crate::models::instance::AssetCategory,
+    orig_filename: &str,
+    source: &str,
+    meta: (Option<&str>, Option<&str>),
+    zh_opt: Option<&crate::core::translation::TranslationLookupResult>,
+    used_names: &mut std::collections::HashSet<String>,
+) -> String {
+    let (slug_opt, title_opt) = meta;
+    let planned = plan_modpack_filename(
+        build_ctx.naming_settings,
+        category,
+        orig_filename,
+        source,
+        slug_opt,
+        title_opt,
+        Some(build_ctx.mc_version),
+        Some(build_ctx.loader),
+        zh_opt,
+        used_names,
+    );
+    if !crate::core::fs_utils::is_safe_single_name(&planned) {
+        tracing::warn!(
+            "Unsafe planned modpack filename '{}', falling back to original: {}",
+            planned,
+            orig_filename
+        );
+        return orig_filename.to_string();
+    }
+    planned
+}
+
+fn build_curseforge_single_task(
+    build_ctx: &ModpackTaskBuildCtx<'_>,
+    file: crate::core::modrinth::UnifiedModFile,
+    lookup: (String, Option<String>, Option<String>),
+    zh_opt: Option<crate::core::translation::TranslationLookupResult>,
+    used_filenames: &mut std::collections::HashSet<String>,
+) -> Option<DownloadTask> {
+    let (cf_pid, slug_opt, title_opt) = lookup;
+    if !crate::core::fs_utils::is_safe_single_name(&file.filename) {
+        tracing::warn!(
+            "Skipping unsafe CurseForge mod filename in modpack: {}",
+            file.filename
+        );
+        return None;
+    }
+
+    let orig_filename = file.filename.clone();
+    let orig_rel_path = format!("mods/{}", orig_filename);
+    let category = determine_asset_category(&orig_rel_path);
+    let final_enabled_name = plan_safe_modpack_filename(
+        build_ctx,
+        &category,
+        &orig_filename,
+        "curseforge",
+        (slug_opt.as_deref(), title_opt.as_deref()),
+        zh_opt.as_ref(),
+        used_filenames,
+    );
+    let final_rel_enabled = format!("mods/{}", final_enabled_name);
+    let is_disabled = is_modpack_asset_disabled(
+        build_ctx.instance_dir,
+        build_ctx.existing_assets_map,
+        &orig_rel_path,
+        &orig_filename,
+        &final_rel_enabled,
+    );
+
+    let disk_filename = if is_disabled {
+        format!("{}.disable", final_enabled_name)
+    } else {
+        final_enabled_name
+    };
+    let dest = build_ctx.instance_dir.join("mods").join(&disk_filename);
+    if !dest.starts_with(build_ctx.instance_dir) {
+        tracing::warn!(
+            "Modpack destination path escapes instance directory: {:?}",
+            dest
+        );
+        return None;
+    }
+
+    let download_url_clone = file.download_url.clone();
+    let hash_clone = file.hash.clone();
+    let file_id_str = file.id.to_string();
+    let record_pid = if !cf_pid.is_empty() {
+        Some(cf_pid)
+    } else {
+        build_ctx.project_id.clone()
+    };
+
+    Some(
+        DownloadTask::new(
+            file.download_url,
+            dest.to_string_lossy().to_string(),
+            file.hash,
+            file.file_size,
+        )
+        .with_asset_record(
+            build_ctx.instance_name.to_string(),
+            final_rel_enabled,
+            crate::models::instance::AssetRecord {
+                category,
+                source_type: crate::models::instance::AssetSourceType::CurseForge,
+                project_id: record_pid,
+                version_id: Some(file_id_str),
+                download_url: Some(download_url_clone),
+                hash_sha1: hash_clone,
+                hash_sha512: None,
+                size: file.file_size,
+                enabled: !is_disabled,
+                managed_by_modpack: true,
+                original_filename: Some(orig_filename),
+                original_rel_path: Some(orig_rel_path),
+                display_name_zh: zh_opt.map(|l| l.zh_short_name),
+            },
+        ),
+    )
+}
+
+async fn resolve_curseforge_modpack_context(
+    ctx_resolve: &TaskContext,
+    ctx: &TaskContext,
+    temp_dir: &std::path::Path,
+    manifest: crate::core::modpack::CfManifest,
+    base_ctx: &ModpackTaskBuildCtx<'_>,
+) -> Result<ModpackResumeContext, TaskError> {
+    ctx_resolve
+        .update_progress(0, 100, "Resolving CurseForge download links...")
+        .await;
+
+    let mc_version = manifest.minecraft.version.clone();
+    let loader = manifest
+        .minecraft
+        .mod_loaders
+        .first()
+        .map(|l| l.id.clone())
+        .unwrap_or_default();
+    let mp_version = manifest.version.clone();
+
+    let mut file_id_to_cf_pid: std::collections::HashMap<u32, u32> =
+        std::collections::HashMap::new();
+    let mut unique_cf_pids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for mf in &manifest.files {
+        file_id_to_cf_pid.insert(mf.file_id, mf.project_id);
+        unique_cf_pids.insert(mf.project_id as i64);
+    }
+
+    let file_ids: Vec<u32> = manifest.files.iter().map(|f| f.file_id).collect();
+    let resolved_files = get_cf_files_batch(file_ids)
+        .await
+        .map_err(TaskError::ExecutionError)?;
+
+    ensure_modpack_not_cancelled(ctx, temp_dir).await?;
+
+    let cf_projects = crate::core::curseforge::get_cf_projects_batch(
+        unique_cf_pids.into_iter().collect(),
+    )
+    .await
+    .unwrap_or_default();
+    let cf_proj_map: std::collections::HashMap<String, crate::core::modrinth::UnifiedModProject> =
+        cf_projects
+            .into_iter()
+            .map(|p| (p.project_id.clone(), p))
+            .collect();
+
+    let lookup_specs: Vec<_> = resolved_files
+        .iter()
+        .map(|file| {
+            let cf_pid = file
+                .id
+                .parse::<u32>()
+                .ok()
+                .and_then(|fid| file_id_to_cf_pid.get(&fid).copied())
+                .map(|p| p.to_string())
+                .unwrap_or_default();
+            let proj = cf_proj_map.get(&cf_pid);
+            (
+                cf_pid,
+                proj.map(|p| p.slug.clone()),
+                proj.map(|p| p.title.clone()),
+            )
+        })
+        .collect();
+
+    let trans_specs: Vec<ModpackTranslationSpec> = lookup_specs
+        .iter()
+        .map(|(pid, slug, title)| {
+            (
+                crate::models::instance::AssetCategory::Mod,
+                Some(pid.clone()),
+                slug.clone(),
+                title.clone(),
+            )
+        })
+        .collect();
+    let zh_lookups = lookup_modpack_translations("curseforge", trans_specs).await;
+
+    let build_ctx = ModpackTaskBuildCtx {
+        mc_version: &mc_version,
+        loader: &loader,
+        ..*base_ctx
+    };
+    let mut used_filenames = std::collections::HashSet::new();
+    let tasks = resolved_files
+        .into_iter()
+        .zip(lookup_specs)
+        .zip(zh_lookups)
+        .filter_map(|((file, lookup), zh_opt)| {
+            build_curseforge_single_task(&build_ctx, file, lookup, zh_opt, &mut used_filenames)
+        })
+        .collect();
+
+    Ok(ModpackResumeContext {
+        mc_version,
+        loader,
+        tasks,
+        overrides_folder: manifest.overrides,
+        modpack_version: mp_version,
+        modpack_type: "CurseForge".to_string(),
+    })
+}
+
+fn resolve_modrinth_loader_string(deps: &crate::core::modpack::ModrinthDependencies) -> String {
+    if let Some(forge) = &deps.forge {
+        format!("forge-{}", forge)
+    } else if let Some(fabric) = &deps.fabric_loader {
+        format!("fabric-{}", fabric)
+    } else if let Some(neoforge) = &deps.neoforge {
+        format!("neoforge-{}", neoforge)
+    } else {
+        String::new()
+    }
+}
+
+type ModrinthFileMeta = (
+    crate::models::instance::AssetCategory,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+);
+
+fn build_modrinth_single_task(
+    build_ctx: &ModpackTaskBuildCtx<'_>,
+    file: crate::core::modpack::ModrinthModFile,
+    meta: ModrinthFileMeta,
+    zh_opt: Option<crate::core::translation::TranslationLookupResult>,
+    hash_map: &mut std::collections::HashMap<String, crate::core::translation::HashMappingEntry>,
+    used_by_dir: &mut std::collections::HashMap<String, std::collections::HashSet<String>>,
+) -> Option<DownloadTask> {
+    let (cat, pid_opt, slug_opt, title_opt, orig_filename) = meta;
+    if !crate::core::fs_utils::is_safe_relative_path(&file.path) {
+        tracing::warn!(
+            "Skipping unsafe Modrinth file path in modpack: {}",
+            file.path
+        );
+        return None;
+    }
+    let url = file.downloads.first()?;
+
+    let orig_rel_path = file.path.replace("\\", "/");
+    let (parent_rel, _) = orig_rel_path
+        .rsplit_once('/')
+        .unwrap_or(("", orig_filename.as_str()));
+    let dir_used = used_by_dir.entry(parent_rel.to_string()).or_default();
+
+    let final_enabled_name = plan_safe_modpack_filename(
+        build_ctx,
+        &cat,
+        &orig_filename,
+        "modrinth",
+        (slug_opt.as_deref(), title_opt.as_deref()),
+        zh_opt.as_ref(),
+        dir_used,
+    );
+    let final_rel_enabled = if parent_rel.is_empty() {
+        final_enabled_name
+    } else {
+        format!("{}/{}", parent_rel, final_enabled_name)
+    };
+
+    let is_disabled = is_modpack_asset_disabled(
+        build_ctx.instance_dir,
+        build_ctx.existing_assets_map,
+        &orig_rel_path,
+        &orig_filename,
+        &final_rel_enabled,
+    );
+    let disk_rel = if is_disabled {
+        format!("{}.disable", final_rel_enabled)
+    } else {
+        final_rel_enabled.clone()
+    };
+    let dest = build_ctx.instance_dir.join(&disk_rel);
+    if !dest.starts_with(build_ctx.instance_dir) {
+        tracing::warn!(
+            "Modpack destination path escapes instance directory: {:?}",
+            dest
+        );
+        return None;
+    }
+
+    let hash = file.hashes.get("sha1").cloned();
+    let version_id_opt = hash
+        .as_deref()
+        .and_then(|s| hash_map.remove(&s.to_ascii_lowercase()))
+        .and_then(|h| h.version_id);
+    let hash_clone = hash.clone();
+    let url_clone = url.clone();
+
+    Some(
+        DownloadTask::new(
+            url.clone(),
+            dest.to_string_lossy().to_string(),
+            hash,
+            Some(file.file_size),
+        )
+        .with_asset_record(
+            build_ctx.instance_name.to_string(),
+            final_rel_enabled,
+            crate::models::instance::AssetRecord {
+                category: cat,
+                source_type: crate::models::instance::AssetSourceType::Modrinth,
+                project_id: pid_opt,
+                version_id: version_id_opt,
+                download_url: Some(url_clone),
+                hash_sha1: hash_clone,
+                hash_sha512: file.hashes.get("sha512").cloned(),
+                size: Some(file.file_size),
+                enabled: !is_disabled,
+                managed_by_modpack: true,
+                original_filename: Some(orig_filename),
+                original_rel_path: Some(orig_rel_path),
+                display_name_zh: zh_opt.map(|l| l.zh_short_name),
+            },
+        ),
+    )
+}
+
+async fn resolve_modrinth_modpack_context(
+    manifest: crate::core::modpack::ModrinthManifest,
+    base_ctx: &ModpackTaskBuildCtx<'_>,
+) -> Result<ModpackResumeContext, TaskError> {
+    let mc_version = manifest.dependencies.minecraft.clone();
+    let loader = resolve_modrinth_loader_string(&manifest.dependencies);
+    let mp_version = manifest.version_id.clone();
+
+    let all_sha1s: Vec<String> = manifest
+        .files
+        .iter()
+        .filter_map(|f| f.hashes.get("sha1").map(|s| s.to_ascii_lowercase()))
+        .collect();
+    let mut hash_map = resolve_modrinth_pack_hashes(&all_sha1s).await;
+
+    let lookup_inputs: Vec<ModrinthFileMeta> = manifest
+        .files
+        .iter()
+        .map(|f| {
+            let rel = f.path.replace("\\", "/");
+            let cat = determine_asset_category(&rel);
+            let hm = f
+                .hashes
+                .get("sha1")
+                .and_then(|s| hash_map.get(&s.to_ascii_lowercase()));
+            let orig_name = std::path::Path::new(&rel)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            (
+                cat,
+                hm.map(|h| h.project_id.clone()),
+                hm.map(|h| h.slug.clone()),
+                hm.and_then(|h| h.raw_name.clone()),
+                orig_name,
+            )
+        })
+        .collect();
+
+    let trans_specs: Vec<ModpackTranslationSpec> = lookup_inputs
+        .iter()
+        .map(|(cat, pid, slug, title, _)| (cat.clone(), pid.clone(), slug.clone(), title.clone()))
+        .collect();
+    let zh_lookups = lookup_modpack_translations("modrinth", trans_specs).await;
+
+    let build_ctx = ModpackTaskBuildCtx {
+        mc_version: &mc_version,
+        loader: &loader,
+        ..*base_ctx
+    };
+    let mut used_by_dir = std::collections::HashMap::new();
+    let tasks = manifest
+        .files
+        .into_iter()
+        .zip(lookup_inputs)
+        .zip(zh_lookups)
+        .filter_map(|((file, meta), zh_opt)| {
+            build_modrinth_single_task(
+                &build_ctx,
+                file,
+                meta,
+                zh_opt,
+                &mut hash_map,
+                &mut used_by_dir,
+            )
+        })
+        .collect();
+
+    Ok(ModpackResumeContext {
+        mc_version,
+        loader,
+        tasks,
+        overrides_folder: "overrides".to_string(),
+        modpack_version: mp_version,
+        modpack_type: "Modrinth".to_string(),
+    })
+}
+
+async fn extract_and_resolve_modpack_context(
+    ctx: &TaskContext,
+    options: &InstallModpackOptions,
+    instance_dir: &std::path::Path,
+    temp_dir: &std::path::Path,
+) -> Result<ModpackResumeContext, TaskError> {
+    let ctx_extract = ctx.with_sub_task("extract_modpack");
+    ctx_extract
+        .update_progress(0, 100, "Extracting modpack archive...")
+        .await;
+    ensure_modpack_not_running(ctx, &options.instance_name, temp_dir).await?;
+
+    extract_zip(PathBuf::from(&options.zip_path), temp_dir.to_path_buf())
+        .await
+        .map_err(|e| {
+            tracing::error!(target: "frontend", "Failed to extract modpack zip: {}", e);
+            TaskError::ExecutionError(e.to_string())
+        })?;
+
+    ctx_extract
+        .update_progress(100, 100, "Extract complete")
+        .await;
+    ensure_modpack_not_cancelled(ctx, temp_dir).await?;
+
+    let ctx_resolve = ctx.with_sub_task("resolve_mods");
+    ctx_resolve
+        .update_progress(0, 100, "Reading modpack manifest...")
+        .await;
+
+    let modpack = parse_modpack_manifest(temp_dir).await.map_err(|e| {
+        tracing::error!(target: "frontend", "Failed to parse modpack manifest: {}", e);
+        TaskError::ExecutionError(e.to_string())
+    })?;
+
+    let existing_assets_map = load_existing_assets_map(instance_dir).await;
+    let naming_settings = crate::core::settings::get_launcher_settings().await;
+    let base_ctx = ModpackTaskBuildCtx {
+        instance_name: &options.instance_name,
+        instance_dir,
+        project_id: &options.project_id,
+        existing_assets_map: &existing_assets_map,
+        naming_settings: &naming_settings,
+        mc_version: "",
+        loader: "",
+    };
+
+    let context = match modpack {
+        ModpackType::CurseForge(manifest) => {
+            resolve_curseforge_modpack_context(&ctx_resolve, ctx, temp_dir, manifest, &base_ctx)
+                .await?
+        }
+        ModpackType::Modrinth(manifest) => {
+            resolve_modrinth_modpack_context(manifest, &base_ctx).await?
+        }
+    };
+
+    ctx.set_context_data(&context).await;
+    ctx_resolve
+        .update_progress(100, 100, "Manifest resolved")
+        .await;
+    Ok(context)
+}
+
+async fn save_early_modpack_config(
+    instance_dir: &std::path::Path,
+    project_id: &Option<String>,
+    resume: &ModpackResumeContext,
+) {
+    if !instance_dir.join("dlml.json").exists() {
+        return;
+    }
+    let loader_enum = resolve_modpack_loader_enum(&resume.loader);
+    let _ = crate::core::launcher::update_instance_config(instance_dir, |config| {
+        config.mc_version = Some(resume.mc_version.clone());
+        config.loader_type = loader_enum;
+        config.modpack_project_id = project_id.clone();
+        config.modpack_type = Some(resume.modpack_type.clone());
+        config.modpack_version = Some(resume.modpack_version.clone());
+    })
+    .await;
+}
+
+fn spawn_modpack_icon_cache(
+    ctx: &TaskContext,
+    instance_name: &str,
+    instance_dir: &std::path::Path,
+    modpack_type: &str,
+    project_id: &Option<String>,
+) {
+    let clean_pid = project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    let icon_generation = crate::core::instance_icon::advance_instance_icon_generation(
+        instance_name,
+        Some(modpack_type),
+        clean_pid,
+    );
+    if let Some(pid) = clean_pid {
+        crate::core::instance_icon::spawn_cache_modpack_icon(
+            ctx.app_handle.clone(),
+            crate::core::instance_icon::IconBackfillCandidate {
+                instance_id: instance_name.to_string(),
+                instance_dir: instance_dir.to_path_buf(),
+                modpack_type: modpack_type.to_string(),
+                project_id: pid.to_string(),
+            },
+            icon_generation,
+        );
+    }
+}
+
+async fn run_modpack_batch_download(
+    tasks: Vec<DownloadTask>,
+    ctx_download_mods: TaskContext,
+) -> Result<(), TaskError> {
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    if let Err(e) = run_batch_download_task(tasks, ctx_download_mods.clone()).await {
+        if ctx_download_mods.is_cancelled() {
+            tracing::warn!("Modpack installation cancelled during batch download, cleaning up...");
+            return Err(TaskError::ExecutionError(
+                "Installation cancelled by user".to_string(),
+            ));
+        }
+        tracing::warn!("Installation failed during batch download. Temp dir preserved for resume.");
+        return Err(TaskError::ExecutionError(e));
+    }
+    Ok(())
+}
+
+async fn write_modpack_version_json(
+    base_dir: &std::path::Path,
+    instance_dir: &std::path::Path,
+    instance_name: &str,
+    mc_version: &str,
+    inherits_from: &str,
+) -> Result<(), TaskError> {
+    let mut version_json_map = serde_json::Map::new();
+    version_json_map.insert("id".to_string(), serde_json::json!(instance_name));
+    version_json_map.insert("type".to_string(), serde_json::json!("release"));
+
+    let settings = crate::core::settings::get_launcher_settings_sync();
+    let dawnland_cache = crate::core::mojang::get_dawnland_cache();
+    if !settings.enable_instance_inheritance {
+        crate::core::utils::flatten_instance_json_recursive(inherits_from, &mut version_json_map)
+            .await
+            .map_err(TaskError::ExecutionError)?;
+        version_json_map.insert("clientVersion".to_string(), serde_json::json!(mc_version));
+        let source_jar = dawnland_cache
+            .join(mc_version)
+            .join(format!("{}.jar", mc_version));
+        if source_jar.exists() {
+            let target_jar = instance_dir.join(format!("{}.jar", instance_name));
+            let _ = tokio::fs::copy(&source_jar, &target_jar).await;
+        }
+    } else {
+        version_json_map.insert("inheritsFrom".to_string(), serde_json::json!(inherits_from));
+        let versions_dir = base_dir.join("versions");
+        copy_cached_version_dir(&dawnland_cache, &versions_dir, mc_version).await;
+        if inherits_from != mc_version {
+            copy_cached_version_dir(&dawnland_cache, &versions_dir, inherits_from).await;
+        }
+    }
+
+    let version_json = serde_json::Value::Object(version_json_map);
+    if let Ok(json_str) = serde_json::to_string_pretty(&version_json) {
+        tokio::fs::write(
+            instance_dir.join(format!("{}.json", instance_name)),
+            json_str,
+        )
+        .await
+        .map_err(|e| TaskError::ExecutionError(e.to_string()))?;
+    }
+    Ok(())
+}
+
+async fn copy_cached_version_dir(
+    dawnland_cache: &std::path::Path,
+    versions_dir: &std::path::Path,
+    version_id: &str,
+) {
+    let src = dawnland_cache.join(version_id);
+    let dest = versions_dir.join(version_id);
+    if src.exists() && !dest.exists() {
+        let _ = crate::core::utils::copy_dir_all(&src, &dest).await;
+    }
+}
+
+async fn apply_modpack_overrides(
+    ctx: &TaskContext,
+    temp_dir: &std::path::Path,
+    instance_dir: &std::path::Path,
+    overrides_folder: &str,
+) -> Result<(), TaskError> {
+    let ctx_overrides = ctx.with_sub_task("apply_overrides");
+    ctx_overrides
+        .update_progress(0, 100, "Applying overrides...")
+        .await;
+
+    let overrides_dir = temp_dir.join(overrides_folder);
+    if overrides_dir.exists() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(u64, u64, String)>(64);
+        let ctx_overrides_clone = ctx_overrides.clone();
+        let progress_task = tokio::spawn(async move {
+            while let Some((current, total, detail)) = rx.recv().await {
+                let msg = format!("Applying overrides ({}/{}) - {}", current, total, detail);
+                ctx_overrides_clone.update_progress(current, total, &msg).await;
+            }
+        });
+
+        let copied = copy_overrides_with_progress(
+            temp_dir,
+            instance_dir,
+            overrides_folder,
+            Some(ctx.cancel_token.clone()),
+            Some(tx),
+        )
+        .await
+        .map_err(|e| TaskError::ExecutionError(e.to_string()))?;
+        let _ = progress_task.await;
+        tracing::info!("Applied {} override files to {:?}", copied, instance_dir);
+    }
+
+    ctx_overrides
+        .update_progress(100, 100, "Overrides applied")
+        .await;
+    Ok(())
+}
+
+async fn cleanup_legacy_modpack_files(
+    instance_dir: &std::path::Path,
+    expected_mod_paths: &std::collections::HashSet<String>,
+) {
+    let legacy_path = instance_dir.join("modpack_files.json");
+    if !legacy_path.exists() {
+        return;
+    }
+    let old_files = tokio::fs::read_to_string(&legacy_path)
+        .await
+        .ok()
+        .and_then(|c| serde_json::from_str::<Vec<String>>(&c).ok())
+        .unwrap_or_default();
+
+    for old_file in old_files {
+        cleanup_single_legacy_modpack_file(instance_dir, &old_file, expected_mod_paths).await;
+    }
+    let _ = tokio::fs::remove_file(&legacy_path).await;
+}
+
+async fn cleanup_single_legacy_modpack_file(
+    instance_dir: &std::path::Path,
+    old_file: &str,
+    expected_mod_paths: &std::collections::HashSet<String>,
+) {
+    if !crate::core::fs_utils::is_safe_relative_path(old_file) {
+        tracing::warn!(
+            "Skipping unsafe legacy modpack file path during cleanup: {}",
+            old_file
+        );
+        return;
+    }
+    let file_path = instance_dir.join(old_file);
+    let Some(filename) = file_path.file_name() else {
+        return;
+    };
+    let name_str = filename.to_string_lossy().to_string();
+    let base_name = name_str.trim_end_matches(".disable");
+
+    let is_expected = expected_mod_paths.iter().any(|expected| {
+        let expected_name = std::path::Path::new(expected)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        expected_name.trim_end_matches(".disable") == base_name
+    });
+    if is_expected {
+        return;
+    }
+
+    tracing::info!(
+        "Update legacy cleanup: Deleting outdated modpack mod {}",
+        old_file
+    );
+    let _ = tokio::fs::remove_file(&file_path).await;
+    let _ = tokio::fs::remove_file(file_path.with_file_name(format!("{}.disable", base_name))).await;
+    let _ = tokio::fs::remove_file(file_path.with_file_name(base_name)).await;
+}
+
+async fn write_modpack_assets_manifest(
+    instance_dir: &std::path::Path,
+    assets_path: &std::path::Path,
+    manifest: &crate::models::instance::AssetManifest,
+) {
+    tracing::info!("Writing updated assets manifest to {:?}", assets_path);
+    let _lock = crate::core::manager::MANIFEST_LOCK.lock().await;
+    if let Ok(json_str) = serde_json::to_string_pretty(manifest) {
+        let temp_assets_path = instance_dir.join(format!(
+            ".assets_{}.json.tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
+        if tokio::fs::write(&temp_assets_path, json_str).await.is_ok() {
+            let _ = tokio::fs::rename(&temp_assets_path, assets_path).await;
+        }
+    }
+}
+
+async fn maybe_apply_override_renames(instance_dir: &std::path::Path, instance_name: &str) {
+    let post_settings = crate::core::settings::get_launcher_settings().await;
+    if !post_settings.experimental.enable_auto_rename_resources
+        || crate::core::settings::resolve_active_template(&post_settings) == "{stem}{ext}"
+    {
+        return;
+    }
+    let Ok(Ok(db)) =
+        tokio::task::spawn_blocking(crate::core::translation::TranslationDb::open_default).await
+    else {
+        return;
+    };
+    let Ok(plan) = crate::core::resource_rename_ops::build_rename_plan_for_instance(
+        instance_dir,
+        instance_name,
+        &post_settings,
+        &db,
+        false,
+        None,
+    )
+    .await
+    else {
+        return;
+    };
+    let _ = crate::core::resource_rename_ops::execute_rename_plan_in_instance(
+        instance_dir,
+        &plan,
+        None,
+    )
+    .await;
+}
+
+async fn finalize_modpack_config(
+    instance_dir: &std::path::Path,
+    options: &InstallModpackOptions,
+    resume: &ModpackResumeContext,
+) {
+    tracing::info!(
+        "Updating instance configuration to Ready for: {}",
+        options.instance_name
+    );
+    let loader_enum = resolve_modpack_loader_enum(&resume.loader);
+    let server_id = options.server_id.clone();
+    let pack_version_id = options.pack_version_id.clone();
+    let pack_file_name = options.pack_file_name.clone();
+
+    let _ = crate::core::launcher::update_instance_config(instance_dir, |config| {
+        config.set_status(crate::core::launcher::InstanceStatus::Ready);
+        config.mc_version = Some(resume.mc_version.clone());
+        config.loader_type = loader_enum;
+        config.modpack_project_id = options.project_id.clone();
+        config.modpack_type = Some(resume.modpack_type.clone());
+        config.modpack_version = Some(resume.modpack_version.clone());
+        if pack_version_id.is_some() {
+            config.pack_version_id = pack_version_id;
+        }
+        if pack_file_name.is_some() {
+            config.pack_file_name = pack_file_name;
+        }
+        if server_id.is_some() {
+            config.server_id = server_id;
+        }
+    })
+    .await;
+}
+
 #[async_trait::async_trait]
 impl ExecutableTask for InstallModpackTask {
     async fn execute(&self, ctx: TaskContext) -> Result<(), TaskError> {
-        let zip_path = &self.options.zip_path;
         let instance_name = &self.options.instance_name;
         if !crate::core::fs_utils::is_safe_single_name(instance_name) {
             return Err(TaskError::ExecutionError(format!(
@@ -112,14 +1026,12 @@ impl ExecutableTask for InstallModpackTask {
             )));
         }
         let is_update = self.options.is_update;
-        let project_id = &self.options.project_id;
-
         let instance_lock = crate::core::drop_install::get_instance_lock(instance_name);
         let _instance_guard = instance_lock.lock().await;
 
         tracing::info!(
             "Starting modpack installation: {} -> {}",
-            zip_path,
+            self.options.zip_path,
             instance_name
         );
 
@@ -131,41 +1043,17 @@ impl ExecutableTask for InstallModpackTask {
             .join("temp")
             .join(&ctx.id);
         let instance_dir = base_dir.join("versions").join(instance_name);
-        let has_assets_json = instance_dir.join("assets.json").exists();
-        let json_path = instance_dir.join(format!("{}.json", instance_name));
-        let has_version_json = json_path.exists();
-
         let _ = tokio::fs::create_dir_all(&instance_dir).await;
-        macro_rules! check_not_running {
-            () => {
-                if let Some(running_state) = ctx.app_handle.try_state::<crate::core::launcher::RunningInstances>() {
-                    if running_state.is_instance_running(instance_name).await {
-                        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-                        return Err(TaskError::ExecutionError("GAME_IS_RUNNING".to_string()));
-                    }
-                }
-            };
-        }
 
-        check_not_running!();
+        ensure_modpack_not_running(&ctx, instance_name, &temp_dir).await?;
         if is_update {
             protect_existing_instance(&instance_dir)
                 .await
                 .map_err(TaskError::ExecutionError)?;
         } else {
-            crate::core::launcher::InstanceConfig::ensure_installing(&instance_dir, false).await.map_err(|e| TaskError::ExecutionError(e.to_string()))?;
-        }
-
-        macro_rules! check_cancel {
-            () => {
-                if ctx.is_cancelled() {
-                    tracing::warn!("Modpack installation cancelled, cleaning up...");
-                    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-                    return Err(TaskError::ExecutionError(
-                        "Installation cancelled by user".to_string(),
-                    ));
-                }
-            };
+            crate::core::launcher::InstanceConfig::ensure_installing(&instance_dir, false)
+                .await
+                .map_err(|e| TaskError::ExecutionError(e.to_string()))?;
         }
 
         if ctx
@@ -177,812 +1065,102 @@ impl ExecutableTask for InstallModpackTask {
             ctx.set_context_data(&SubTasksInitialized).await;
         }
 
-        // We no longer unconditionally wipe mods/ and resourcepacks/ here.
-        // Doing so based merely on !has_assets_json risks deleting user data 
-        // if they install over an existing manual instance or if assets.json is corrupted.
-        // Safe overlays are preferred over catastrophic data loss.
-
-        let (mc_version, loader, tasks, overrides_folder, modpack_version, modpack_type_str) =
-            if let Some(context) = ctx.get_context_data::<ModpackResumeContext>().await {
-                tracing::info!(
-                    "Found resume context for task {}, skipping extraction and resolution",
-                    ctx.id
-                );
-                (
-                    context.mc_version,
-                    context.loader,
-                    context.tasks,
-                    context.overrides_folder,
-                    context.modpack_version,
-                    context.modpack_type,
-                )
-            } else {
-                let ctx_extract = ctx.with_sub_task("extract_modpack");
-                // 1. Emit phase 1: Extracting
-                ctx_extract
-                    .update_progress(0, 100, "Extracting modpack archive...")
-                    .await;
-
-                check_not_running!();
-
-                let zip = PathBuf::from(zip_path);
-                let temp = temp_dir.clone();
-                extract_zip(zip, temp)
-                    .await
-                    .map_err(|e| {
-                        tracing::error!(target: "frontend", "Failed to extract modpack zip: {}", e);
-                        TaskError::ExecutionError(e.to_string())
-                    })?;
-
-                ctx_extract
-                    .update_progress(100, 100, "Extract complete")
-                    .await;
-                check_cancel!();
-
-                // 2. Parse Manifest
-                let ctx_resolve = ctx.with_sub_task("resolve_mods");
-                ctx_resolve
-                    .update_progress(0, 100, "Reading modpack manifest...")
-                    .await;
-
-                let modpack = parse_modpack_manifest(&temp_dir)
-                    .await
-                    .map_err(|e| {
-                        tracing::error!(target: "frontend", "Failed to parse modpack manifest: {}", e);
-                        TaskError::ExecutionError(e.to_string())
-                    })?;
-
-                let modpack_type_str = match &modpack {
-                    ModpackType::CurseForge(_) => "CurseForge",
-                    ModpackType::Modrinth(_) => "Modrinth",
-                };
-
-                let existing_assets_map: std::collections::HashMap<String, crate::models::instance::AssetRecord> = {
-                    let assets_json_path = instance_dir.join("assets.json");
-                    if assets_json_path.exists() {
-                        tokio::fs::read_to_string(&assets_json_path)
-                            .await
-                            .ok()
-                            .and_then(|c| serde_json::from_str::<crate::models::instance::AssetManifest>(&c).ok())
-                            .map(|m| m.assets)
-                            .unwrap_or_default()
-                    } else {
-                        std::collections::HashMap::new()
-                    }
-                };
-                let naming_settings = crate::core::settings::get_launcher_settings().await;
-
-                let (mc_version, loader, tasks, overrides_folder, modpack_version) = match modpack {
-                    ModpackType::CurseForge(manifest) => {
-                        ctx_resolve
-                            .update_progress(0, 100, "Resolving CurseForge download links...")
-                            .await;
-
-                        let mc_version = manifest.minecraft.version.clone();
-                        let loader = manifest
-                            .minecraft
-                            .mod_loaders
-                            .first()
-                            .map(|l| l.id.clone())
-                            .unwrap_or_default();
-                        let mp_version = manifest.version.clone();
-
-                        let mut file_id_to_cf_pid: std::collections::HashMap<u32, u32> =
-                            std::collections::HashMap::new();
-                        let mut unique_cf_pids: std::collections::HashSet<i64> =
-                            std::collections::HashSet::new();
-                        for mf in &manifest.files {
-                            file_id_to_cf_pid.insert(mf.file_id, mf.project_id);
-                            unique_cf_pids.insert(mf.project_id as i64);
-                        }
-
-                        let file_ids: Vec<u32> = manifest.files.iter().map(|f| f.file_id).collect();
-
-                        // Get URLs from Proxy
-                        let resolved_files = get_cf_files_batch(file_ids)
-                            .await
-                            .map_err(TaskError::ExecutionError)?;
-
-                        check_cancel!();
-
-                        let cf_projects = crate::core::curseforge::get_cf_projects_batch(
-                            unique_cf_pids.into_iter().collect(),
-                        )
-                        .await
-                        .unwrap_or_default();
-                        let cf_proj_map: std::collections::HashMap<String, crate::core::modrinth::UnifiedModProject> =
-                            cf_projects.into_iter().map(|p| (p.project_id.clone(), p)).collect();
-
-                        let lookup_specs: Vec<_> = resolved_files
-                            .iter()
-                            .map(|file| {
-                                let cf_pid = file
-                                    .id
-                                    .parse::<u32>()
-                                    .ok()
-                                    .and_then(|fid| file_id_to_cf_pid.get(&fid).copied())
-                                    .map(|p| p.to_string())
-                                    .unwrap_or_default();
-                                let proj = cf_proj_map.get(&cf_pid);
-                                (
-                                    cf_pid,
-                                    proj.map(|p| p.slug.clone()),
-                                    proj.map(|p| p.title.clone()),
-                                )
-                            })
-                            .collect();
-
-                        let specs_for_db = lookup_specs.clone();
-                        let zh_lookups = tokio::task::spawn_blocking(move || {
-                            let session = crate::core::translation::TranslationDb::open_default()
-                                .and_then(|d| d.open_lookup_session())
-                                .ok();
-                            specs_for_db
-                                .into_iter()
-                                .map(|(pid, slug, title)| {
-                                    session.as_ref().and_then(|s| {
-                                        s.lookup(
-                                            &crate::models::instance::AssetCategory::Mod,
-                                            Some("curseforge"),
-                                            if pid.is_empty() { None } else { Some(pid.as_str()) },
-                                            slug.as_deref(),
-                                            None,
-                                            title.as_deref(),
-                                        )
-                                    })
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .await
-                        .unwrap_or_else(|_| vec![None; resolved_files.len()]);
-
-                        let mut used_filenames: std::collections::HashSet<String> =
-                            std::collections::HashSet::new();
-                        let mut tasks = Vec::new();
-                        for ((file, (cf_pid, slug_opt, title_opt)), zh_opt) in resolved_files
-                            .into_iter()
-                            .zip(lookup_specs)
-                            .zip(zh_lookups)
-                        {
-                            if !crate::core::fs_utils::is_safe_single_name(&file.filename) {
-                                tracing::warn!("Skipping unsafe CurseForge mod filename in modpack: {}", file.filename);
-                                continue;
-                            }
-
-                            let orig_filename = file.filename.clone();
-                            let orig_rel_path = format!("mods/{}", orig_filename);
-                            let category = determine_asset_category(&orig_rel_path);
-
-                            let mut final_enabled_name = plan_modpack_filename(
-                                &naming_settings,
-                                &category,
-                                &orig_filename,
-                                "curseforge",
-                                slug_opt.as_deref(),
-                                title_opt.as_deref(),
-                                Some(&mc_version),
-                                Some(&loader),
-                                zh_opt.as_ref(),
-                                &mut used_filenames,
-                            );
-                            if !crate::core::fs_utils::is_safe_single_name(&final_enabled_name) {
-                                tracing::warn!(
-                                    "Unsafe planned modpack filename '{}', falling back to original: {}",
-                                    final_enabled_name,
-                                    orig_filename
-                                );
-                                final_enabled_name = orig_filename.clone();
-                            }
-                            let final_rel_enabled = format!("mods/{}", final_enabled_name);
-                            let is_disabled = is_modpack_asset_disabled(
-                                &instance_dir,
-                                &existing_assets_map,
-                                &orig_rel_path,
-                                &orig_filename,
-                                &final_rel_enabled,
-                            );
-
-                            let disk_filename = if is_disabled {
-                                format!("{}.disable", final_enabled_name)
-                            } else {
-                                final_enabled_name.clone()
-                            };
-                            let dest = instance_dir.join("mods").join(&disk_filename);
-                            if !dest.starts_with(&instance_dir) {
-                                tracing::warn!("Modpack destination path escapes instance directory: {:?}", dest);
-                                continue;
-                            }
-
-                            let download_url_clone = file.download_url.clone();
-                            let hash_clone = file.hash.clone();
-                            let file_id_str = file.id.to_string();
-                            let record_pid = if !cf_pid.is_empty() {
-                                Some(cf_pid)
-                            } else {
-                                project_id.clone()
-                            };
-                            
-                            tasks.push(DownloadTask::new(
-                                file.download_url,
-                                dest.to_string_lossy().to_string(),
-                                file.hash,
-                                file.file_size,
-                            ).with_asset_record(
-                                instance_name.clone(),
-                                final_rel_enabled,
-                                crate::models::instance::AssetRecord {
-                                    category,
-                                    source_type: crate::models::instance::AssetSourceType::CurseForge,
-                                    project_id: record_pid,
-                                    version_id: Some(file_id_str),
-                                    download_url: Some(download_url_clone),
-                                    hash_sha1: hash_clone,
-                                    hash_sha512: None,
-                                    size: file.file_size,
-                                    enabled: !is_disabled,
-                                    managed_by_modpack: true,
-                                    original_filename: Some(orig_filename),
-                                    original_rel_path: Some(orig_rel_path),
-                                    display_name_zh: zh_opt.map(|l| l.zh_short_name),
-                                }
-                            ));
-                        }
-
-                        (mc_version, loader, tasks, manifest.overrides, mp_version)
-                    }
-                    ModpackType::Modrinth(manifest) => {
-                        let mc_version = manifest.dependencies.minecraft.clone();
-                        let mut loader = String::new();
-                        if let Some(forge) = manifest.dependencies.forge {
-                            loader = format!("forge-{}", forge);
-                        } else if let Some(fabric) = manifest.dependencies.fabric_loader {
-                            loader = format!("fabric-{}", fabric);
-                        } else if let Some(neoforge) = manifest.dependencies.neoforge {
-                            loader = format!("neoforge-{}", neoforge);
-                        }
-                        let mp_version = manifest.version_id.clone();
-
-                        let all_sha1s: Vec<String> = manifest
-                            .files
-                            .iter()
-                            .filter_map(|f| f.hashes.get("sha1").map(|s| s.to_ascii_lowercase()))
-                            .collect();
-                        let mut hash_map = resolve_modrinth_pack_hashes(&all_sha1s).await;
-
-                        // Query translations in a single blocking SQLite batch
-                        let lookup_inputs: Vec<_> = manifest
-                            .files
-                            .iter()
-                            .map(|f| {
-                                let rel = f.path.replace("\\", "/");
-                                let cat = determine_asset_category(&rel);
-                                let hm = f
-                                    .hashes
-                                    .get("sha1")
-                                    .and_then(|s| hash_map.get(&s.to_ascii_lowercase()));
-                                let orig_name = std::path::Path::new(&rel)
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                (
-                                    cat,
-                                    hm.map(|h| h.project_id.clone()),
-                                    hm.map(|h| h.slug.clone()),
-                                    hm.and_then(|h| h.raw_name.clone()),
-                                    orig_name,
-                                )
-                            })
-                            .collect();
-
-                        let inputs_for_db = lookup_inputs.clone();
-                        let zh_lookups = tokio::task::spawn_blocking(move || {
-                            let session = crate::core::translation::TranslationDb::open_default()
-                                .and_then(|d| d.open_lookup_session())
-                                .ok();
-                            inputs_for_db
-                                .into_iter()
-                                .map(|(cat, pid, slug, title, _)| {
-                                    session.as_ref().and_then(|s| {
-                                        s.lookup(
-                                            &cat,
-                                            Some("modrinth"),
-                                            pid.as_deref(),
-                                            slug.as_deref(),
-                                            None,
-                                            title.as_deref(),
-                                        )
-                                    })
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .await
-                        .unwrap_or_else(|_| vec![None; manifest.files.len()]);
-
-                        let mut used_by_dir: std::collections::HashMap<String, std::collections::HashSet<String>> =
-                            std::collections::HashMap::new();
-                        let mut tasks = Vec::new();
-                        for ((file, (cat, pid_opt, slug_opt, title_opt, orig_filename)), zh_opt) in manifest
-                            .files
-                            .into_iter()
-                            .zip(lookup_inputs)
-                            .zip(zh_lookups)
-                        {
-                            if !crate::core::fs_utils::is_safe_relative_path(&file.path) {
-                                tracing::warn!("Skipping unsafe Modrinth file path in modpack: {}", file.path);
-                                continue;
-                            }
-                            if let Some(url) = file.downloads.first() {
-                                let orig_rel_path = file.path.clone().replace("\\", "/");
-                                let (parent_rel, _) = orig_rel_path
-                                    .rsplit_once('/')
-                                    .unwrap_or(("", orig_filename.as_str()));
-                                let dir_used = used_by_dir.entry(parent_rel.to_string()).or_default();
-
-                                let mut final_enabled_name = plan_modpack_filename(
-                                    &naming_settings,
-                                    &cat,
-                                    &orig_filename,
-                                    "modrinth",
-                                    slug_opt.as_deref(),
-                                    title_opt.as_deref(),
-                                    Some(&mc_version),
-                                    Some(&loader),
-                                    zh_opt.as_ref(),
-                                    dir_used,
-                                );
-                                if !crate::core::fs_utils::is_safe_single_name(&final_enabled_name) {
-                                    tracing::warn!(
-                                        "Unsafe planned modpack filename '{}', falling back to original: {}",
-                                        final_enabled_name,
-                                        orig_filename
-                                    );
-                                    final_enabled_name = orig_filename.clone();
-                                }
-                                let final_rel_enabled = if parent_rel.is_empty() {
-                                    final_enabled_name.clone()
-                                } else {
-                                    format!("{}/{}", parent_rel, final_enabled_name)
-                                };
-
-                                let is_disabled = is_modpack_asset_disabled(
-                                    &instance_dir,
-                                    &existing_assets_map,
-                                    &orig_rel_path,
-                                    &orig_filename,
-                                    &final_rel_enabled,
-                                );
-                                let disk_rel = if is_disabled {
-                                    format!("{}.disable", final_rel_enabled)
-                                } else {
-                                    final_rel_enabled.clone()
-                                };
-                                let dest = instance_dir.join(&disk_rel);
-                                if !dest.starts_with(&instance_dir) {
-                                    tracing::warn!("Modpack destination path escapes instance directory: {:?}", dest);
-                                    continue;
-                                }
-
-                                let hash = file.hashes.get("sha1").cloned();
-                                let version_id_opt = hash
-                                    .as_deref()
-                                    .and_then(|s| hash_map.remove(&s.to_ascii_lowercase()))
-                                    .and_then(|h| h.version_id);
-                                let hash_clone = hash.clone();
-                                let url_clone = url.clone();
-                                
-                                tasks.push(DownloadTask::new(
-                                    url.clone(),
-                                    dest.to_string_lossy().to_string(),
-                                    hash,
-                                    Some(file.file_size),
-                                ).with_asset_record(
-                                    instance_name.clone(),
-                                    final_rel_enabled,
-                                    crate::models::instance::AssetRecord {
-                                        category: cat,
-                                        source_type: crate::models::instance::AssetSourceType::Modrinth,
-                                        project_id: pid_opt,
-                                        version_id: version_id_opt,
-                                        download_url: Some(url_clone),
-                                        hash_sha1: hash_clone,
-                                        hash_sha512: file.hashes.get("sha512").cloned(),
-                                        size: Some(file.file_size),
-                                        enabled: !is_disabled,
-                                        managed_by_modpack: true,
-                                        original_filename: Some(orig_filename),
-                                        original_rel_path: Some(orig_rel_path),
-                                        display_name_zh: zh_opt.map(|l| l.zh_short_name),
-                                    }
-                                ));
-                            }
-                        }
-
-                        (
-                            mc_version,
-                            loader,
-                            tasks,
-                            "overrides".to_string(),
-                            mp_version,
-                        )
-                    }
-                }; // End of match modpack
-
-                // Save resume context
-                let context = ModpackResumeContext {
-                    mc_version: mc_version.clone(),
-                    loader: loader.clone(),
-                    tasks: tasks.clone(),
-                    overrides_folder: overrides_folder.clone(),
-                    modpack_version: modpack_version.clone(),
-                    modpack_type: modpack_type_str.to_string(),
-                };
-                ctx.set_context_data(&context).await;
-
-                ctx_resolve
-                    .update_progress(100, 100, "Manifest resolved")
-                    .await;
-                (
-                    mc_version,
-                    loader,
-                    tasks,
-                    overrides_folder,
-                    modpack_version,
-                    modpack_type_str.to_string(),
-                )
-            };
-
-        // Early save to dlml.json so UI shows correct info while downloading (only for fresh install)
-        if !is_update && instance_dir.join("dlml.json").exists() {
-            let loader_enum = if loader.to_lowercase().contains("forge") && !loader.to_lowercase().contains("neoforge") {
-                Some(crate::models::instance::LoaderType::Forge)
-            } else if loader.to_lowercase().contains("fabric") {
-                Some(crate::models::instance::LoaderType::Fabric)
-            } else if loader.to_lowercase().contains("neoforge") {
-                Some(crate::models::instance::LoaderType::NeoForge)
-            } else if loader.to_lowercase().contains("quilt") {
-                Some(crate::models::instance::LoaderType::Quilt)
-            } else {
-                Some(crate::models::instance::LoaderType::Vanilla)
-            };
-            let _ = crate::core::launcher::update_instance_config(&instance_dir, |config| {
-                config.mc_version = Some(mc_version.clone());
-                config.loader_type = loader_enum;
-                config.modpack_project_id = project_id.clone();
-                config.modpack_type = Some(modpack_type_str.to_string());
-                config.modpack_version = Some(modpack_version.clone());
-            })
-            .await;
-        }
-
-        // Advance the icon generation for this instance so any earlier in-flight icon job
-        // is invalidated, then spawn the background icon fetch when a project ID is present.
-        let clean_pid = project_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty());
-        let icon_generation = crate::core::instance_icon::advance_instance_icon_generation(
-            instance_name,
-            Some(&modpack_type_str),
-            clean_pid,
-        );
-        if let Some(pid) = clean_pid {
-            crate::core::instance_icon::spawn_cache_modpack_icon(
-                ctx.app_handle.clone(),
-                crate::core::instance_icon::IconBackfillCandidate {
-                    instance_id: instance_name.clone(),
-                    instance_dir: instance_dir.clone(),
-                    modpack_type: modpack_type_str.clone(),
-                    project_id: pid.to_string(),
-                },
-                icon_generation,
+        let resume = if let Some(context) = ctx.get_context_data::<ModpackResumeContext>().await {
+            tracing::info!(
+                "Found resume context for task {}, skipping extraction and resolution",
+                ctx.id
             );
+            context
+        } else {
+            extract_and_resolve_modpack_context(&ctx, &self.options, &instance_dir, &temp_dir)
+                .await?
+        };
+
+        if !is_update {
+            save_early_modpack_config(&instance_dir, &self.options.project_id, &resume).await;
         }
+        spawn_modpack_icon_cache(
+            &ctx,
+            instance_name,
+            &instance_dir,
+            &resume.modpack_type,
+            &self.options.project_id,
+        );
 
-        // 3. Setup Instance
         let ctx_vanilla_forge = ctx.clone();
-        let mc_version_clone = mc_version.clone();
-        let loader_clone = loader.clone();
-
+        let mc_version_clone = resume.mc_version.clone();
+        let loader_clone = resume.loader.clone();
         let actual_loader_task = tokio::spawn(async move {
             ensure_dependencies(&mc_version_clone, &loader_clone, ctx_vanilla_forge).await
         });
 
-        check_cancel!();
-
+        ensure_modpack_not_cancelled(&ctx, &temp_dir).await?;
         tokio::fs::create_dir_all(&instance_dir)
             .await
             .map_err(|e| TaskError::ExecutionError(e.to_string()))?;
 
-        // Pre-compute expected mod paths and prepare asset manifest in memory
         let assets_path = instance_dir.join("assets.json");
-        let mut manifest: crate::models::instance::AssetManifest = if assets_path.exists() {
-            if let Ok(content) = tokio::fs::read_to_string(&assets_path).await {
-                serde_json::from_str(&content).unwrap_or_default()
-            } else {
-                crate::models::instance::AssetManifest::default()
-            }
-        } else {
-            crate::models::instance::AssetManifest::default()
-        };
-
+        let mut manifest = load_existing_manifest(&assets_path).await;
         let mut expected_mod_paths = std::collections::HashSet::new();
-        for task in &tasks {
+        for task in &resume.tasks {
             if let Some((path_key, record)) = &task.asset_record {
                 expected_mod_paths.insert(path_key.trim_end_matches(".disable").to_string());
                 manifest.assets.insert(path_key.clone(), record.clone());
             }
         }
 
-        // 4. Batch Download Mods
-        check_cancel!();
-        check_not_running!();
+        ensure_modpack_not_cancelled(&ctx, &temp_dir).await?;
+        ensure_modpack_not_running(&ctx, instance_name, &temp_dir).await?;
 
+        let tasks_to_download = resume.tasks.clone();
         let ctx_download_mods = ctx.with_sub_task("download_mods");
-
         let download_task = tokio::spawn(async move {
-            if !tasks.is_empty() {
-                if let Err(e) = run_batch_download_task(tasks, ctx_download_mods.clone()).await {
-                    if ctx_download_mods.is_cancelled() {
-                        tracing::warn!(
-                            "Modpack installation cancelled during batch download, cleaning up..."
-                        );
-                        return Err(TaskError::ExecutionError(
-                            "Installation cancelled by user".to_string(),
-                        ));
-                    }
-                    tracing::warn!(
-                        "Installation failed during batch download. Temp dir preserved for resume."
-                    );
-                    return Err(TaskError::ExecutionError(e));
-                }
-            }
-            Ok(())
+            run_modpack_batch_download(tasks_to_download, ctx_download_mods).await
         });
 
-        // Wait for both loader installation and mods download to complete
         let (actual_loader_res, download_res) = tokio::join!(actual_loader_task, download_task);
-
-        check_cancel!();
-
+        ensure_modpack_not_cancelled(&ctx, &temp_dir).await?;
         let actual_loader =
             actual_loader_res.map_err(|e| TaskError::ExecutionError(e.to_string()))??;
         download_res.map_err(|e| TaskError::ExecutionError(e.to_string()))??;
 
+        write_modpack_version_json(
+            base_dir,
+            &instance_dir,
+            instance_name,
+            &resume.mc_version,
+            &actual_loader,
+        )
+        .await?;
 
+        ensure_modpack_not_cancelled(&ctx, &temp_dir).await?;
+        ensure_modpack_not_running(&ctx, instance_name, &temp_dir).await?;
+        apply_modpack_overrides(&ctx, &temp_dir, &instance_dir, &resume.overrides_folder).await?;
+        ensure_modpack_not_cancelled(&ctx, &temp_dir).await?;
+        ensure_modpack_not_running(&ctx, instance_name, &temp_dir).await?;
 
-        // Setup Instance JSON based on the resolved loader
-        let inherits_from = actual_loader;
-
-        let mut version_json_map = serde_json::Map::new();
-        version_json_map.insert("id".to_string(), serde_json::json!(instance_name));
-        version_json_map.insert("type".to_string(), serde_json::json!("release"));
-
-
-        let settings = crate::core::settings::get_launcher_settings_sync();
-        if !settings.enable_instance_inheritance {
-            crate::core::utils::flatten_instance_json_recursive(
-                &inherits_from,
-                &mut version_json_map,
-            )
-            .await
-            .map_err(TaskError::ExecutionError)?;
-            version_json_map.insert("clientVersion".to_string(), serde_json::json!(mc_version));
-            // Copy the vanilla jar to isolated sandbox
-            let dawnland_cache = crate::core::mojang::get_dawnland_cache();
-            let source_jar = dawnland_cache
-                .join(&mc_version)
-                .join(format!("{}.jar", mc_version));
-            if source_jar.exists() {
-                let target_jar = instance_dir.join(format!("{}.jar", instance_name));
-                let _ = tokio::fs::copy(&source_jar, &target_jar).await;
-            }
-        } else {
-            version_json_map.insert("inheritsFrom".to_string(), serde_json::json!(inherits_from));
-
-            // Copy from cache to versions
-            let dawnland_cache = crate::core::mojang::get_dawnland_cache();
-            let versions_dir = base_dir.join("versions");
-
-            // Vanilla
-            let vanilla_src = dawnland_cache.join(&mc_version);
-            let vanilla_dest = versions_dir.join(&mc_version);
-            if vanilla_src.exists() && !vanilla_dest.exists() {
-                let _ = crate::core::utils::copy_dir_all(&vanilla_src, &vanilla_dest).await;
-            }
-
-            // Loader
-            if inherits_from != mc_version {
-                let loader_src = dawnland_cache.join(&inherits_from);
-                let loader_dest = versions_dir.join(&inherits_from);
-                if loader_src.exists() && !loader_dest.exists() {
-                    let _ = crate::core::utils::copy_dir_all(&loader_src, &loader_dest).await;
-                }
-            }
-        }
-
-        let version_json = serde_json::Value::Object(version_json_map);
-
-        if let Ok(json_str) = serde_json::to_string_pretty(&version_json) {
-            tokio::fs::write(
-                instance_dir.join(format!("{}.json", instance_name)),
-                json_str,
-            )
-            .await
-            .map_err(|e| TaskError::ExecutionError(e.to_string()))?;
-        }
-
-        check_cancel!();
-        check_not_running!();
-
-        // 5. Apply Overrides
-        let ctx_overrides = ctx.with_sub_task("apply_overrides");
-        ctx_overrides
-            .update_progress(0, 100, "Applying overrides...")
-            .await;
-
-        let overrides_dir = temp_dir.join(&overrides_folder);
-        if overrides_dir.exists() {
-            let src = temp_dir.clone();
-            let dst = instance_dir.clone();
-            let folder = overrides_folder.clone();
-            let cancel_token = ctx.cancel_token.clone();
-
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<(u64, u64, String)>(64);
-            let ctx_overrides_clone = ctx_overrides.clone();
-            let progress_task = tokio::spawn(async move {
-                while let Some((current, total, detail)) = rx.recv().await {
-                    let msg = format!("Applying overrides ({}/{}) - {}", current, total, detail);
-                    ctx_overrides_clone.update_progress(current, total, &msg).await;
-                }
-            });
-
-            let copied = copy_overrides_with_progress(&src, &dst, &folder, Some(cancel_token), Some(tx))
-                .await
-                .map_err(|e| TaskError::ExecutionError(e.to_string()))?;
-            let _ = progress_task.await;
-            tracing::info!("Applied {} override files to {:?}", copied, dst);
-        }
-        ctx_overrides
-            .update_progress(100, 100, "Overrides applied")
-            .await;
-
-        check_cancel!();
-        check_not_running!();
-
-        // Perform smart cleanup only AFTER all installation steps and overrides succeed
-        // to prevent deleting working mods on failure
         if is_update {
-            // First, migrate from legacy modpack_files.json if it exists
-            let legacy_modpack_files_path = instance_dir.join("modpack_files.json");
-            if legacy_modpack_files_path.exists() {
-                if let Ok(content) = tokio::fs::read_to_string(&legacy_modpack_files_path).await {
-                    if let Ok(old_files) = serde_json::from_str::<Vec<String>>(&content) {
-                        for old_file in old_files {
-                            if !crate::core::fs_utils::is_safe_relative_path(&old_file) {
-                                tracing::warn!("Skipping unsafe legacy modpack file path during cleanup: {}", old_file);
-                                continue;
-                            }
-                            let file_path = instance_dir.join(&old_file);
-                            if let Some(filename) = file_path.file_name() {
-                                let name_str = filename.to_string_lossy().to_string();
-                                let base_name = name_str.trim_end_matches(".disable").to_string();
-                                
-                                let mut found = false;
-                                for expected in &expected_mod_paths {
-                                    let expected_name = std::path::Path::new(expected).file_name().unwrap_or_default().to_string_lossy().to_string();
-                                    if expected_name.trim_end_matches(".disable") == base_name {
-                                        found = true;
-                                        break;
-                                    }
-                                }
-                                
-                                if !found {
-                                    tracing::info!("Update legacy cleanup: Deleting outdated modpack mod {}", old_file);
-                                    let _ = tokio::fs::remove_file(&file_path).await;
-                                    let disabled_path = file_path.with_file_name(format!("{}.disable", base_name));
-                                    let _ = tokio::fs::remove_file(&disabled_path).await;
-                                    let enabled_path = file_path.with_file_name(&base_name);
-                                    let _ = tokio::fs::remove_file(&enabled_path).await;
-                                }
-                            }
-                        }
-                    }
-                }
-                let _ = tokio::fs::remove_file(&legacy_modpack_files_path).await;
-            }
-
-            // Smart cleanup for existing managed_by_modpack records
+            cleanup_legacy_modpack_files(&instance_dir, &expected_mod_paths).await;
             cleanup_outdated_modpack_assets(&mut manifest, &instance_dir, &expected_mod_paths).await;
         }
-        
-        // Write the fully updated assets.json atomically with shared MANIFEST_LOCK
-        tracing::info!("Writing updated assets manifest to {:?}", assets_path);
-        let _lock = crate::core::manager::MANIFEST_LOCK.lock().await;
-        if let Ok(json_str) = serde_json::to_string_pretty(&manifest) {
-            let temp_assets_path = instance_dir.join(format!(".assets_{}.json.tmp", uuid::Uuid::new_v4().simple()));
-            if tokio::fs::write(&temp_assets_path, json_str).await.is_ok() {
-                let _ = tokio::fs::rename(&temp_assets_path, &assets_path).await;
-            }
-        }
-        drop(_lock);
 
-        // Apply active naming rules to override mods/packs installed by overrides/
-        let post_settings = crate::core::settings::get_launcher_settings().await;
-        if post_settings.experimental.enable_auto_rename_resources
-            && crate::core::settings::resolve_active_template(&post_settings) != "{stem}{ext}"
-        {
-            if let Ok(Ok(db)) = tokio::task::spawn_blocking(crate::core::translation::TranslationDb::open_default).await {
-                if let Ok(plan) = crate::core::resource_rename_ops::build_rename_plan_for_instance(
-                    &instance_dir,
-                    instance_name,
-                    &post_settings,
-                    &db,
-                    false,
-                    None,
-                )
-                .await
-                {
-                    let _ = crate::core::resource_rename_ops::execute_rename_plan_in_instance(
-                        &instance_dir,
-                        &plan,
-                        None,
-                    )
-                    .await;
-                }
-            }
-        }
+        write_modpack_assets_manifest(&instance_dir, &assets_path, &manifest).await;
+        maybe_apply_override_renames(&instance_dir, instance_name).await;
 
-        // 6. Cleanup Temp
         tracing::info!("Cleaning up temporary directory {:?}", temp_dir);
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+        ensure_modpack_not_cancelled(&ctx, &temp_dir).await?;
 
-        check_cancel!();
-
-        tracing::info!("Updating instance configuration to Ready for: {}", instance_name);
-        let loader_enum = if loader.to_lowercase().contains("forge") && !loader.to_lowercase().contains("neoforge") {
-            Some(crate::models::instance::LoaderType::Forge)
-        } else if loader.to_lowercase().contains("fabric") {
-            Some(crate::models::instance::LoaderType::Fabric)
-        } else if loader.to_lowercase().contains("neoforge") {
-            Some(crate::models::instance::LoaderType::NeoForge)
-        } else if loader.to_lowercase().contains("quilt") {
-            Some(crate::models::instance::LoaderType::Quilt)
-        } else {
-            Some(crate::models::instance::LoaderType::Vanilla)
-        };
-        let server_id = self.options.server_id.clone();
-        let pack_version_id = self.options.pack_version_id.clone();
-        let pack_file_name = self.options.pack_file_name.clone();
-
-        let _ = crate::core::launcher::update_instance_config(&instance_dir, |config| {
-            config.set_status(crate::core::launcher::InstanceStatus::Ready);
-            config.mc_version = Some(mc_version.clone());
-            config.loader_type = loader_enum;
-            config.modpack_project_id = project_id.clone();
-            config.modpack_type = Some(modpack_type_str.to_string());
-            config.modpack_version = Some(modpack_version.clone());
-            // When pack_version_id is provided, record it; when absent from options, preserve existing pack_version_id
-            if pack_version_id.is_some() {
-                config.pack_version_id = pack_version_id;
-            }
-            if pack_file_name.is_some() {
-                config.pack_file_name = pack_file_name;
-            }
-            if server_id.is_some() {
-                config.server_id = server_id;
-            }
-        })
-        .await;
-
+        finalize_modpack_config(&instance_dir, &self.options, &resume).await;
         crate::core::launcher::apply_global_game_settings(&instance_dir).await;
-
         if is_update {
             crate::core::cache::trigger_auto_gc(ctx.app_handle.clone());
         }
 
-        tracing::info!("Modpack installation completed successfully for: {}", instance_name);
-
+        tracing::info!(
+            "Modpack installation completed successfully for: {}",
+            instance_name
+        );
         Ok(())
     }
 }
@@ -1039,6 +1217,124 @@ pub struct InstallOnlineModpackTask {
     pub options: InstallOnlineModpackOptions,
 }
 
+async fn ensure_online_pack_not_running(
+    ctx: &TaskContext,
+    instance_name: &str,
+    temp_zip_path: &std::path::Path,
+) -> Result<(), TaskError> {
+    if let Some(running_state) = ctx
+        .app_handle
+        .try_state::<crate::core::launcher::RunningInstances>()
+    {
+        if running_state.is_instance_running(instance_name).await {
+            let _ = tokio::fs::remove_file(temp_zip_path).await;
+            return Err(TaskError::ExecutionError("GAME_IS_RUNNING".to_string()));
+        }
+    }
+    Ok(())
+}
+
+async fn download_online_pack_via_backend(
+    ctx_zip: &TaskContext,
+    client: &reqwest::Client,
+    backend_path: &str,
+    temp_zip_path: &std::path::Path,
+) -> Result<(), TaskError> {
+    let total_size_atomic = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let global_downloaded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let monitor = spawn_online_pack_monitor(
+        ctx_zip.clone(),
+        global_downloaded.clone(),
+        total_size_atomic.clone(),
+    );
+
+    let dl_res = crate::core::backend::global()
+        .download_to_file(
+            client,
+            backend_path,
+            temp_zip_path,
+            true,
+            |dl, total| {
+                total_size_atomic.store(total, std::sync::atomic::Ordering::Relaxed);
+                global_downloaded.store(dl, std::sync::atomic::Ordering::Relaxed);
+            },
+            || ctx_zip.is_cancelled(),
+        )
+        .await;
+    monitor.abort();
+    if let Err(e) = dl_res {
+        let _ = tokio::fs::remove_file(temp_zip_path).await;
+        return Err(TaskError::ExecutionError(e.to_string()));
+    }
+    Ok(())
+}
+
+async fn download_online_pack_direct(
+    ctx_zip: &TaskContext,
+    client: reqwest::Client,
+    url: &str,
+    instance_name: &str,
+    temp_zip_path: &std::path::Path,
+) -> Result<(), TaskError> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| TaskError::ExecutionError(format!("Failed to start download: {}", e)))?;
+
+    if !response.status().is_success() {
+        return Err(TaskError::ExecutionError(format!(
+            "Download failed: {}",
+            response.status()
+        )));
+    }
+
+    let total_size = response.content_length().unwrap_or(0);
+    drop(response);
+
+    let existing_matches = if total_size > 0 && temp_zip_path.exists() {
+        tokio::fs::metadata(temp_zip_path)
+            .await
+            .is_ok_and(|metadata| metadata.len() == total_size)
+    } else {
+        false
+    };
+    if existing_matches {
+        tracing::info!(
+            "Found existing online modpack zip for task {}, skipping download",
+            ctx_zip.id
+        );
+        return Ok(());
+    }
+
+    ensure_online_pack_not_running(ctx_zip, instance_name, temp_zip_path).await?;
+    let mut task = crate::downloader::DownloadTask::new(
+        url.to_string(),
+        temp_zip_path.to_string_lossy().to_string(),
+        None,
+        None,
+    );
+    task.expected_size = (total_size > 0).then_some(total_size);
+
+    let total_size_atomic = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(total_size));
+    let global_downloaded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let monitor = spawn_online_pack_monitor(
+        ctx_zip.clone(),
+        global_downloaded.clone(),
+        total_size_atomic,
+    );
+
+    let dl_res =
+        crate::downloader::download::download_file_task(task, client, ctx_zip, &global_downloaded)
+            .await;
+    monitor.abort();
+    if let Err(e) = dl_res {
+        let _ = tokio::fs::remove_file(temp_zip_path).await;
+        return Err(TaskError::ExecutionError(e));
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl ExecutableTask for InstallOnlineModpackTask {
     async fn execute(&self, ctx: TaskContext) -> Result<(), TaskError> {
@@ -1073,24 +1369,15 @@ impl ExecutableTask for InstallOnlineModpackTask {
         let _ = tokio::fs::create_dir_all(&temp_dir).await;
         let _ = tokio::fs::create_dir_all(&instance_dir).await;
 
-        macro_rules! check_not_running {
-            () => {
-                if let Some(running_state) = ctx.app_handle.try_state::<crate::core::launcher::RunningInstances>() {
-                    if running_state.is_instance_running(instance_name).await {
-                        let _ = tokio::fs::remove_file(&temp_zip_path).await;
-                        return Err(TaskError::ExecutionError("GAME_IS_RUNNING".to_string()));
-                    }
-                }
-            };
-        }
-
-        check_not_running!();
+        ensure_online_pack_not_running(&ctx, instance_name, &temp_zip_path).await?;
         if is_update {
             protect_existing_instance(&instance_dir)
                 .await
                 .map_err(TaskError::ExecutionError)?;
         } else {
-            crate::core::launcher::InstanceConfig::ensure_installing(&instance_dir, false).await.map_err(|e| TaskError::ExecutionError(e.to_string()))?;
+            crate::core::launcher::InstanceConfig::ensure_installing(&instance_dir, false)
+                .await
+                .map_err(|e| TaskError::ExecutionError(e.to_string()))?;
         }
 
         let mut sub_tasks = vec![crate::core::task::state::SubTaskState {
@@ -1121,96 +1408,12 @@ impl ExecutableTask for InstallOnlineModpackTask {
         };
 
         if let Some(backend_path) = backend_pack_path {
-            check_not_running!();
-
-            let total_size_atomic = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let global_downloaded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let monitor = spawn_online_pack_monitor(
-                ctx_zip.clone(),
-                global_downloaded.clone(),
-                total_size_atomic.clone(),
-            );
-
-            let dl_res = crate::core::backend::global()
-                .download_to_file(
-                    &client,
-                    &backend_path,
-                    &temp_zip_path,
-                    true,
-                    |dl, total| {
-                        total_size_atomic.store(total, std::sync::atomic::Ordering::Relaxed);
-                        global_downloaded.store(dl, std::sync::atomic::Ordering::Relaxed);
-                    },
-                    || ctx_zip.is_cancelled(),
-                )
-                .await;
-            monitor.abort();
-            if let Err(e) = dl_res {
-                let _ = tokio::fs::remove_file(&temp_zip_path).await;
-                return Err(TaskError::ExecutionError(e.to_string()));
-            }
+            ensure_online_pack_not_running(&ctx_zip, instance_name, &temp_zip_path).await?;
+            download_online_pack_via_backend(&ctx_zip, &client, &backend_path, &temp_zip_path)
+                .await?;
         } else {
-            // Get initial headers to know total_size for skip and progress bar
-            let response = client.get(url).send().await.map_err(|e| {
-                TaskError::ExecutionError(format!("Failed to start download: {}", e))
-            })?;
-
-            if !response.status().is_success() {
-                return Err(TaskError::ExecutionError(format!(
-                    "Download failed: {}",
-                    response.status()
-                )));
-            }
-
-            let total_size = response.content_length().unwrap_or(0);
-            drop(response); // we just wanted the headers
-
-            let mut skip_download = false;
-            if total_size > 0 && temp_zip_path.exists() {
-                if let Ok(metadata) = tokio::fs::metadata(&temp_zip_path).await {
-                    if metadata.len() == total_size {
-                        tracing::info!(
-                            "Found existing online modpack zip for task {}, skipping download",
-                            ctx.id
-                        );
-                        skip_download = true;
-                    }
-                }
-            }
-
-            if !skip_download {
-                check_not_running!();
-                let mut task = crate::downloader::DownloadTask::new(
-                    url.clone(),
-                    temp_zip_path.to_string_lossy().to_string(),
-                    None,
-                    None,
-                );
-                task.expected_size = if total_size > 0 { Some(total_size) } else { None };
-
-                let total_size_atomic =
-                    std::sync::Arc::new(std::sync::atomic::AtomicU64::new(total_size));
-                let global_downloaded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-                let monitor = spawn_online_pack_monitor(
-                    ctx_zip.clone(),
-                    global_downloaded.clone(),
-                    total_size_atomic,
-                );
-
-                if let Err(e) = crate::downloader::download::download_file_task(
-                    task,
-                    client,
-                    &ctx_zip,
-                    &global_downloaded,
-                )
-                .await
-                {
-                    monitor.abort();
-                    let _ = tokio::fs::remove_file(&temp_zip_path).await;
-                    return Err(TaskError::ExecutionError(e));
-                }
-                monitor.abort();
-            }
+            download_online_pack_direct(&ctx_zip, client, url, instance_name, &temp_zip_path)
+                .await?;
         }
 
         ctx_zip
@@ -1219,10 +1422,11 @@ impl ExecutableTask for InstallOnlineModpackTask {
 
         if ctx.is_cancelled() {
             let _ = tokio::fs::remove_file(&temp_zip_path).await;
-            return Err(TaskError::ExecutionError("Installation cancelled by user".to_string()));
+            return Err(TaskError::ExecutionError(
+                "Installation cancelled by user".to_string(),
+            ));
         }
 
-        // Instantiate internal modpack task
         let modpack_task = InstallModpackTask {
             options: InstallModpackOptions {
                 zip_path: temp_zip_path.to_string_lossy().to_string(),
@@ -1235,7 +1439,7 @@ impl ExecutableTask for InstallOnlineModpackTask {
             },
         };
 
-        check_not_running!();
+        ensure_online_pack_not_running(&ctx, instance_name, &temp_zip_path).await?;
 
         // Release outer instance mutex before calling inner task to prevent non-reentrant deadlock
         drop(_instance_guard);
@@ -1243,12 +1447,9 @@ impl ExecutableTask for InstallOnlineModpackTask {
         let result = modpack_task.execute(ctx).await;
 
         if result.is_ok() {
-            // Clean up the downloaded modpack zip archive to save space
             let _ = tokio::fs::remove_file(&temp_zip_path).await;
         }
-        // Note: we intentionally do NOT delete the zip file on failure. If the task
-        // fails during installation, retaining the fully downloaded zip allows
-        // subsequent retries to skip the download phase and resume instantly.
+        // Note: retain the zip on failure so retries can skip re-downloading.
 
         result
     }
@@ -1444,6 +1645,38 @@ async fn ensure_dependencies(
 // TAURI COMMANDS
 // ==========================================
 
+async fn prepare_modpack_instance_dir(
+    app: &AppHandle,
+    instance_name: &str,
+    instance_dir: &std::path::Path,
+    is_update: bool,
+) -> Result<(bool, bool, Option<crate::core::launcher::InstanceStatus>), DawnlandError> {
+    if !is_update {
+        return crate::core::launcher::prepare_fresh_install_dir(
+            instance_dir,
+            instance_name,
+            false,
+        )
+        .await
+        .map_err(DawnlandError::Unknown);
+    }
+
+    let instance_lock = crate::core::drop_install::get_instance_lock(instance_name);
+    let _guard = instance_lock.lock().await;
+    if let Some(running_state) = app.try_state::<crate::core::launcher::RunningInstances>() {
+        if running_state.is_instance_running(instance_name).await {
+            return Err(DawnlandError::Unknown("GAME_IS_RUNNING".to_string()));
+        }
+    }
+    let dir_existed = instance_dir.exists();
+    let config_existed = instance_dir.join("dlml.json").exists();
+    let prev = crate::core::launcher::read_instance_status_if_present(instance_dir).await;
+    protect_existing_instance(instance_dir)
+        .await
+        .map_err(DawnlandError::Unknown)?;
+    Ok((dir_existed, config_existed, prev))
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn install_modpack(
@@ -1461,7 +1694,6 @@ pub async fn install_modpack(
     }
 
     let task_manager = app.state::<TaskManager>().inner().clone();
-
     let Some(_startup_guard) = task_manager.try_start_instance_install(&instance_name) else {
         return Err(DawnlandError::Unknown(format!(
             "CONFLICTING_TASK:{}",
@@ -1470,62 +1702,20 @@ pub async fn install_modpack(
         .into());
     };
 
-    if let Some(running_state) = app.try_state::<crate::core::launcher::RunningInstances>() {
-        if running_state.is_instance_running(&instance_name).await {
-            return Err(DawnlandError::Unknown("GAME_IS_RUNNING".to_string()).into());
-        }
-    }
+    crate::core::mod_loader::ensure_instance_install_allowed(
+        &app,
+        &task_manager,
+        &instance_name,
+        true,
+    )
+    .await
+    .map_err(DawnlandError::Unknown)?;
 
-    if task_manager.is_instance_busy(&instance_name).await {
-        return Err(DawnlandError::Unknown(format!(
-            "CONFLICTING_TASK:{}",
-            instance_name
-        ))
-        .into());
-    }
-
-    // Reject duplicate tasks for the same instance before touching any files or flags
-    if let Ok(all_tasks) = task_manager.load_history().await {
-        for t in all_tasks {
-            if t.status.is_active()
-                && t.task_type
-                    .instance_id()
-                    .as_deref()
-                    .is_some_and(|id| id.eq_ignore_ascii_case(&instance_name))
-            {
-                return Err(DawnlandError::Unknown(format!(
-                    "CONFLICTING_TASK:{}",
-                    t.task_type.name()
-                ))
-                .into());
-            }
-        }
-    }
-
-    let base_dir = crate::core::mojang::get_minecraft_base();
-    let instance_dir = base_dir.join("versions").join(&instance_name);
-    let config_path = instance_dir.join("dlml.json");
-
-    let (dir_existed, config_existed, previous_status) = if !is_update {
-        crate::core::launcher::prepare_fresh_install_dir(&instance_dir, &instance_name, false)
-            .await
-            .map_err(DawnlandError::Unknown)?
-    } else {
-        let instance_lock = crate::core::drop_install::get_instance_lock(&instance_name);
-        let _guard = instance_lock.lock().await;
-        if let Some(running_state) = app.try_state::<crate::core::launcher::RunningInstances>() {
-            if running_state.is_instance_running(&instance_name).await {
-                return Err(DawnlandError::Unknown("GAME_IS_RUNNING".to_string()).into());
-            }
-        }
-        let dir_existed = instance_dir.exists();
-        let config_existed = config_path.exists();
-        let prev = crate::core::launcher::read_instance_status_if_present(&instance_dir).await;
-        protect_existing_instance(&instance_dir)
-            .await
-            .map_err(DawnlandError::Unknown)?;
-        (dir_existed, config_existed, prev)
-    };
+    let instance_dir = crate::core::mojang::get_minecraft_base()
+        .join("versions")
+        .join(&instance_name);
+    let (dir_existed, config_existed, previous_status) =
+        prepare_modpack_instance_dir(&app, &instance_name, &instance_dir, is_update).await?;
     crate::core::instance_icon::advance_instance_icon_generation(
         &instance_name,
         None,
@@ -1547,8 +1737,8 @@ pub async fn install_modpack(
     let task_id = match task_manager
         .spawn_task(
             TaskType::InstallModpack {
-                zip_path: zip_path.clone(),
-                instance_name: instance_name.clone(),
+                zip_path,
+                instance_name,
                 is_update,
                 project_id,
                 server_id,
@@ -1593,7 +1783,6 @@ pub async fn download_and_install_online_modpack(
     }
 
     let task_manager = app.state::<TaskManager>().inner().clone();
-
     let Some(_startup_guard) = task_manager.try_start_instance_install(&instance_name) else {
         return Err(DawnlandError::Unknown(format!(
             "CONFLICTING_TASK:{}",
@@ -1602,62 +1791,20 @@ pub async fn download_and_install_online_modpack(
         .into());
     };
 
-    if let Some(running_state) = app.try_state::<crate::core::launcher::RunningInstances>() {
-        if running_state.is_instance_running(&instance_name).await {
-            return Err(DawnlandError::Unknown("GAME_IS_RUNNING".to_string()).into());
-        }
-    }
+    crate::core::mod_loader::ensure_instance_install_allowed(
+        &app,
+        &task_manager,
+        &instance_name,
+        true,
+    )
+    .await
+    .map_err(DawnlandError::Unknown)?;
 
-    if task_manager.is_instance_busy(&instance_name).await {
-        return Err(DawnlandError::Unknown(format!(
-            "CONFLICTING_TASK:{}",
-            instance_name
-        ))
-        .into());
-    }
-
-    // Reject duplicate tasks for the same instance before touching any files or flags
-    if let Ok(all_tasks) = task_manager.load_history().await {
-        for t in all_tasks {
-            if t.status.is_active()
-                && t.task_type
-                    .instance_id()
-                    .as_deref()
-                    .is_some_and(|id| id.eq_ignore_ascii_case(&instance_name))
-            {
-                return Err(DawnlandError::Unknown(format!(
-                    "CONFLICTING_TASK:{}",
-                    t.task_type.name()
-                ))
-                .into());
-            }
-        }
-    }
-
-    let base_dir = crate::core::mojang::get_minecraft_base();
-    let instance_dir = base_dir.join("versions").join(&instance_name);
-    let config_path = instance_dir.join("dlml.json");
-
-    let (dir_existed, config_existed, previous_status) = if !is_update {
-        crate::core::launcher::prepare_fresh_install_dir(&instance_dir, &instance_name, false)
-            .await
-            .map_err(DawnlandError::Unknown)?
-    } else {
-        let instance_lock = crate::core::drop_install::get_instance_lock(&instance_name);
-        let _guard = instance_lock.lock().await;
-        if let Some(running_state) = app.try_state::<crate::core::launcher::RunningInstances>() {
-            if running_state.is_instance_running(&instance_name).await {
-                return Err(DawnlandError::Unknown("GAME_IS_RUNNING".to_string()).into());
-            }
-        }
-        let dir_existed = instance_dir.exists();
-        let config_existed = config_path.exists();
-        let prev = crate::core::launcher::read_instance_status_if_present(&instance_dir).await;
-        protect_existing_instance(&instance_dir)
-            .await
-            .map_err(DawnlandError::Unknown)?;
-        (dir_existed, config_existed, prev)
-    };
+    let instance_dir = crate::core::mojang::get_minecraft_base()
+        .join("versions")
+        .join(&instance_name);
+    let (dir_existed, config_existed, previous_status) =
+        prepare_modpack_instance_dir(&app, &instance_name, &instance_dir, is_update).await?;
     crate::core::instance_icon::advance_instance_icon_generation(
         &instance_name,
         None,
@@ -1679,10 +1826,10 @@ pub async fn download_and_install_online_modpack(
     let task_id = match task_manager
         .spawn_task(
             TaskType::InstallOnlineModpack {
-                url: url.clone(),
-                instance_name: instance_name.clone(),
+                url,
+                instance_name,
                 is_update,
-                project_id: project_id.clone(),
+                project_id,
                 server_id,
                 pack_version_id,
                 pack_file_name,
@@ -1890,6 +2037,78 @@ fn is_modpack_asset_disabled(
     })
 }
 
+async fn load_cached_hash_mappings(
+    sha1s: Vec<String>,
+) -> std::collections::HashMap<String, crate::core::translation::HashMappingEntry> {
+    tokio::task::spawn_blocking(move || {
+        let mut out = std::collections::HashMap::new();
+        let Ok(session) = crate::core::translation::TranslationDb::open_default()
+            .and_then(|db| db.open_lookup_session())
+        else {
+            return out;
+        };
+        for s in sha1s {
+            if let Some(m) = session.get_hash_mapping(&s) {
+                out.insert(s, m);
+            }
+        }
+        out
+    })
+    .await
+    .unwrap_or_default()
+}
+
+async fn fetch_and_cache_modrinth_hashes(
+    missing: Vec<String>,
+    map: &mut std::collections::HashMap<String, crate::core::translation::HashMappingEntry>,
+) {
+    let Ok(matches) = crate::core::modrinth::get_modrinth_version_files_by_hashes(missing).await
+    else {
+        return;
+    };
+    let pids: Vec<String> = matches
+        .iter()
+        .map(|m| m.project_id.clone())
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    let projects = crate::core::modrinth::get_modrinth_projects_batch(pids)
+        .await
+        .unwrap_or_default();
+    let proj_map: std::collections::HashMap<String, crate::core::modrinth::UnifiedModProject> =
+        projects
+            .into_iter()
+            .map(|p| (p.project_id.clone(), p))
+            .collect();
+
+    let mut new_entries = Vec::new();
+    for m in matches {
+        let sha_lower = m.sha1.to_ascii_lowercase();
+        let proj = proj_map.get(&m.project_id);
+        let entry = crate::core::translation::HashMappingEntry {
+            sha1: sha_lower.clone(),
+            cf_murmur2: None,
+            source: "modrinth".to_string(),
+            project_id: m.project_id,
+            slug: proj.map(|p| p.slug.clone()).unwrap_or_default(),
+            version_id: Some(m.version_id),
+            category: "mod".to_string(),
+            raw_name: proj.map(|p| p.title.clone()),
+        };
+        new_entries.push(entry.clone());
+        map.insert(sha_lower, entry);
+    }
+
+    if !new_entries.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(db) = crate::core::translation::TranslationDb::open_default() {
+                let _ = db.save_hash_mappings(&new_entries);
+            }
+        })
+        .await;
+    }
+}
+
 async fn resolve_modrinth_pack_hashes(
     sha1s: &[String],
 ) -> std::collections::HashMap<String, crate::core::translation::HashMappingEntry> {
@@ -1903,69 +2122,14 @@ async fn resolve_modrinth_pack_hashes(
         return std::collections::HashMap::new();
     }
 
-    let sha1_clone = unique_sha1s.clone();
-    let mut map = tokio::task::spawn_blocking(move || {
-        let mut out = std::collections::HashMap::new();
-        if let Ok(session) = crate::core::translation::TranslationDb::open_default()
-            .and_then(|db| db.open_lookup_session())
-        {
-            for s in sha1_clone {
-                if let Some(m) = session.get_hash_mapping(&s) {
-                    out.insert(s, m);
-                }
-            }
-        }
-        out
-    })
-    .await
-    .unwrap_or_default();
-
+    let mut map = load_cached_hash_mappings(unique_sha1s.clone()).await;
     let missing: Vec<String> = unique_sha1s
         .into_iter()
         .filter(|s| !map.contains_key(s))
         .collect();
 
     if !missing.is_empty() {
-        if let Ok(matches) = crate::core::modrinth::get_modrinth_version_files_by_hashes(missing).await {
-            let pids: Vec<String> = matches
-                .iter()
-                .map(|m| m.project_id.clone())
-                .collect::<std::collections::HashSet<_>>()
-                .into_iter()
-                .collect();
-            let projects = crate::core::modrinth::get_modrinth_projects_batch(pids)
-                .await
-                .unwrap_or_default();
-            let proj_map: std::collections::HashMap<String, crate::core::modrinth::UnifiedModProject> =
-                projects.into_iter().map(|p| (p.project_id.clone(), p)).collect();
-
-            let mut new_entries = Vec::new();
-            for m in matches {
-                let sha_lower = m.sha1.to_ascii_lowercase();
-                let proj = proj_map.get(&m.project_id);
-                let entry = crate::core::translation::HashMappingEntry {
-                    sha1: sha_lower.clone(),
-                    cf_murmur2: None,
-                    source: "modrinth".to_string(),
-                    project_id: m.project_id,
-                    slug: proj.map(|p| p.slug.clone()).unwrap_or_default(),
-                    version_id: Some(m.version_id),
-                    category: "mod".to_string(),
-                    raw_name: proj.map(|p| p.title.clone()),
-                };
-                new_entries.push(entry.clone());
-                map.insert(sha_lower, entry);
-            }
-
-            if !new_entries.is_empty() {
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(db) = crate::core::translation::TranslationDb::open_default() {
-                        let _ = db.save_hash_mappings(&new_entries);
-                    }
-                })
-                .await;
-            }
-        }
+        fetch_and_cache_modrinth_hashes(missing, &mut map).await;
     }
 
     map
@@ -2185,5 +2349,204 @@ mod modpack_naming_tests {
         );
         assert_eq!(fallback, "normal-mod-1.0.jar");
         assert!(crate::core::fs_utils::is_safe_single_name(&fallback));
+    }
+
+    #[test]
+    fn test_modpack_category_and_loader_helpers() {
+        assert_eq!(
+            determine_asset_category("resourcepacks/pack.zip"),
+            crate::models::instance::AssetCategory::ResourcePack
+        );
+        assert_eq!(
+            determine_asset_category("shaderpacks/s.zip"),
+            crate::models::instance::AssetCategory::ShaderPack
+        );
+        assert_eq!(
+            determine_asset_category("saves/world.zip"),
+            crate::models::instance::AssetCategory::Save
+        );
+        assert_eq!(
+            determine_asset_category("datapacks/d.zip"),
+            crate::models::instance::AssetCategory::Datapack
+        );
+        assert_eq!(
+            determine_asset_category("mods/m.jar"),
+            crate::models::instance::AssetCategory::Mod
+        );
+
+        assert_eq!(
+            resolve_modpack_loader_enum("neoforge-21.1.0"),
+            Some(crate::models::instance::LoaderType::NeoForge)
+        );
+        assert_eq!(
+            resolve_modpack_loader_enum("forge-47.2.0"),
+            Some(crate::models::instance::LoaderType::Forge)
+        );
+        assert_eq!(
+            resolve_modpack_loader_enum("fabric-0.16.0"),
+            Some(crate::models::instance::LoaderType::Fabric)
+        );
+        assert_eq!(
+            resolve_modpack_loader_enum("quilt-0.25.0"),
+            Some(crate::models::instance::LoaderType::Quilt)
+        );
+        assert_eq!(
+            resolve_modpack_loader_enum(""),
+            Some(crate::models::instance::LoaderType::Vanilla)
+        );
+
+        let deps_forge = crate::core::modpack::ModrinthDependencies {
+            minecraft: "1.20.1".to_string(),
+            forge: Some("47.2.0".to_string()),
+            fabric_loader: None,
+            quilt_loader: None,
+            neoforge: None,
+        };
+        assert_eq!(resolve_modrinth_loader_string(&deps_forge), "forge-47.2.0");
+        let deps_fabric = crate::core::modpack::ModrinthDependencies {
+            minecraft: "1.21.1".to_string(),
+            forge: None,
+            fabric_loader: Some("0.16.9".to_string()),
+            quilt_loader: None,
+            neoforge: None,
+        };
+        assert_eq!(resolve_modrinth_loader_string(&deps_fabric), "fabric-0.16.9");
+        let deps_neo = crate::core::modpack::ModrinthDependencies {
+            minecraft: "1.21.1".to_string(),
+            forge: None,
+            fabric_loader: None,
+            quilt_loader: None,
+            neoforge: Some("21.1.50".to_string()),
+        };
+        assert_eq!(resolve_modrinth_loader_string(&deps_neo), "neoforge-21.1.50");
+        let deps_none = crate::core::modpack::ModrinthDependencies {
+            minecraft: "1.21.1".to_string(),
+            forge: None,
+            fabric_loader: None,
+            quilt_loader: None,
+            neoforge: None,
+        };
+        assert_eq!(resolve_modrinth_loader_string(&deps_none), "");
+    }
+
+    #[tokio::test]
+    async fn test_modpack_manifest_cleanup_and_task_builders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inst_dir = tmp.path().join("PackInst");
+        let mods_dir = inst_dir.join("mods");
+        tokio::fs::create_dir_all(&mods_dir).await.unwrap();
+
+        // Missing assets.json returns empty
+        assert!(load_existing_assets_map(&inst_dir).await.is_empty());
+        assert!(load_existing_manifest(&inst_dir.join("assets.json")).await.assets.is_empty());
+
+        // Write manifest atomically and reload
+        let mut manifest = crate::models::instance::AssetManifest::default();
+        manifest.assets.insert(
+            "mods/kept.jar".to_string(),
+            crate::models::instance::AssetRecord {
+                category: crate::models::instance::AssetCategory::Mod,
+                source_type: crate::models::instance::AssetSourceType::Modrinth,
+                project_id: Some("p1".to_string()),
+                version_id: Some("v1".to_string()),
+                download_url: None,
+                hash_sha1: None,
+                hash_sha512: None,
+                size: Some(12),
+                enabled: true,
+                managed_by_modpack: true,
+                original_filename: Some("kept.jar".to_string()),
+                original_rel_path: Some("mods/kept.jar".to_string()),
+                display_name_zh: None,
+            },
+        );
+        let assets_path = inst_dir.join("assets.json");
+        write_modpack_assets_manifest(&inst_dir, &assets_path, &manifest).await;
+        assert_eq!(load_existing_assets_map(&inst_dir).await.len(), 1);
+
+        // Legacy modpack_files.json cleanup keeps expected, removes outdated, skips traversal
+        tokio::fs::write(mods_dir.join("kept.jar"), b"keep").await.unwrap();
+        tokio::fs::write(mods_dir.join("old.jar.disable"), b"drop").await.unwrap();
+        tokio::fs::write(
+            inst_dir.join("modpack_files.json"),
+            r#"["mods/kept.jar","mods/old.jar","../escape.jar"]"#,
+        )
+        .await
+        .unwrap();
+        let expected = std::collections::HashSet::from(["mods/kept.jar".to_string()]);
+        cleanup_legacy_modpack_files(&inst_dir, &expected).await;
+        assert!(mods_dir.join("kept.jar").exists());
+        assert!(!mods_dir.join("old.jar.disable").exists());
+        assert!(!inst_dir.join("modpack_files.json").exists());
+
+        // copy_cached_version_dir copies only when dst doesn't exist
+        let cache = tmp.path().join("cache");
+        let versions = tmp.path().join("versions");
+        tokio::fs::create_dir_all(cache.join("1.21.1")).await.unwrap();
+        tokio::fs::write(cache.join("1.21.1/1.21.1.json"), b"{}").await.unwrap();
+        copy_cached_version_dir(&cache, &versions, "1.21.1").await;
+        assert!(versions.join("1.21.1/1.21.1.json").exists());
+
+        // Task builders skip unsafe filenames and produce DownloadTask for safe ones
+        let existing_assets_map = std::collections::HashMap::new();
+        let naming_settings = crate::core::settings::LauncherSettings::default();
+        let project_id = Some("pack-pid".to_string());
+        let build_ctx = ModpackTaskBuildCtx {
+            instance_name: "PackInst",
+            instance_dir: &inst_dir,
+            project_id: &project_id,
+            existing_assets_map: &existing_assets_map,
+            naming_settings: &naming_settings,
+            mc_version: "1.21.1",
+            loader: "fabric-0.16.9",
+        };
+        let mut used_cf = std::collections::HashSet::new();
+        let unsafe_cf = crate::core::modrinth::UnifiedModFile {
+            id: "1".to_string(),
+            filename: "../bad.jar".to_string(),
+            version_number: "1.0".to_string(),
+            download_url: "https://example.com/bad.jar".to_string(),
+            release_type: "release".to_string(),
+            date: String::new(),
+            file_size: Some(10),
+            hash: None,
+            dependencies: vec![],
+            mc_versions: vec![],
+        };
+        assert!(build_curseforge_single_task(&build_ctx, unsafe_cf, (String::new(), None, None), None, &mut used_cf).is_none());
+
+        let safe_cf = crate::core::modrinth::UnifiedModFile {
+            id: "2".to_string(),
+            filename: "safe-mod.jar".to_string(),
+            version_number: "1.0".to_string(),
+            download_url: "https://example.com/safe.jar".to_string(),
+            release_type: "release".to_string(),
+            date: String::new(),
+            file_size: Some(20),
+            hash: Some("abcdef".to_string()),
+            dependencies: vec![],
+            mc_versions: vec![],
+        };
+        let cf_task = build_curseforge_single_task(&build_ctx, safe_cf, ("20".to_string(), Some("safe".to_string()), Some("Safe".to_string())), None, &mut used_cf).unwrap();
+        assert!(cf_task.dest_path.ends_with("safe-mod.jar"));
+
+        let mut hash_map = std::collections::HashMap::new();
+        let mut used_mr = std::collections::HashMap::new();
+        let safe_mr = crate::core::modpack::ModrinthModFile {
+            path: "mods/sodium.jar".to_string(),
+            hashes: std::collections::HashMap::new(),
+            env: None,
+            downloads: vec!["https://cdn.modrinth.com/sodium.jar".to_string()],
+            file_size: 123,
+        };
+        let mr_task = build_modrinth_single_task(
+            &build_ctx,
+            safe_mr,
+            (crate::models::instance::AssetCategory::Mod, Some("mr1".to_string()), Some("sodium".to_string()), Some("Sodium".to_string()), "sodium.jar".to_string()),
+            None,
+            &mut hash_map,
+            &mut used_mr,
+        ).unwrap();
+        assert!(mr_task.dest_path.ends_with("sodium.jar"));
     }
 }

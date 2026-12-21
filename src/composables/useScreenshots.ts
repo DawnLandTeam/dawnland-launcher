@@ -70,7 +70,7 @@ export async function requestThumbnail(item: ScreenshotItem): Promise<string | n
   return request;
 }
 
-export async function setScreenshotFavorite(
+export function setScreenshotFavorite(
   instanceId: string,
   filename: string,
   favorite: boolean,
@@ -98,7 +98,7 @@ export async function renameScreenshot(
   return updated;
 }
 
-export async function deleteScreenshots(items: ScreenshotRef[]): Promise<DeleteScreenshotsResult> {
+export function deleteScreenshots(items: ScreenshotRef[]): Promise<DeleteScreenshotsResult> {
   return invoke<DeleteScreenshotsResult>('delete_screenshots', { items });
 }
 
@@ -126,7 +126,7 @@ export async function openScreenshotsFolder(instanceId: string): Promise<void> {
   });
 }
 
-export async function exportScreenshots(
+export function exportScreenshots(
   items: ScreenshotRef[],
   dialogTitle?: string,
 ): Promise<ExportScreenshotsResult> {

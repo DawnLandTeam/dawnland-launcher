@@ -466,6 +466,31 @@ impl ModParser {
         map
     }
 
+    fn load_cache_entries_chunk(
+        conn: &rusqlite::Connection,
+        chunk: &[String],
+        map: &mut HashMap<String, ModMetadata>,
+    ) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT cache_key, mod_id, name, version, has_icon, depends, provides, detected_loader, zh_name_embedded
+             FROM mod_cache WHERE cache_key IN ({})",
+            placeholders
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return;
+        };
+        let params_iter = chunk.iter().map(|k| k as &dyn rusqlite::ToSql);
+        let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(params_iter)) else {
+            return;
+        };
+        while let Ok(Some(row)) = rows.next() {
+            if let Some((key, meta)) = Self::metadata_from_cache_row(row) {
+                map.insert(key, meta);
+            }
+        }
+    }
+
     /// Load cached metadata only for the requested `cache_key`s in chunked queries
     /// to avoid reading unrelated instances' entries into memory.
     pub fn load_cache_entries_for_keys(&self, keys: &[String]) -> HashMap<String, ModMetadata> {
@@ -477,22 +502,7 @@ impl ModParser {
             return map;
         };
         for chunk in keys.chunks(500) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            let sql = format!(
-                "SELECT cache_key, mod_id, name, version, has_icon, depends, provides, detected_loader, zh_name_embedded
-                 FROM mod_cache WHERE cache_key IN ({})",
-                placeholders
-            );
-            if let Ok(mut stmt) = conn.prepare(&sql) {
-                let params_iter = chunk.iter().map(|k| k as &dyn rusqlite::ToSql);
-                if let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(params_iter)) {
-                    while let Ok(Some(row)) = rows.next() {
-                        if let Some((key, meta)) = Self::metadata_from_cache_row(row) {
-                            map.insert(key, meta);
-                        }
-                    }
-                }
-            }
+            Self::load_cache_entries_chunk(&conn, chunk, &mut map);
         }
         map
     }
@@ -661,24 +671,115 @@ impl ModParser {
         Self::estimate_unreferenced_icon_bytes_at(base_dir, now_secs)
     }
 
+    fn ensure_regular_dir(path: &Path, label: &str) -> Result<bool, String> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(format!(
+                    "Failed to inspect {} {}: {}",
+                    label,
+                    path.display(),
+                    e
+                ));
+            }
+        };
+        Ok(!meta.file_type().is_symlink() && meta.file_type().is_dir())
+    }
+
+    fn collect_live_icon_names_from_db(
+        db_path: &Path,
+        live_prefixes: &HashSet<String>,
+    ) -> HashSet<String> {
+        let mut live_icon_names = HashSet::new();
+        let Ok(db_meta) = fs::symlink_metadata(db_path) else {
+            return live_icon_names;
+        };
+        if db_meta.file_type().is_symlink() || !db_meta.file_type().is_file() {
+            return live_icon_names;
+        }
+        let Ok(conn) = open_db_with_timeout(db_path) else {
+            return live_icon_names;
+        };
+        let Ok(mut stmt) = conn.prepare("SELECT cache_key, mod_id FROM mod_cache") else {
+            return live_icon_names;
+        };
+        let Ok(mapped) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        }) else {
+            return live_icon_names;
+        };
+        for (key, mod_id_opt) in mapped.flatten() {
+            if live_prefixes.iter().any(|prefix| key.starts_with(prefix)) {
+                live_icon_names.insert(icon_match_key(&format!(
+                    "{}.png",
+                    sanitize_icon_stem(&key)
+                )));
+                let resolved_stem = resolve_icon_stem(mod_id_opt.as_deref(), &key);
+                live_icon_names.insert(icon_match_key(&format!(
+                    "{}.png",
+                    sanitize_icon_stem(resolved_stem)
+                )));
+            }
+        }
+        live_icon_names
+    }
+
+    fn is_recent_tmp_icon(file_name: &str, metadata: &fs::Metadata, now_secs: u64) -> bool {
+        if !file_name.starts_with(".tmp_") || !file_name.ends_with(".png") {
+            return false;
+        }
+        metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| now_secs.saturating_sub(d.as_secs()) < TMP_ICON_ORPHAN_GRACE_SECS)
+            .unwrap_or(true)
+    }
+
+    fn reclaimable_icon_file_bytes(
+        entry: &fs::DirEntry,
+        now_secs: u64,
+        live_icon_names: &HashSet<String>,
+        sanitized_prefixes: &[String],
+    ) -> u64 {
+        let Ok(ft) = entry.file_type() else {
+            return 0;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            return 0;
+        }
+        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+            return 0;
+        };
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return 0;
+        }
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        if Self::is_recent_tmp_icon(&file_name, &metadata, now_secs) {
+            return 0;
+        }
+        let stem = Path::new(&file_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let match_name = icon_match_key(&file_name);
+        let match_stem = icon_match_key(stem);
+        if live_icon_names.contains(&match_name)
+            || sanitized_prefixes.iter().any(|p| match_stem.starts_with(p))
+        {
+            return 0;
+        }
+        metadata.len()
+    }
+
     fn estimate_unreferenced_icon_bytes_at(base_dir: &Path, now_secs: u64) -> Result<u64, String> {
         let cache_dir = base_dir.join(".mod_cache");
-        let cache_meta = match fs::symlink_metadata(&cache_dir) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(format!("Failed to inspect mod cache directory {}: {}", cache_dir.display(), e)),
-        };
-        if cache_meta.file_type().is_symlink() || !cache_meta.file_type().is_dir() {
+        if !Self::ensure_regular_dir(&cache_dir, "mod cache directory")? {
             return Ok(0);
         }
-
         let icons_dir = cache_dir.join("icons");
-        let icons_meta = match fs::symlink_metadata(&icons_dir) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(format!("Failed to inspect mod icon directory {}: {}", icons_dir.display(), e)),
-        };
-        if icons_meta.file_type().is_symlink() || !icons_meta.file_type().is_dir() {
+        if !Self::ensure_regular_dir(&icons_dir, "mod icon directory")? {
             return Ok(0);
         }
 
@@ -687,77 +788,19 @@ impl ModParser {
             .iter()
             .map(|p| icon_match_key(&sanitize_icon_stem(p)))
             .collect();
-
-        let mut live_icon_names: HashSet<String> = HashSet::new();
-        let db_path = cache_dir.join("cache.db");
-        if let Ok(db_meta) = fs::symlink_metadata(&db_path) {
-            if !db_meta.file_type().is_symlink() && db_meta.file_type().is_file() {
-                if let Ok(conn) = open_db_with_timeout(&db_path) {
-                    if let Ok(mut stmt) = conn.prepare("SELECT cache_key, mod_id FROM mod_cache") {
-                        if let Ok(mapped) = stmt.query_map([], |row| {
-                            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-                        }) {
-                            for (key, mod_id_opt) in mapped.flatten() {
-                                if live_prefixes.iter().any(|prefix| key.starts_with(prefix)) {
-                                    live_icon_names.insert(icon_match_key(&format!(
-                                        "{}.png",
-                                        sanitize_icon_stem(&key)
-                                    )));
-                                    let resolved_stem = resolve_icon_stem(mod_id_opt.as_deref(), &key);
-                                    live_icon_names.insert(icon_match_key(&format!(
-                                        "{}.png",
-                                        sanitize_icon_stem(resolved_stem)
-                                    )));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let live_icon_names =
+            Self::collect_live_icon_names_from_db(&cache_dir.join("cache.db"), &live_prefixes);
 
         let entries = fs::read_dir(&icons_dir)
             .map_err(|e| format!("Failed to read icons dir {}: {}", icons_dir.display(), e))?;
-        let mut reclaimable_bytes = 0u64;
-
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() || !ft.is_file() {
-                continue;
-            }
-            let path = entry.path();
-            let Ok(metadata) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-                continue;
-            }
-            let file_name = entry.file_name().to_string_lossy().to_string();
-            if file_name.starts_with(".tmp_") && file_name.ends_with(".png") {
-                let is_recent_tmp = metadata
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| now_secs.saturating_sub(d.as_secs()) < TMP_ICON_ORPHAN_GRACE_SECS)
-                    .unwrap_or(true);
-                if is_recent_tmp {
-                    continue;
-                }
-            }
-            let stem = Path::new(&file_name)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("");
-            let match_name = icon_match_key(&file_name);
-            let match_stem = icon_match_key(stem);
-            if !live_icon_names.contains(&match_name)
-                && !sanitized_prefixes.iter().any(|p| match_stem.starts_with(p))
-            {
-                reclaimable_bytes = reclaimable_bytes.saturating_add(metadata.len());
-            }
-        }
+        let reclaimable_bytes = entries.flatten().fold(0u64, |acc, entry| {
+            acc.saturating_add(Self::reclaimable_icon_file_bytes(
+                &entry,
+                now_secs,
+                &live_icon_names,
+                &sanitized_prefixes,
+            ))
+        });
 
         Ok(reclaimable_bytes)
     }

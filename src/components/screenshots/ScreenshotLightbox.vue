@@ -195,12 +195,12 @@ const imageTransformStyle = computed(() => ({
 
 <template>
   <Teleport to="body">
-    <div
+    <dialog
       v-if="open && item"
+      open
       data-testid="screenshot-lightbox"
-      role="dialog"
       aria-modal="true"
-      class="fixed inset-0 z-50 flex flex-col bg-black/90 text-white backdrop-blur-md select-none"
+      class="fixed inset-0 z-50 m-0 h-full w-full max-h-none max-w-none border-0 p-0 flex flex-col bg-black/90 text-white backdrop-blur-md select-none"
       @wheel="handleWheel"
     >
       <!-- Top Bar: Title, Instance Badge, Zoom & Close -->
@@ -286,6 +286,7 @@ const imageTransformStyle = computed(() => ({
         class="relative flex flex-1 min-h-0 items-center justify-center overflow-hidden p-6"
         :class="zoom > 1 ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default'"
         @click.self="emit('close')"
+        @keydown.esc="emit('close')"
         @pointerdown="handlePointerDown"
         @pointermove="handlePointerMove"
         @pointerup="handlePointerUp"
@@ -427,6 +428,6 @@ const imageTransformStyle = computed(() => ({
           </DButton>
         </div>
       </div>
-    </div>
+    </dialog>
   </Teleport>
 </template>

@@ -186,6 +186,38 @@ function getActionLabel(action: { type: string, payload: string, label?: string 
   return action.label || action.type;
 }
 
+function extractErrorMessage(err: unknown): string {
+  if (typeof err === 'object' && err !== null && 'message' in err) {
+    return String((err as { message: unknown }).message);
+  }
+  return String(err);
+}
+
+function handleAnalysisError(err: unknown): void {
+  logger.error("AI Analysis failed:", err);
+  if (streamErrorOccurred.value) return;
+
+  const msg = extractErrorMessage(err);
+  if (msg.includes('AI_REMOTE_NOT_CONFIGURED')) {
+    isRemoteUnconfigured.value = true;
+    analysisPhase.value = 'idle';
+  } else {
+    aiError.value = msg;
+    analysisPhase.value = 'error';
+  }
+}
+
+function cleanupAiListeners(): void {
+  if (unlistenChunk) {
+    unlistenChunk();
+    unlistenChunk = null;
+  }
+  if (unlistenStreamError) {
+    unlistenStreamError();
+    unlistenStreamError = null;
+  }
+}
+
 async function analyzeWithAi() {
   if (!props.logContext) {
     aiError.value = t('crash.ai.noLogContext');
@@ -213,7 +245,6 @@ async function analyzeWithAi() {
   try {
     await refreshAiConfigState();
     if (isRemoteUnconfigured.value) {
-      isAnalyzing.value = false;
       analysisPhase.value = 'idle';
       return;
     }
@@ -227,7 +258,6 @@ async function analyzeWithAi() {
     aiAnalysisResult.value = result;
     if (!streamErrorOccurred.value) {
       analysisPhase.value = 'done';
-      // Persist to crash history (crash context only, requires instance id)
       if (props.versionId && props.contextType === 'crash') {
         saveCrashHistory(result).catch((e) => {
           logger.warn('Failed to save crash history:', e);
@@ -235,24 +265,9 @@ async function analyzeWithAi() {
       }
     }
   } catch (err: unknown) {
-    logger.error("AI Analysis failed:", err);
-    // Only set error if the stream-error listener hasn't already handled it.
-    if (!streamErrorOccurred.value) {
-      const msg =
-        typeof err === 'object' && err !== null && 'message' in err
-          ? String((err as { message: unknown }).message)
-          : String(err);
-      if (msg.includes('AI_REMOTE_NOT_CONFIGURED')) {
-        isRemoteUnconfigured.value = true;
-        analysisPhase.value = 'idle';
-      } else {
-        aiError.value = msg;
-        analysisPhase.value = 'error';
-      }
-    }
+    handleAnalysisError(err);
   } finally {
-    if (unlistenChunk) { unlistenChunk(); unlistenChunk = null; }
-    if (unlistenStreamError) { unlistenStreamError(); unlistenStreamError = null; }
+    cleanupAiListeners();
     isAnalyzing.value = false;
   }
 }

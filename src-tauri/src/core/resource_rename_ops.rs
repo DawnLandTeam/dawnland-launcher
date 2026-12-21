@@ -502,11 +502,396 @@ async fn read_instance_mc_and_loader(instance_dir: &Path, instance_id: &str) -> 
 /// Event-driven background identification of instance resources via SHA-1 / CurseForge MurmurHash2,
 /// local JAR `zh_cn.json` extraction, and local `translations.db` matching.
 /// Emits `"instance-translations-updated"` when any new metadata or translation is written.
+struct ResolveWorkItem {
+    file: ScannedResourceFile,
+    manifest_key: String,
+    sha1: String,
+    sha512: Option<String>,
+    murmur2: u32,
+}
+
+struct ResolveItemLookupSpec {
+    manifest_key: String,
+    category: AssetCategory,
+    source: Option<String>,
+    project_id: Option<String>,
+    slug: Option<String>,
+    mod_id: Option<String>,
+    raw_name: Option<String>,
+}
+
+async fn load_and_sanitize_manifest(instance_dir: &Path, assets_path: &Path) -> AssetManifest {
+    let mut manifest = {
+        let _lock = MANIFEST_LOCK.lock().await;
+        if let Ok(content) = tokio::fs::read_to_string(assets_path).await {
+            serde_json::from_str::<AssetManifest>(&content).unwrap_or_default()
+        } else {
+            AssetManifest::default()
+        }
+    };
+    let (_, sanitized_dirty) = sanitize_polluted_modpack_manifest(instance_dir, &mut manifest).await;
+    if sanitized_dirty {
+        let _lock = MANIFEST_LOCK.lock().await;
+        if let Ok(json_str) = serde_json::to_string_pretty(&manifest) {
+            let _ = write_file_atomic(assets_path, json_str.as_bytes()).await;
+        }
+    }
+    manifest
+}
+
+async fn build_resolve_work_items(
+    scanned: Vec<ScannedResourceFile>,
+    manifest: &AssetManifest,
+) -> Vec<ResolveWorkItem> {
+    let mut work_items = Vec::with_capacity(scanned.len());
+    for file in scanned {
+        let existing_key = find_record_key(manifest, &file);
+        let existing_rec = existing_key.as_ref().and_then(|k| manifest.assets.get(k));
+        let (sha1, sha512) = if let Some(h) = existing_rec.and_then(|r| r.hash_sha1.clone()) {
+            (h.to_ascii_lowercase(), existing_rec.and_then(|r| r.hash_sha512.clone()))
+        } else {
+            let Ok((s1, s512)) = calculate_file_hashes(&file.disk_path).await else {
+                continue;
+            };
+            (s1, Some(s512))
+        };
+        let murmur2 = calculate_curseforge_hash(&file.disk_path).await.unwrap_or(0);
+        let manifest_key = existing_key.unwrap_or_else(|| {
+            if file.enabled {
+                file.rel_path.clone()
+            } else {
+                file.rel_path.trim_end_matches(".disable").to_string()
+            }
+        });
+        work_items.push(ResolveWorkItem {
+            file,
+            manifest_key,
+            sha1,
+            sha512,
+            murmur2,
+        });
+    }
+    work_items
+}
+
+async fn load_cached_resolve_hash_map(sha1s: Vec<String>) -> HashMap<String, HashMappingEntry> {
+    tokio::task::spawn_blocking(move || {
+        let mut map = HashMap::new();
+        let Ok(session) = TranslationDb::open_default().and_then(|db| db.open_lookup_session()) else {
+            return map;
+        };
+        for s in sha1s {
+            if let Some(m) = session.get_hash_mapping(&s) {
+                map.insert(s, m);
+            }
+        }
+        map
+    })
+    .await
+    .unwrap_or_default()
+}
+
+async fn resolve_missing_via_modrinth(
+    need_mr_sha1: Vec<String>,
+    work_items: &[ResolveWorkItem],
+    new_mappings: &mut Vec<HashMappingEntry>,
+    newly_resolved_sha1: &mut HashSet<String>,
+) {
+    if need_mr_sha1.is_empty() {
+        return;
+    }
+    let Ok(mr_matches) = crate::core::modrinth::get_modrinth_version_files_by_hashes(need_mr_sha1).await else {
+        return;
+    };
+    let pids: Vec<String> = mr_matches
+        .iter()
+        .map(|m| m.project_id.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mr_projects = crate::core::modrinth::get_modrinth_projects_batch(pids)
+        .await
+        .unwrap_or_default();
+    let proj_map: HashMap<String, UnifiedModProject> = mr_projects
+        .into_iter()
+        .map(|p| (p.project_id.clone(), p))
+        .collect();
+
+    for m in mr_matches {
+        let sha_lower = m.sha1.to_ascii_lowercase();
+        let proj = proj_map.get(&m.project_id);
+        let item_opt = work_items.iter().find(|w| w.sha1 == sha_lower);
+        let cat_str = item_opt
+            .map(|w| category_to_key(&w.file.category).to_string())
+            .unwrap_or_else(|| "mod".to_string());
+        let murmur = item_opt.map(|w| w.murmur2).filter(|v| *v != 0);
+        new_mappings.push(HashMappingEntry {
+            sha1: sha_lower.clone(),
+            cf_murmur2: murmur,
+            source: "modrinth".to_string(),
+            project_id: m.project_id.clone(),
+            slug: proj.map(|p| p.slug.clone()).unwrap_or_default(),
+            version_id: Some(m.version_id),
+            category: cat_str,
+            raw_name: proj.map(|p| p.title.clone()),
+        });
+        newly_resolved_sha1.insert(sha_lower);
+    }
+}
+
+async fn resolve_missing_via_curseforge(
+    need_cf_murmur: Vec<u32>,
+    work_items: &[ResolveWorkItem],
+    new_mappings: &mut Vec<HashMappingEntry>,
+    newly_resolved_sha1: &mut HashSet<String>,
+) {
+    if need_cf_murmur.is_empty() {
+        return;
+    }
+    let Ok(cf_matches) = crate::core::curseforge::get_cf_files_by_fingerprints(need_cf_murmur).await else {
+        return;
+    };
+    let mod_ids: Vec<i64> = cf_matches
+        .iter()
+        .filter_map(|m| m.project_id.parse::<i64>().ok())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let cf_projects = crate::core::curseforge::get_cf_projects_batch(mod_ids)
+        .await
+        .unwrap_or_default();
+    let proj_map: HashMap<String, UnifiedModProject> = cf_projects
+        .into_iter()
+        .map(|p| (p.project_id.clone(), p))
+        .collect();
+
+    for m in cf_matches {
+        let Some(w) = work_items.iter().find(|w| w.murmur2 == m.fingerprint) else {
+            continue;
+        };
+        if newly_resolved_sha1.contains(&w.sha1) {
+            continue;
+        }
+        let proj = proj_map.get(&m.project_id);
+        new_mappings.push(HashMappingEntry {
+            sha1: w.sha1.clone(),
+            cf_murmur2: Some(m.fingerprint),
+            source: "curseforge".to_string(),
+            project_id: m.project_id.clone(),
+            slug: proj.map(|p| p.slug.clone()).unwrap_or_default(),
+            version_id: Some(m.file_id),
+            category: category_to_key(&w.file.category).to_string(),
+            raw_name: proj.map(|p| p.title.clone()),
+        });
+        newly_resolved_sha1.insert(w.sha1.clone());
+    }
+}
+
+async fn resolve_and_merge_hash_mappings(
+    work_items: &[ResolveWorkItem],
+    manifest: &AssetManifest,
+) -> HashMap<String, HashMappingEntry> {
+    let sha1s: Vec<String> = work_items.iter().map(|w| w.sha1.clone()).collect();
+    let mut all_hash_map = load_cached_resolve_hash_map(sha1s).await;
+
+    let mut need_mr_sha1 = Vec::new();
+    let mut need_cf_murmur = Vec::new();
+    for w in work_items {
+        let has_proj = manifest
+            .assets
+            .get(&w.manifest_key)
+            .and_then(|r| r.project_id.as_ref())
+            .is_some();
+        if !has_proj && !all_hash_map.contains_key(&w.sha1) {
+            need_mr_sha1.push(w.sha1.clone());
+            if w.murmur2 != 0 {
+                need_cf_murmur.push(w.murmur2);
+            }
+        }
+    }
+
+    let mut new_mappings = Vec::new();
+    let mut newly_resolved_sha1 = HashSet::new();
+    resolve_missing_via_modrinth(need_mr_sha1, work_items, &mut new_mappings, &mut newly_resolved_sha1).await;
+    need_cf_murmur.retain(|m| {
+        work_items
+            .iter()
+            .any(|w| w.murmur2 == *m && !newly_resolved_sha1.contains(&w.sha1))
+    });
+    resolve_missing_via_curseforge(need_cf_murmur, work_items, &mut new_mappings, &mut newly_resolved_sha1).await;
+
+    if !new_mappings.is_empty() {
+        let mappings_clone = new_mappings.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(db) = TranslationDb::open_default() {
+                let _ = db.save_hash_mappings(&mappings_clone);
+            }
+        })
+        .await;
+    }
+
+    for m in new_mappings {
+        all_hash_map.insert(m.sha1.clone(), m);
+    }
+    all_hash_map
+}
+
+fn author_entry_from_mod_meta(meta: &crate::core::mod_parser::ModMetadata) -> Option<TranslationEntry> {
+    let clean_zh = meta.zh_name_embedded.as_deref()?.trim();
+    if clean_zh.is_empty() {
+        return None;
+    }
+    Some(TranslationEntry {
+        category: "mod".to_string(),
+        cf_project_id: None,
+        cf_slug: None,
+        mr_project_id: None,
+        mr_slug: None,
+        mod_ids: meta.mod_id.clone().unwrap_or_default(),
+        raw_name: meta.name.clone().unwrap_or_default(),
+        zh_name: clean_zh.to_string(),
+        zh_short_name: extract_short_zh_name(clean_zh),
+        zh_aliases: String::new(),
+        zh_summary: String::new(),
+        wiki_id: 0,
+        trust_level: TRUST_AUTHOR_LANG,
+        source_tag: "author_lang".to_string(),
+        updated_at: 0,
+    })
+}
+
+async fn extract_mod_metadata_and_author_translations(
+    base_dir: &Path,
+    work_items: &[ResolveWorkItem],
+    loader_type: &str,
+) -> HashMap<String, crate::core::mod_parser::ModMetadata> {
+    let base_dir_clone = base_dir.to_path_buf();
+    let loader_clone = loader_type.to_string();
+    let mod_files: Vec<(String, PathBuf, String)> = work_items
+        .iter()
+        .filter(|w| w.file.category == AssetCategory::Mod)
+        .map(|w| {
+            let key = build_mod_cache_key(&w.file.base_filename, w.file.size, w.file.mtime, loader_type);
+            (w.manifest_key.clone(), w.file.disk_path.clone(), key)
+        })
+        .collect();
+
+    tokio::task::spawn_blocking(move || {
+        let parser = ModParser::new(&base_dir_clone);
+        let mut cached = parser.load_all_cache();
+        let mut out = HashMap::new();
+        let mut author_entries = Vec::new();
+        for (manifest_key, disk_path, cache_key) in mod_files {
+            let meta = if let Some(m) = cached.get(&cache_key) {
+                m.clone()
+            } else {
+                let parsed = parser.parse_mod(&disk_path, &cache_key, Some(loader_clone.as_str()));
+                cached.insert(cache_key.clone(), parsed.clone());
+                parser.set_cache_entry(&cache_key, &parsed);
+                parsed
+            };
+            if let Some(entry) = author_entry_from_mod_meta(&meta) {
+                author_entries.push(entry);
+            }
+            out.insert(manifest_key, meta);
+        }
+        if !author_entries.is_empty() {
+            if let Ok(db) = TranslationDb::open_default() {
+                let _ = db.upsert_entries_batch(&author_entries);
+            }
+        }
+        out
+    })
+    .await
+    .unwrap_or_default()
+}
+
+fn build_lookup_specs(
+    work_items: &[ResolveWorkItem],
+    manifest: &AssetManifest,
+    all_hash_map: &HashMap<String, HashMappingEntry>,
+    mod_meta_map: &HashMap<String, crate::core::mod_parser::ModMetadata>,
+) -> Vec<ResolveItemLookupSpec> {
+    work_items
+        .iter()
+        .map(|w| {
+            let rec_opt = manifest.assets.get(&w.manifest_key);
+            let hmap = all_hash_map.get(&w.sha1);
+            let mod_meta = mod_meta_map.get(&w.manifest_key);
+            let source = hmap.map(|h| h.source.clone()).or_else(|| {
+                rec_opt.and_then(|r| match r.source_type {
+                    AssetSourceType::Modrinth => Some("modrinth".to_string()),
+                    AssetSourceType::CurseForge => Some("curseforge".to_string()),
+                    _ => None,
+                })
+            });
+            ResolveItemLookupSpec {
+                manifest_key: w.manifest_key.clone(),
+                category: w.file.category.clone(),
+                source,
+                project_id: hmap
+                    .map(|h| h.project_id.clone())
+                    .or_else(|| rec_opt.and_then(|r| r.project_id.clone())),
+                slug: hmap.map(|h| h.slug.clone()).filter(|s| !s.is_empty()),
+                mod_id: mod_meta.and_then(|m| m.mod_id.clone()),
+                raw_name: hmap
+                    .and_then(|h| h.raw_name.clone())
+                    .or_else(|| mod_meta.and_then(|m| m.name.clone())),
+            }
+        })
+        .collect()
+}
+
+fn apply_resolved_entry_to_record(
+    record: &mut AssetRecord,
+    w: &ResolveWorkItem,
+    spec: &ResolveItemLookupSpec,
+    hmap: Option<&HashMappingEntry>,
+    zh_short: Option<String>,
+) -> bool {
+    let mut changed = false;
+    if record.hash_sha1.is_none() {
+        record.hash_sha1 = Some(w.sha1.clone());
+        changed = true;
+    }
+    if record.hash_sha512.is_none() && w.sha512.is_some() {
+        record.hash_sha512 = w.sha512.clone();
+        changed = true;
+    }
+    if record.project_id.is_none() {
+        if let Some(pid) = &spec.project_id {
+            record.project_id = Some(pid.clone());
+            if let Some(h) = hmap {
+                record.source_type = if h.source.eq_ignore_ascii_case("modrinth") {
+                    AssetSourceType::Modrinth
+                } else if h.source.eq_ignore_ascii_case("curseforge") {
+                    AssetSourceType::CurseForge
+                } else {
+                    record.source_type.clone()
+                };
+                if record.version_id.is_none() {
+                    record.version_id = h.version_id.clone();
+                }
+            }
+            changed = true;
+        }
+    }
+    if record.original_filename.is_none() {
+        record.original_filename = Some(strip_known_zh_prefixes(&w.file.base_filename));
+        changed = true;
+    }
+    if zh_short.is_some() && record.display_name_zh != zh_short {
+        record.display_name_zh = zh_short;
+        changed = true;
+    }
+    changed
+}
+
 #[tauri::command]
 pub async fn resolve_instance_translations(
     app: AppHandle,
     instance_id: String,
-    force_online: Option<bool>,
+    _force_online: Option<bool>,
 ) -> Result<usize, String> {
     if !is_safe_single_name(&instance_id) {
         return Err("Invalid instance ID".to_string());
@@ -525,313 +910,13 @@ pub async fn resolve_instance_translations(
     }
 
     let assets_path = instance_dir.join("assets.json");
-    let mut manifest = {
-        let _lock = MANIFEST_LOCK.lock().await;
-        if let Ok(content) = tokio::fs::read_to_string(&assets_path).await {
-            serde_json::from_str::<AssetManifest>(&content).unwrap_or_default()
-        } else {
-            AssetManifest::default()
-        }
-    };
-    let (_, sanitized_dirty) = sanitize_polluted_modpack_manifest(&instance_dir, &mut manifest).await;
-    if sanitized_dirty {
-        let _lock = MANIFEST_LOCK.lock().await;
-        if let Ok(json_str) = serde_json::to_string_pretty(&manifest) {
-            let _ = write_file_atomic(&assets_path, json_str.as_bytes()).await;
-        }
-    }
-
+    let mut manifest = load_and_sanitize_manifest(&instance_dir, &assets_path).await;
     let (_, loader_type) = read_instance_mc_and_loader(&instance_dir, &instance_id).await;
-
-    // Step 1: Compute missing SHA-1 hashes & Murmur2 hashes, plus check cached file_hash_map
-    struct FileWorkItem {
-        file: ScannedResourceFile,
-        manifest_key: String,
-        sha1: String,
-        sha512: Option<String>,
-        murmur2: u32,
-    }
-
-    let mut work_items = Vec::with_capacity(scanned.len());
-    for file in scanned {
-        let existing_key = find_record_key(&manifest, &file);
-        let existing_rec = existing_key.as_ref().and_then(|k| manifest.assets.get(k));
-
-        let (sha1, sha512) = if let Some(h) = existing_rec.and_then(|r| r.hash_sha1.clone()) {
-            (h.to_ascii_lowercase(), existing_rec.and_then(|r| r.hash_sha512.clone()))
-        } else {
-            match calculate_file_hashes(&file.disk_path).await {
-                Ok((s1, s512)) => (s1, Some(s512)),
-                Err(_) => continue,
-            }
-        };
-
-        let murmur2 = calculate_curseforge_hash(&file.disk_path).await.unwrap_or(0);
-        let manifest_key = existing_key.unwrap_or_else(|| {
-            if file.enabled {
-                file.rel_path.clone()
-            } else {
-                file.rel_path.trim_end_matches(".disable").to_string()
-            }
-        });
-
-        work_items.push(FileWorkItem {
-            file,
-            manifest_key,
-            sha1,
-            sha512,
-            murmur2,
-        });
-    }
-
-    // Step 2: Check local `file_hash_map` for existing hash->project mappings
-    let sha1s: Vec<String> = work_items.iter().map(|w| w.sha1.clone()).collect();
-    let cached_hash_map = tokio::task::spawn_blocking(move || {
-        let mut map = HashMap::new();
-        if let Ok(session) = TranslationDb::open_default().and_then(|db| db.open_lookup_session()) {
-            for s in sha1s {
-                if let Some(m) = session.get_hash_mapping(&s) {
-                    map.insert(s, m);
-                }
-            }
-        }
-        map
-    })
-    .await
-    .unwrap_or_default();
-
-    let mut need_mr_sha1 = Vec::new();
-    let mut need_cf_murmur = Vec::new();
-
-    for w in &work_items {
-        let has_proj = manifest
-            .assets
-            .get(&w.manifest_key)
-            .and_then(|r| r.project_id.as_ref())
-            .is_some();
-        if !has_proj && !cached_hash_map.contains_key(&w.sha1) {
-            need_mr_sha1.push(w.sha1.clone());
-            if w.murmur2 != 0 {
-                need_cf_murmur.push(w.murmur2);
-            }
-        }
-    }
-
-    // Step 3: Batch Modrinth hash recognition
-    let mut new_mappings: Vec<HashMappingEntry> = Vec::new();
-    let mut newly_resolved_sha1: HashSet<String> = HashSet::new();
-
-    if !need_mr_sha1.is_empty() {
-        if let Ok(mr_matches) = crate::core::modrinth::get_modrinth_version_files_by_hashes(need_mr_sha1).await {
-            let pids: Vec<String> = mr_matches
-                .iter()
-                .map(|m| m.project_id.clone())
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            let mr_projects = crate::core::modrinth::get_modrinth_projects_batch(pids)
-                .await
-                .unwrap_or_default();
-            let proj_map: HashMap<String, UnifiedModProject> = mr_projects
-                .into_iter()
-                .map(|p| (p.project_id.clone(), p))
-                .collect();
-
-            for m in mr_matches {
-                let sha_lower = m.sha1.to_ascii_lowercase();
-                let proj = proj_map.get(&m.project_id);
-                let cat_str = work_items
-                    .iter()
-                    .find(|w| w.sha1 == sha_lower)
-                    .map(|w| category_to_key(&w.file.category).to_string())
-                    .unwrap_or_else(|| "mod".to_string());
-                let murmur = work_items
-                    .iter()
-                    .find(|w| w.sha1 == sha_lower)
-                    .map(|w| w.murmur2);
-                new_mappings.push(HashMappingEntry {
-                    sha1: sha_lower.clone(),
-                    cf_murmur2: murmur.filter(|v| *v != 0),
-                    source: "modrinth".to_string(),
-                    project_id: m.project_id.clone(),
-                    slug: proj.map(|p| p.slug.clone()).unwrap_or_default(),
-                    version_id: Some(m.version_id),
-                    category: cat_str,
-                    raw_name: proj.map(|p| p.title.clone()),
-                });
-                newly_resolved_sha1.insert(sha_lower);
-            }
-        }
-    }
-
-    // Step 4: Batch CurseForge Murmur2 recognition for anything Modrinth missed
-    need_cf_murmur.retain(|m| {
-        work_items
-            .iter()
-            .any(|w| w.murmur2 == *m && !newly_resolved_sha1.contains(&w.sha1))
-    });
-    if !need_cf_murmur.is_empty() {
-        if let Ok(cf_matches) = crate::core::curseforge::get_cf_files_by_fingerprints(need_cf_murmur).await {
-            let mod_ids: Vec<i64> = cf_matches
-                .iter()
-                .filter_map(|m| m.project_id.parse::<i64>().ok())
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            let cf_projects = crate::core::curseforge::get_cf_projects_batch(mod_ids)
-                .await
-                .unwrap_or_default();
-            let proj_map: HashMap<String, UnifiedModProject> = cf_projects
-                .into_iter()
-                .map(|p| (p.project_id.clone(), p))
-                .collect();
-
-            for m in cf_matches {
-                if let Some(w) = work_items.iter().find(|w| w.murmur2 == m.fingerprint) {
-                    if newly_resolved_sha1.contains(&w.sha1) {
-                        continue;
-                    }
-                    let proj = proj_map.get(&m.project_id);
-                    new_mappings.push(HashMappingEntry {
-                        sha1: w.sha1.clone(),
-                        cf_murmur2: Some(m.fingerprint),
-                        source: "curseforge".to_string(),
-                        project_id: m.project_id.clone(),
-                        slug: proj.map(|p| p.slug.clone()).unwrap_or_default(),
-                        version_id: Some(m.file_id),
-                        category: category_to_key(&w.file.category).to_string(),
-                        raw_name: proj.map(|p| p.title.clone()),
-                    });
-                    newly_resolved_sha1.insert(w.sha1.clone());
-                }
-            }
-        }
-    }
-
-    if !new_mappings.is_empty() {
-        let mappings_clone = new_mappings.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(db) = TranslationDb::open_default() {
-                let _ = db.save_hash_mappings(&mappings_clone);
-            }
-        })
-        .await;
-    }
-
-    // Merge all hash mappings
-    let mut all_hash_map = cached_hash_map;
-    for m in new_mappings {
-        all_hash_map.insert(m.sha1.clone(), m);
-    }
-
-    // Step 5: Extract mod metadata (mod_id, name, embedded zh_cn.json) and upsert Tier-2 author translations
-    let mod_meta_map: HashMap<String, crate::core::mod_parser::ModMetadata> = {
-        let base_dir_clone = base_dir.clone();
-        let mod_files: Vec<(String, PathBuf, String)> = work_items
-            .iter()
-            .filter(|w| w.file.category == AssetCategory::Mod)
-            .map(|w| {
-                let key = build_mod_cache_key(&w.file.base_filename, w.file.size, w.file.mtime, &loader_type);
-                (w.manifest_key.clone(), w.file.disk_path.clone(), key)
-            })
-            .collect();
-        let loader_clone = loader_type.clone();
-        tokio::task::spawn_blocking(move || {
-            let parser = ModParser::new(&base_dir_clone);
-            let mut cached = parser.load_all_cache();
-            let mut out = HashMap::new();
-            let mut author_entries = Vec::new();
-            for (manifest_key, disk_path, cache_key) in mod_files {
-                let meta = if let Some(m) = cached.get(&cache_key) {
-                    m.clone()
-                } else {
-                    let parsed = parser.parse_mod(&disk_path, &cache_key, Some(loader_clone.as_str()));
-                    cached.insert(cache_key.clone(), parsed.clone());
-                    parser.set_cache_entry(&cache_key, &parsed);
-                    parsed
-                };
-                if let Some(ref zh_emb) = meta.zh_name_embedded {
-                    let clean_zh = zh_emb.trim();
-                    if !clean_zh.is_empty() {
-                        author_entries.push(TranslationEntry {
-                            category: "mod".to_string(),
-                            cf_project_id: None,
-                            cf_slug: None,
-                            mr_project_id: None,
-                            mr_slug: None,
-                            mod_ids: meta.mod_id.clone().unwrap_or_default(),
-                            raw_name: meta.name.clone().unwrap_or_default(),
-                            zh_name: clean_zh.to_string(),
-                            zh_short_name: extract_short_zh_name(clean_zh),
-                            zh_aliases: String::new(),
-                            zh_summary: String::new(),
-                            wiki_id: 0,
-                            trust_level: TRUST_AUTHOR_LANG,
-                            source_tag: "author_lang".to_string(),
-                            updated_at: 0,
-                        });
-                    }
-                }
-                out.insert(manifest_key, meta);
-            }
-            if !author_entries.is_empty() {
-                if let Ok(db) = TranslationDb::open_default() {
-                    let _ = db.upsert_entries_batch(&author_entries);
-                }
-            }
-            out
-        })
-        .await
-        .unwrap_or_default()
-    };
-
-    // Step 6: Lookup translations locally from translations.db
-    struct ItemLookupSpec {
-        manifest_key: String,
-        category: AssetCategory,
-        source: Option<String>,
-        project_id: Option<String>,
-        slug: Option<String>,
-        mod_id: Option<String>,
-        raw_name: Option<String>,
-    }
-
-    let mut specs = Vec::with_capacity(work_items.len());
-    for w in &work_items {
-        let rec_opt = manifest.assets.get(&w.manifest_key);
-        let hmap = all_hash_map.get(&w.sha1);
-        let mod_meta = mod_meta_map.get(&w.manifest_key);
-
-        let source = hmap
-            .map(|h| h.source.clone())
-            .or_else(|| {
-                rec_opt.and_then(|r| match r.source_type {
-                    AssetSourceType::Modrinth => Some("modrinth".to_string()),
-                    AssetSourceType::CurseForge => Some("curseforge".to_string()),
-                    _ => None,
-                })
-            });
-        let project_id = hmap
-            .map(|h| h.project_id.clone())
-            .or_else(|| rec_opt.and_then(|r| r.project_id.clone()));
-        let slug = hmap
-            .map(|h| h.slug.clone())
-            .filter(|s| !s.is_empty());
-        let mod_id = mod_meta.and_then(|m| m.mod_id.clone());
-        let raw_name = hmap
-            .and_then(|h| h.raw_name.clone())
-            .or_else(|| mod_meta.and_then(|m| m.name.clone()));
-
-        specs.push(ItemLookupSpec {
-            manifest_key: w.manifest_key.clone(),
-            category: w.file.category.clone(),
-            source,
-            project_id,
-            slug,
-            mod_id,
-            raw_name,
-        });
-    }
+    let work_items = build_resolve_work_items(scanned, &manifest).await;
+    let all_hash_map = resolve_and_merge_hash_mappings(&work_items, &manifest).await;
+    let mod_meta_map =
+        extract_mod_metadata_and_author_translations(base_dir, &work_items, &loader_type).await;
+    let specs = build_lookup_specs(&work_items, &manifest, &all_hash_map, &mod_meta_map);
 
     let lookup_inputs: Vec<_> = specs
         .iter()
@@ -846,8 +931,7 @@ pub async fn resolve_instance_translations(
             )
         })
         .collect();
-
-    let mut local_results = tokio::task::spawn_blocking(move || {
+    let local_results = tokio::task::spawn_blocking(move || {
         let Ok(session) = TranslationDb::open_default().and_then(|db| db.open_lookup_session()) else {
             return vec![None; lookup_inputs.len()];
         };
@@ -868,16 +952,8 @@ pub async fn resolve_instance_translations(
     .await
     .unwrap_or_else(|_| vec![None; specs.len()]);
 
-    // Fast-path: local dictionary lookup only.
-    // Online /resolve queries have been completely removed in favor of local consensus dictionary.
-
-    // Step 7: Persist discovered project IDs, hashes, and localized names into assets.json
     let mut updated_count = 0usize;
-    for ((w, spec), found) in work_items
-        .iter()
-        .zip(specs.iter())
-        .zip(local_results)
-    {
+    for ((w, spec), found) in work_items.iter().zip(specs.iter()).zip(local_results) {
         let hmap = all_hash_map.get(&w.sha1);
         let mod_meta = mod_meta_map.get(&w.manifest_key);
         let zh_short = found
@@ -903,43 +979,7 @@ pub async fn resolve_instance_translations(
                 original_rel_path: None,
                 display_name_zh: None,
             });
-
-        let mut changed = false;
-        if record.hash_sha1.is_none() {
-            record.hash_sha1 = Some(w.sha1.clone());
-            changed = true;
-        }
-        if record.hash_sha512.is_none() && w.sha512.is_some() {
-            record.hash_sha512 = w.sha512.clone();
-            changed = true;
-        }
-        if record.project_id.is_none() {
-            if let Some(pid) = &spec.project_id {
-                record.project_id = Some(pid.clone());
-                if let Some(h) = hmap {
-                    record.source_type = if h.source.eq_ignore_ascii_case("modrinth") {
-                        AssetSourceType::Modrinth
-                    } else if h.source.eq_ignore_ascii_case("curseforge") {
-                        AssetSourceType::CurseForge
-                    } else {
-                        record.source_type.clone()
-                    };
-                    if record.version_id.is_none() {
-                        record.version_id = h.version_id.clone();
-                    }
-                }
-                changed = true;
-            }
-        }
-        if record.original_filename.is_none() {
-            record.original_filename = Some(strip_known_zh_prefixes(&w.file.base_filename));
-            changed = true;
-        }
-        if zh_short.is_some() && record.display_name_zh != zh_short {
-            record.display_name_zh = zh_short;
-            changed = true;
-        }
-        if changed {
+        if apply_resolved_entry_to_record(record, w, spec, hmap, zh_short) {
             updated_count += 1;
         }
     }

@@ -129,6 +129,7 @@ const resolutionLabel = computed(() => {
   <div
     ref="cardRef"
     data-testid="screenshot-card"
+    tabindex="0"
     class="group relative flex flex-col overflow-hidden rounded-xl border bg-white/80 dark:bg-zinc-900/80 backdrop-blur-sm shadow-sm transition-all duration-200 hover:shadow-md cursor-pointer select-none"
     :class="[
       selected
@@ -136,6 +137,8 @@ const resolutionLabel = computed(() => {
         : 'border-neutral-200/70 dark:border-zinc-800/80 hover:border-emerald-500/50',
     ]"
     @click="handleCardClick"
+    @keydown.enter.self="handleCardClick"
+    @keydown.space.self.prevent="handleCardClick"
   >
     <!-- Thumbnail Preview Area -->
     <div class="relative aspect-video w-full overflow-hidden bg-neutral-200/70 dark:bg-zinc-800/80">

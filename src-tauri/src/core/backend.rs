@@ -261,56 +261,48 @@ impl BackendEndpointManager {
         &self.endpoints
     }
 
+    fn match_endpoint_path(parsed: &reqwest::Url, base: &str) -> Option<(String, String)> {
+        let base_url = reqwest::Url::parse(base).ok()?;
+        let base_host = base_url.host_str()?;
+        let req_host = parsed.host_str()?;
+        if parsed.scheme() != base_url.scheme()
+            || !req_host.eq_ignore_ascii_case(base_host)
+            || parsed.port_or_known_default() != base_url.port_or_known_default()
+        {
+            return None;
+        }
+
+        let req_path = parsed.path();
+        let base_path = base_url.path().trim_end_matches('/');
+        let suffix = if base_path.is_empty() {
+            req_path
+        } else if req_path == base_path {
+            ""
+        } else {
+            req_path
+                .strip_prefix(base_path)
+                .filter(|rest| rest.starts_with('/'))?
+        };
+
+        let mut path_and_query = if suffix.is_empty() {
+            "/".to_string()
+        } else {
+            suffix.to_string()
+        };
+        if let Some(q) = parsed.query() {
+            path_and_query.push('?');
+            path_and_query.push_str(q);
+        }
+        Some((base.to_string(), path_and_query))
+    }
+
     /// Checks whether `url` belongs to any configured backend endpoint, returning
     /// `(matched_endpoint_base, path_and_query)` when matched.
     pub fn match_backend_path(&self, url: &str) -> Option<(String, String)> {
         let parsed = reqwest::Url::parse(url).ok()?;
-        let req_host = parsed.host_str()?;
-        let req_port = parsed.port_or_known_default();
-        let req_path = parsed.path();
-
-        for base in &self.endpoints {
-            let Ok(base_url) = reqwest::Url::parse(base) else {
-                continue;
-            };
-            let Some(base_host) = base_url.host_str() else {
-                continue;
-            };
-            if parsed.scheme() != base_url.scheme()
-                || !req_host.eq_ignore_ascii_case(base_host)
-                || req_port != base_url.port_or_known_default()
-            {
-                continue;
-            }
-
-            let base_path = base_url.path().trim_end_matches('/');
-            let suffix = if base_path.is_empty() {
-                req_path
-            } else if req_path == base_path {
-                ""
-            } else if let Some(rest) = req_path.strip_prefix(base_path) {
-                if rest.starts_with('/') {
-                    rest
-                } else {
-                    continue;
-                }
-            } else {
-                continue;
-            };
-
-            let mut path_and_query = if suffix.is_empty() {
-                "/".to_string()
-            } else {
-                suffix.to_string()
-            };
-            if let Some(q) = parsed.query() {
-                path_and_query.push('?');
-                path_and_query.push_str(q);
-            }
-            return Some((base.clone(), path_and_query));
-        }
-
-        None
+        self.endpoints
+            .iter()
+            .find_map(|base| Self::match_endpoint_path(&parsed, base))
     }
 
     /// Races `GET /ping` across all configured endpoints once and picks the fastest healthy one.
@@ -497,6 +489,53 @@ impl BackendEndpointManager {
         })
     }
 
+    async fn handle_request_response(
+        &self,
+        resp: reqwest::Response,
+        idx: usize,
+        initial_active: usize,
+        normalized_path: &str,
+        can_retry_after_send: bool,
+        has_more: bool,
+    ) -> Result<Option<BackendResponse>, BackendRequestError> {
+        let base = &self.endpoints[idx];
+        let status = resp.status();
+        if status.is_server_error() && can_retry_after_send && has_more {
+            tracing::warn!(
+                target: "dawnland_launcher_lib::backend",
+                endpoint = %base,
+                status = %status,
+                path = %normalized_path,
+                "Backend returned 5xx; failing over to next endpoint"
+            );
+            return Ok(None);
+        }
+
+        match resp.bytes().await {
+            Ok(bytes) => {
+                if idx != initial_active && !status.is_server_error() {
+                    self.record_failover(idx).await;
+                }
+                Ok(Some(BackendResponse {
+                    endpoint: base.to_string(),
+                    status,
+                    body: bytes.to_vec(),
+                }))
+            }
+            Err(err) if can_retry_after_send && has_more => {
+                tracing::warn!(
+                    target: "dawnland_launcher_lib::backend",
+                    endpoint = %base,
+                    error = %err,
+                    path = %normalized_path,
+                    "Backend body read failed; failing over to next endpoint"
+                );
+                Ok(None)
+            }
+            Err(err) => Err(BackendRequestError::Network(err)),
+        }
+    }
+
     /// Sends an HTTP request to the active backend endpoint and reads its response body
     /// inside the retry loop. Retries idempotent requests on 5xx, network, and body-read
     /// failures; retries non-idempotent requests only on connection-establishment failures.
@@ -526,39 +565,18 @@ impl BackendEndpointManager {
                 .await
             {
                 Ok(resp) => {
-                    let status = resp.status();
-                    if status.is_server_error() && can_retry_after_send && has_more {
-                        tracing::warn!(
-                            target: "dawnland_launcher_lib::backend",
-                            endpoint = %base,
-                            status = %status,
-                            path = %normalized_path,
-                            "Backend returned 5xx; failing over to next endpoint"
-                        );
-                        continue;
-                    }
-
-                    match resp.bytes().await {
-                        Ok(bytes) => {
-                            if idx != initial_active && !status.is_server_error() {
-                                self.record_failover(idx).await;
-                            }
-                            return Ok(BackendResponse {
-                                endpoint: base.clone(),
-                                status,
-                                body: bytes.to_vec(),
-                            });
-                        }
-                        Err(err) if can_retry_after_send && has_more => {
-                            tracing::warn!(
-                                target: "dawnland_launcher_lib::backend",
-                                endpoint = %base,
-                                error = %err,
-                                path = %normalized_path,
-                                "Backend body read failed; failing over to next endpoint"
-                            );
-                        }
-                        Err(err) => return Err(BackendRequestError::Network(err)),
+                    if let Some(done) = self
+                        .handle_request_response(
+                            resp,
+                            idx,
+                            initial_active,
+                            &normalized_path,
+                            can_retry_after_send,
+                            has_more,
+                        )
+                        .await?
+                    {
+                        return Ok(done);
                     }
                 }
                 Err(err) if has_more && (can_retry_after_send || err.is_connect()) => {
@@ -575,6 +593,163 @@ impl BackendEndpointManager {
         }
 
         Err(BackendRequestError::NotConfigured)
+    }
+
+    async fn try_reuse_complete_file(
+        &self,
+        dest_path: &Path,
+        total_size: u64,
+        idx: usize,
+        initial_active: usize,
+        on_progress: &(impl Fn(u64, u64) + Send + Sync),
+    ) -> bool {
+        if total_size == 0 || !dest_path.exists() {
+            return false;
+        }
+        let matches = tokio::fs::metadata(dest_path)
+            .await
+            .is_ok_and(|meta| meta.len() == total_size);
+        if !matches {
+            return false;
+        }
+        if idx != initial_active {
+            self.record_failover(idx).await;
+        }
+        on_progress(total_size, total_size);
+        true
+    }
+
+    async fn stream_body_to_file<F, C>(
+        resp: &mut reqwest::Response,
+        dest_path: &Path,
+        total_size: u64,
+        on_progress: &F,
+        is_cancelled: &C,
+    ) -> Result<(), BackendDownloadError>
+    where
+        F: Fn(u64, u64) + Send + Sync,
+        C: Fn() -> bool + Send + Sync,
+    {
+        let mut file = tokio::fs::File::create(dest_path)
+            .await
+            .map_err(BackendDownloadError::Io)?;
+        let mut downloaded: u64 = 0;
+        on_progress(0, total_size);
+
+        while let Some(chunk_res) = {
+            if is_cancelled() {
+                drop(file);
+                let _ = tokio::fs::remove_file(dest_path).await;
+                return Err(BackendDownloadError::Cancelled);
+            }
+            resp.chunk().await.transpose()
+        } {
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(err) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(dest_path).await;
+                    on_progress(0, 0);
+                    return Err(BackendDownloadError::Network(err));
+                }
+            };
+            if let Err(io_err) = file.write_all(&chunk).await {
+                drop(file);
+                let _ = tokio::fs::remove_file(dest_path).await;
+                return Err(BackendDownloadError::Io(io_err));
+            }
+            downloaded += chunk.len() as u64;
+            on_progress(downloaded, total_size);
+        }
+
+        if let Err(io_err) = file.flush().await {
+            drop(file);
+            let _ = tokio::fs::remove_file(dest_path).await;
+            return Err(BackendDownloadError::Io(io_err));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn attempt_download_from_endpoint<F, C>(
+        &self,
+        client: &reqwest::Client,
+        idx: usize,
+        initial_active: usize,
+        normalized_path: &str,
+        opts: &BackendRequestOptions<'_>,
+        dest_path: &Path,
+        has_more: bool,
+        on_progress: &F,
+        is_cancelled: &C,
+    ) -> Result<bool, BackendDownloadError>
+    where
+        F: Fn(u64, u64) + Send + Sync,
+        C: Fn() -> bool + Send + Sync,
+    {
+        let base = &self.endpoints[idx];
+        let mut resp = match self
+            .send_once(client, idx, reqwest::Method::GET, normalized_path, opts)
+            .await
+        {
+            Ok(r) => r,
+            Err(err) if has_more => {
+                tracing::warn!(
+                    target: "dawnland_launcher_lib::backend",
+                    endpoint = %base,
+                    error = %err,
+                    path = %normalized_path,
+                    "Backend file download request failed; failing over to next endpoint"
+                );
+                return Ok(false);
+            }
+            Err(err) => return Err(BackendDownloadError::Network(err)),
+        };
+
+        let status = resp.status();
+        if status.is_server_error() && has_more {
+            tracing::warn!(
+                target: "dawnland_launcher_lib::backend",
+                endpoint = %base,
+                status = %status,
+                path = %normalized_path,
+                "Backend file download returned 5xx; failing over to next endpoint"
+            );
+            return Ok(false);
+        }
+        if !status.is_success() {
+            return Err(BackendDownloadError::HttpStatus(status));
+        }
+
+        let total_size = resp.content_length().unwrap_or(0);
+        if self
+            .try_reuse_complete_file(dest_path, total_size, idx, initial_active, on_progress)
+            .await
+        {
+            return Ok(true);
+        }
+
+        match Self::stream_body_to_file(&mut resp, dest_path, total_size, on_progress, is_cancelled)
+            .await
+        {
+            Ok(()) => {
+                if idx != initial_active {
+                    self.record_failover(idx).await;
+                }
+                Ok(true)
+            }
+            Err(BackendDownloadError::Network(err)) if has_more => {
+                tracing::warn!(
+                    target: "dawnland_launcher_lib::backend",
+                    endpoint = %base,
+                    error = %err,
+                    path = %normalized_path,
+                    "Backend file download stream interrupted; failing over to next endpoint"
+                );
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Streams a file from the backend endpoints to `dest_path`, failing over across
@@ -595,7 +770,6 @@ impl BackendEndpointManager {
         if self.endpoints.is_empty() {
             return Err(BackendDownloadError::NotConfigured);
         }
-
         if let Some(parent) = dest_path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -616,114 +790,23 @@ impl BackendEndpointManager {
             if is_cancelled() {
                 return Err(BackendDownloadError::Cancelled);
             }
-
             let has_more = pos + 1 < candidates.len();
-            let base = &self.endpoints[idx];
-            let mut resp = match self
-                .send_once(client, idx, reqwest::Method::GET, &normalized_path, &opts)
-                .await
+            if self
+                .attempt_download_from_endpoint(
+                    client,
+                    idx,
+                    initial_active,
+                    &normalized_path,
+                    &opts,
+                    dest_path,
+                    has_more,
+                    &on_progress,
+                    &is_cancelled,
+                )
+                .await?
             {
-                Ok(r) => r,
-                Err(err) if has_more => {
-                    tracing::warn!(
-                        target: "dawnland_launcher_lib::backend",
-                        endpoint = %base,
-                        error = %err,
-                        path = %normalized_path,
-                        "Backend file download request failed; failing over to next endpoint"
-                    );
-                    continue;
-                }
-                Err(err) => return Err(BackendDownloadError::Network(err)),
-            };
-
-            let status = resp.status();
-            if status.is_server_error() && has_more {
-                tracing::warn!(
-                    target: "dawnland_launcher_lib::backend",
-                    endpoint = %base,
-                    status = %status,
-                    path = %normalized_path,
-                    "Backend file download returned 5xx; failing over to next endpoint"
-                );
-                continue;
+                return Ok(());
             }
-            if !status.is_success() {
-                return Err(BackendDownloadError::HttpStatus(status));
-            }
-
-            let total_size = resp.content_length().unwrap_or(0);
-            if total_size > 0 && dest_path.exists() {
-                if let Ok(meta) = tokio::fs::metadata(dest_path).await {
-                    if meta.len() == total_size {
-                        if idx != initial_active {
-                            self.record_failover(idx).await;
-                        }
-                        on_progress(total_size, total_size);
-                        return Ok(());
-                    }
-                }
-            }
-
-            let mut file = tokio::fs::File::create(dest_path)
-                .await
-                .map_err(BackendDownloadError::Io)?;
-            let mut downloaded: u64 = 0;
-            on_progress(0, total_size);
-
-            let mut stream_err: Option<reqwest::Error> = None;
-            loop {
-                if is_cancelled() {
-                    drop(file);
-                    let _ = tokio::fs::remove_file(dest_path).await;
-                    return Err(BackendDownloadError::Cancelled);
-                }
-
-                match resp.chunk().await {
-                    Ok(Some(chunk)) => {
-                        if let Err(io_err) = file.write_all(&chunk).await {
-                            drop(file);
-                            let _ = tokio::fs::remove_file(dest_path).await;
-                            return Err(BackendDownloadError::Io(io_err));
-                        }
-                        downloaded += chunk.len() as u64;
-                        on_progress(downloaded, total_size);
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        stream_err = Some(err);
-                        break;
-                    }
-                }
-            }
-
-            if let Some(err) = stream_err {
-                drop(file);
-                let _ = tokio::fs::remove_file(dest_path).await;
-                on_progress(0, 0);
-                if has_more {
-                    tracing::warn!(
-                        target: "dawnland_launcher_lib::backend",
-                        endpoint = %base,
-                        error = %err,
-                        path = %normalized_path,
-                        "Backend file download stream interrupted; failing over to next endpoint"
-                    );
-                    continue;
-                }
-                return Err(BackendDownloadError::Network(err));
-            }
-
-            if let Err(io_err) = file.flush().await {
-                drop(file);
-                let _ = tokio::fs::remove_file(dest_path).await;
-                return Err(BackendDownloadError::Io(io_err));
-            }
-
-            if idx != initial_active {
-                self.record_failover(idx).await;
-            }
-            return Ok(());
         }
 
         Err(BackendDownloadError::NotConfigured)

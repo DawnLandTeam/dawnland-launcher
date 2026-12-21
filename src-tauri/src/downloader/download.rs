@@ -210,6 +210,638 @@ async fn drain_join_set_on_cancel(join_set: &mut tokio::task::JoinSet<Result<(),
     while join_set.join_next().await.is_some() {}
 }
 
+fn attach_curseforge_key_if_needed(
+    req: reqwest::RequestBuilder,
+    url: &reqwest::Url,
+) -> reqwest::RequestBuilder {
+    let is_forgecdn = url
+        .host_str()
+        .is_some_and(|host| host == "forgecdn.net" || host.ends_with(".forgecdn.net"));
+    if is_forgecdn {
+        if let Some(key) = crate::core::curseforge::CURSE_API_KEY.get() {
+            return req.header("x-api-key", key);
+        }
+    }
+    req
+}
+
+fn attach_curseforge_key_for_url_str(
+    req: reqwest::RequestBuilder,
+    url: &str,
+) -> reqwest::RequestBuilder {
+    match reqwest::Url::parse(url) {
+        Ok(parsed) => attach_curseforge_key_if_needed(req, &parsed),
+        Err(_) => req,
+    }
+}
+
+fn is_cachable_dest_path(dest_path: &std::path::Path) -> bool {
+    let instances_dir = crate::core::mojang::get_minecraft_base().join("versions");
+    let Ok(rel_path) = dest_path.strip_prefix(&instances_dir) else {
+        return false;
+    };
+    let mut components = rel_path.components();
+    let _instance_name = components.next();
+    let Some(category_comp) = components.next() else {
+        return false;
+    };
+    matches!(
+        category_comp.as_os_str().to_string_lossy().to_lowercase().as_str(),
+        "mods" | "resourcepacks" | "shaderpacks" | "datapacks"
+    )
+}
+
+async fn check_existing_dest_file(
+    dest_path: &std::path::Path,
+    expected_hash: Option<&str>,
+    expected_size: Option<u64>,
+) -> Result<bool, String> {
+    if !dest_path.exists() {
+        return Ok(false);
+    }
+    if let Some(expected) = expected_hash {
+        let dest_clone = dest_path.to_path_buf();
+        if let Ok(actual_hash) = tokio::task::spawn_blocking(move || compute_sha1_sync(&dest_clone))
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            if actual_hash.eq_ignore_ascii_case(expected) {
+                return Ok(true);
+            }
+            let _ = tokio::fs::remove_file(dest_path).await;
+        }
+        return Ok(false);
+    }
+    if let Some(exp_size) = expected_size {
+        if let Ok(metadata) = tokio::fs::metadata(dest_path).await {
+            if metadata.len() == exp_size {
+                return Ok(true);
+            }
+            let _ = tokio::fs::remove_file(dest_path).await;
+        }
+    }
+    Ok(false)
+}
+
+async fn try_reuse_global_cache(
+    c_path: &std::path::Path,
+    dest_path: &std::path::Path,
+    expected_hash: &str,
+    expected_size: Option<u64>,
+) -> bool {
+    if !c_path.exists() {
+        return false;
+    }
+    if let Some(exp_size) = expected_size {
+        let size_ok = tokio::fs::metadata(c_path)
+            .await
+            .map(|m| m.len() == exp_size)
+            .unwrap_or(false);
+        if !size_ok {
+            return false;
+        }
+    }
+    let c_path_clone = c_path.to_path_buf();
+    let hash_res = tokio::task::spawn_blocking(move || compute_sha1_sync(&c_path_clone))
+        .await
+        .unwrap_or_else(|_| Err("Panic".to_string()));
+    let Ok(actual_hash) = hash_res else {
+        return false;
+    };
+    if !actual_hash.eq_ignore_ascii_case(expected_hash) {
+        tracing::warn!(
+            "Global cache hash mismatch for {}. Deleting corrupted cache.",
+            c_path.display()
+        );
+        let _ = tokio::fs::remove_file(c_path).await;
+        return false;
+    }
+
+    let _ = tokio::fs::remove_file(dest_path).await;
+    if let Err(e) = tokio::fs::hard_link(c_path, dest_path).await {
+        tracing::warn!(
+            "Global cache hard link failed (Error: {}). Falling back to copy: {} -> {}",
+            e,
+            c_path.display(),
+            dest_path.display()
+        );
+        if let Err(copy_err) = tokio::fs::copy(c_path, dest_path).await {
+            tracing::warn!("Global cache copy failed: {}", copy_err);
+            let _ = tokio::fs::remove_file(dest_path).await;
+            return false;
+        }
+    } else {
+        tracing::trace!(
+            "Global cache hit (hard link): {} -> {}",
+            c_path.display(),
+            dest_path.display()
+        );
+    }
+    true
+}
+
+async fn resolve_global_cache_target(
+    dest_path: &std::path::Path,
+    expected_hash: Option<&str>,
+    expected_size: Option<u64>,
+) -> (
+    Option<std::path::PathBuf>,
+    Option<tokio::sync::OwnedMutexGuard<()>>,
+    bool,
+) {
+    let settings = crate::core::settings::get_launcher_settings_sync();
+    if !settings.enable_global_mod_cache || !is_cachable_dest_path(dest_path) {
+        return (None, None, false);
+    }
+    let Some(expected) = expected_hash else {
+        return (None, None, false);
+    };
+    if expected.len() < 2 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        return (None, None, false);
+    }
+    let hash_lower = expected.to_lowercase();
+    let lock = get_download_lock(&hash_lower).await.lock_owned().await;
+    let cache_dir = crate::core::mojang::get_dawnland_dir()
+        .join("pools")
+        .join("objects")
+        .join(&hash_lower[0..2]);
+    let _ = tokio::fs::create_dir_all(&cache_dir).await;
+    let c_path = cache_dir.join(&hash_lower);
+    let reused = try_reuse_global_cache(&c_path, dest_path, expected, expected_size).await;
+    (Some(c_path), Some(lock), reused)
+}
+
+fn determine_download_chunks(
+    url: &str,
+    headers: &reqwest::header::HeaderMap,
+    total_size: u64,
+) -> (bool, u64) {
+    let accept_ranges = headers
+        .get(reqwest::header::ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        == Some("bytes")
+        || url.contains("forgecdn.net")
+        || url.contains("modrinth.com")
+        || url.contains("github.com")
+        || url.contains("githubusercontent.com")
+        || url.contains("bangbang93.com")
+        || url.contains("mojang.com")
+        || url.contains("minecraft.net");
+
+    let chunk_count = if accept_ranges && total_size > 0 {
+        let mb = total_size / (1024 * 1024);
+        if mb <= 50 {
+            1
+        } else if mb <= 100 {
+            4
+        } else if mb <= 500 {
+            8
+        } else if mb <= 1024 {
+            16
+        } else {
+            32
+        }
+    } else {
+        1
+    };
+    (accept_ranges, chunk_count)
+}
+
+async fn send_initial_download_request<C>(
+    client: &reqwest::Client,
+    url: &str,
+    cancel_token: Option<&tokio_util::sync::CancellationToken>,
+    is_cancelled: &C,
+) -> Result<reqwest::Response, String>
+where
+    C: Fn() -> bool + Send + Sync + 'static + Clone,
+{
+    let req = attach_curseforge_key_for_url_str(client.get(url), url);
+    let req_clone = req
+        .try_clone()
+        .ok_or_else(|| "Request body cannot be cloned".to_string())?;
+    let response = match await_cancellable(req_clone.send(), cancel_token, is_cancelled).await? {
+        Ok(resp) => resp,
+        Err(e) => {
+            if is_cancelled() {
+                return Err("Cancelled".to_string());
+            }
+            tracing::debug!("Failed to connect to {}: {}", url, e);
+            return Err(format!("Request failed: {}", e));
+        }
+    };
+
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    if !url.contains("bmclapi2.bangbang93.com") {
+        tracing::debug!("HTTP Error for {}: {}", url, response.status());
+        return Err(format!("HTTP error: {}", response.status()));
+    }
+
+    let mut fallback_resp = response;
+    for fallback_url in get_bmclapi_fallbacks(url) {
+        let fallback_res = await_cancellable(
+            client.get(&fallback_url).send(),
+            cancel_token,
+            is_cancelled,
+        )
+        .await?;
+        if let Ok(resp) = fallback_res {
+            if resp.status().is_success() {
+                return Ok(resp);
+            }
+            fallback_resp = resp;
+        }
+    }
+    tracing::debug!(
+        "HTTP Error for {}: {} (Fallbacks failed)",
+        url,
+        fallback_resp.status()
+    );
+    Err(format!(
+        "HTTP error: {} (Fallbacks failed)",
+        fallback_resp.status()
+    ))
+}
+
+async fn try_resume_single_chunk<C>(
+    client: &reqwest::Client,
+    response: reqwest::Response,
+    tmp_path: &std::path::Path,
+    accept_ranges: bool,
+    total_size: u64,
+    cancel_token: Option<&tokio_util::sync::CancellationToken>,
+    is_cancelled: &C,
+) -> Result<(reqwest::Response, u64), String>
+where
+    C: Fn() -> bool + Send + Sync + 'static + Clone,
+{
+    let Ok(meta) = tokio::fs::metadata(tmp_path).await else {
+        return Ok((response, 0));
+    };
+    let existing = meta.len();
+    if !(existing > 0 && accept_ranges && existing < total_size) {
+        let _ = tokio::fs::remove_file(tmp_path).await;
+        return Ok((response, 0));
+    }
+
+    let url = response.url().clone();
+    drop(response);
+    let range_req = attach_curseforge_key_if_needed(
+        client
+            .get(url.clone())
+            .header("Range", format!("bytes={}-", existing)),
+        &url,
+    );
+    let range_resp = await_cancellable(range_req.send(), cancel_token, is_cancelled)
+        .await?
+        .map_err(|e| format!("Range request failed: {}", e))?;
+    if range_resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        return Ok((range_resp, existing));
+    }
+
+    let _ = tokio::fs::remove_file(tmp_path).await;
+    let fallback_req = attach_curseforge_key_if_needed(client.get(url.clone()), &url);
+    let fallback_resp = await_cancellable(fallback_req.send(), cancel_token, is_cancelled)
+        .await?
+        .map_err(|e| e.to_string())?;
+    Ok((fallback_resp, 0))
+}
+
+struct ChunkWorkerShared<C, G> {
+    client: reqwest::Client,
+    url: String,
+    app: AppHandle,
+    task_id: String,
+    file_name: String,
+    total_size: u64,
+    global_dl: Arc<AtomicU64>,
+    add_global_dl: G,
+    last_emit_time: Arc<tokio::sync::Mutex<std::time::Instant>>,
+    speed_tracker: Arc<tokio::sync::Mutex<SpeedTracker>>,
+    inner_sem: Arc<Semaphore>,
+    is_cancelled: C,
+    cancel_token: Option<tokio_util::sync::CancellationToken>,
+}
+
+async fn run_single_chunk_worker<C, G>(
+    shared: Arc<ChunkWorkerShared<C, G>>,
+    part_path: std::path::PathBuf,
+    range: (u64, u64),
+) -> Result<(), String>
+where
+    C: Fn() -> bool + Send + Sync + 'static + Clone,
+    G: Fn(u64) + Send + Sync + 'static + Clone,
+{
+    let (start, end) = range;
+    let _permit = shared
+        .inner_sem
+        .acquire()
+        .await
+        .map_err(|e| e.to_string())?;
+    if (shared.is_cancelled)() {
+        return Err("Cancelled".to_string());
+    }
+
+    let expected_size = end - start + 1;
+    let mut current_start = start;
+    let mut append = false;
+
+    if let Ok(meta) = tokio::fs::metadata(&part_path).await {
+        let size = meta.len();
+        if size == expected_size {
+            return Ok(());
+        } else if size < expected_size {
+            current_start = start + size;
+            append = true;
+        } else {
+            let _ = tokio::fs::remove_file(&part_path).await;
+        }
+    }
+
+    let req = attach_curseforge_key_for_url_str(
+        shared
+            .client
+            .get(&shared.url)
+            .header("Range", format!("bytes={}-{}", current_start, end)),
+        &shared.url,
+    );
+    let resp = await_cancellable(req.send(), shared.cancel_token.as_ref(), &shared.is_cancelled)
+        .await?
+        .map_err(|e| e.to_string())?;
+
+    if resp.status() == reqwest::StatusCode::OK && expected_size < shared.total_size {
+        return Err("Server ignored Range header and returned full file".to_string());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Chunk error: {}", resp.status()));
+    }
+
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(append)
+        .truncate(!append)
+        .open(&part_path)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut stream = resp.bytes_stream();
+    loop {
+        let next_chunk = match await_cancellable(
+            stream.next(),
+            shared.cancel_token.as_ref(),
+            &shared.is_cancelled,
+        )
+        .await
+        {
+            Ok(item) => item,
+            Err(cancel_err) => {
+                drop(file);
+                return Err(cancel_err);
+            }
+        };
+        let Some(chunk_result) = next_chunk else {
+            break;
+        };
+        let chunk = chunk_result.map_err(|e| {
+            if (shared.is_cancelled)() {
+                "Cancelled".to_string()
+            } else {
+                e.to_string()
+            }
+        })?;
+        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+
+        let chunk_len = chunk.len() as u64;
+        shared.global_dl.fetch_add(chunk_len, Ordering::Relaxed);
+        (shared.add_global_dl)(chunk_len);
+
+        let mut emit_time = shared.last_emit_time.lock().await;
+        let current_total = shared.global_dl.load(Ordering::Relaxed);
+        let mut tracker = shared.speed_tracker.lock().await;
+        emit_progress_throttled(
+            &shared.app,
+            &shared.task_id,
+            &shared.file_name,
+            current_total,
+            shared.total_size,
+            &mut emit_time,
+            &mut tracker,
+        );
+    }
+    file.flush().await.map_err(|e| e.to_string())
+}
+
+async fn compute_initial_chunk_progress(parts: &[std::path::PathBuf], ranges: &[(u64, u64)]) -> u64 {
+    let mut initial_dl = 0u64;
+    for (part, &(start, end)) in parts.iter().zip(ranges.iter()) {
+        if let Ok(meta) = tokio::fs::metadata(part).await {
+            let size = meta.len();
+            let expected = end - start + 1;
+            initial_dl += size.min(expected);
+        }
+    }
+    initial_dl
+}
+
+async fn wait_for_chunk_handles<C>(
+    mut spawn_handles: Vec<tokio::task::JoinHandle<Result<(), String>>>,
+    parts: &[std::path::PathBuf],
+    is_cancelled: &C,
+) -> Result<(), String>
+where
+    C: Fn() -> bool,
+{
+    let mut chunk_err: Option<String> = None;
+    for h in &mut spawn_handles {
+        match h.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                chunk_err = Some(e);
+                break;
+            }
+            Err(e) => {
+                chunk_err = Some(e.to_string());
+                break;
+            }
+        }
+    }
+    if let Some(err) = chunk_err {
+        for h in &spawn_handles {
+            h.abort();
+        }
+        for h in spawn_handles {
+            let _ = h.await;
+        }
+        for part in parts {
+            let _ = tokio::fs::remove_file(part).await;
+        }
+        if is_cancelled() {
+            return Err("Cancelled".to_string());
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn merge_chunk_parts(
+    parts: &[std::path::PathBuf],
+    tmp_path: &std::path::Path,
+) -> Result<(), String> {
+    let merge_res = async {
+        let mut final_file = File::create(tmp_path).await.map_err(|e| e.to_string())?;
+        for part in parts {
+            let mut part_file = File::open(part).await.map_err(|e| e.to_string())?;
+            tokio::io::copy(&mut part_file, &mut final_file)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        final_file.flush().await.map_err(|e| e.to_string())
+    }
+    .await;
+
+    for part in parts {
+        let _ = tokio::fs::remove_file(part).await;
+    }
+    merge_res
+}
+
+async fn verify_and_finalize_download(
+    tmp_path: &std::path::Path,
+    target_path: &std::path::Path,
+    dest_path: &std::path::Path,
+    expected_hash: Option<&str>,
+    total_size: u64,
+) -> Result<(), String> {
+    if total_size > 0 {
+        let metadata = tokio::fs::metadata(tmp_path)
+            .await
+            .map_err(|e| e.to_string())?;
+        if metadata.len() != total_size {
+            let _ = tokio::fs::remove_file(tmp_path).await;
+            return Err(format!(
+                "downloaded size mismatch: expected {}, got {}",
+                total_size,
+                metadata.len()
+            ));
+        }
+    }
+
+    if let Some(expected) = expected_hash {
+        let tmp_clone = tmp_path.to_path_buf();
+        let hash_res = tokio::task::spawn_blocking(move || compute_sha1_sync(&tmp_clone))
+            .await
+            .unwrap_or_else(|_| Err("Panic".to_string()));
+        match hash_res {
+            Ok(actual_hash) if actual_hash.eq_ignore_ascii_case(expected) => {}
+            Ok(actual_hash) => {
+                let _ = tokio::fs::remove_file(tmp_path).await;
+                return Err(format!(
+                    "downloaded hash mismatch: expected {}, got {}",
+                    expected, actual_hash
+                ));
+            }
+            Err(_) => {
+                let _ = tokio::fs::remove_file(tmp_path).await;
+                return Err("Failed to compute hash for downloaded file".to_string());
+            }
+        }
+    }
+
+    if let Err(e) = tokio::fs::rename(tmp_path, target_path).await {
+        let _ = tokio::fs::remove_file(tmp_path).await;
+        return Err(format!("Failed to finalize file: {}", e));
+    }
+
+    if target_path != dest_path {
+        let _ = tokio::fs::remove_file(dest_path).await;
+        if let Err(e) = tokio::fs::hard_link(target_path, dest_path).await {
+            tracing::warn!(
+                "Failed to hard link from cache (Error: {}). Falling back to copy.",
+                e
+            );
+            if let Err(copy_err) = tokio::fs::copy(target_path, dest_path).await {
+                return Err(format!("Failed to copy from cache: {}", copy_err));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_sequential_download<C, G>(
+    response: reqwest::Response,
+    tmp_path: &std::path::Path,
+    initial_downloaded: u64,
+    total_size: u64,
+    shared: &ChunkWorkerShared<C, G>,
+) -> Result<(), String>
+where
+    C: Fn() -> bool + Send + Sync + 'static + Clone,
+    G: Fn(u64) + Send + Sync + 'static + Clone,
+{
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(initial_downloaded > 0)
+        .truncate(initial_downloaded == 0)
+        .open(tmp_path)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut stream = response.bytes_stream();
+    let mut downloaded = initial_downloaded;
+    let mut last_emit_time = std::time::Instant::now();
+    let mut speed_tracker = SpeedTracker::new(initial_downloaded);
+
+    loop {
+        let next_chunk = match await_cancellable(
+            stream.next(),
+            shared.cancel_token.as_ref(),
+            &shared.is_cancelled,
+        )
+        .await
+        {
+            Ok(item) => item,
+            Err(cancel_err) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(tmp_path).await;
+                return Err(cancel_err);
+            }
+        };
+        let Some(chunk_result) = next_chunk else {
+            break;
+        };
+
+        let chunk = match chunk_result {
+            Ok(c) => c,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(tmp_path).await;
+                if (shared.is_cancelled)() {
+                    return Err("Cancelled".to_string());
+                }
+                return Err(format!("Stream error: {}", e));
+            }
+        };
+        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        downloaded += chunk.len() as u64;
+        (shared.add_global_dl)(chunk.len() as u64);
+
+        emit_progress_throttled(
+            &shared.app,
+            &shared.task_id,
+            &shared.file_name,
+            downloaded,
+            total_size,
+            &mut last_emit_time,
+            &mut speed_tracker,
+        );
+    }
+    file.flush().await.map_err(|e| e.to_string())
+}
+
 /// Downloads a single file with progress reporting.
 /// Returns Ok on success, Err with message on failure.
 /// If file already exists and matches expected SHA-1 hash, skips download.
@@ -243,616 +875,122 @@ where
         }
     }
 
-    // Hash or size check for existing file
-    if dest_path.exists() {
-        if let Some(expected_hash) = &task.hash {
-            let dest_path_clone = dest_path.clone();
-            if let Ok(actual_hash) = tokio::task::spawn_blocking(move || compute_sha1_sync(&dest_path_clone))
-                .await
-                .map_err(|e| e.to_string())?
-            {
-                if actual_hash.eq_ignore_ascii_case(expected_hash) {
-                    return Ok(());
-                } else {
-                    let _ = tokio::fs::remove_file(&dest_path).await;
-                }
-            }
-        } else if let Some(expected_size) = task.expected_size {
-            if let Ok(metadata) = tokio::fs::metadata(&dest_path).await {
-                if metadata.len() == expected_size {
-                    return Ok(());
-                } else {
-                    let _ = tokio::fs::remove_file(&dest_path).await;
-                }
-            }
-        }
+    if check_existing_dest_file(&dest_path, task.hash.as_deref(), task.expected_size).await? {
+        return Ok(());
     }
 
-    let settings = crate::core::settings::get_launcher_settings_sync();
-    let mut cache_path = None;
-    let mut _cache_lock = None;
-    
-    let instances_dir = crate::core::mojang::get_minecraft_base().join("versions");
-    let is_cachable = if let Ok(rel_path) = dest_path.strip_prefix(&instances_dir) {
-        let mut components = rel_path.components();
-        let _instance_name = components.next();
-        if let Some(category_comp) = components.next() {
-            let name = category_comp.as_os_str().to_string_lossy().to_lowercase();
-            name == "mods" || name == "resourcepacks" || name == "shaderpacks" || name == "datapacks"
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-
-    if settings.enable_global_mod_cache && is_cachable {
-        if let Some(expected_hash) = &task.hash {
-            if expected_hash.len() >= 2 && expected_hash.chars().all(|c| c.is_ascii_hexdigit()) {
-                let hash_lower = expected_hash.to_lowercase();
-                _cache_lock = Some(get_download_lock(&hash_lower).await.lock_owned().await);
-
-                let prefix = &hash_lower[0..2];
-                let cache_dir = crate::core::mojang::get_dawnland_dir().join("pools").join("objects").join(prefix);
-                let _ = tokio::fs::create_dir_all(&cache_dir).await;
-                cache_path = Some(cache_dir.join(&hash_lower));
-            }
-            if let Some(c_path) = cache_path.as_ref() {
-            
-            if c_path.exists() {
-                let mut size_ok = true;
-                if let Some(expected_size) = task.expected_size {
-                    size_ok = tokio::fs::metadata(&c_path)
-                        .await
-                        .map(|m| m.len() == expected_size)
-                        .unwrap_or(false);
-                }
-                
-                let mut hash_ok = true;
-                if size_ok {
-                    let c_path_clone = c_path.clone();
-                    if let Ok(actual_hash) = tokio::task::spawn_blocking(move || compute_sha1_sync(&c_path_clone))
-                        .await
-                        .unwrap_or_else(|_| Err("Panic".to_string()))
-                    {
-                        if !actual_hash.eq_ignore_ascii_case(expected_hash) {
-                            tracing::warn!("Global cache hash mismatch for {}. Deleting corrupted cache.", c_path.display());
-                            let _ = tokio::fs::remove_file(&c_path).await;
-                            hash_ok = false;
-                        }
-                    } else {
-                        hash_ok = false;
-                    }
-                }
-
-                if size_ok && hash_ok {
-                    let _ = tokio::fs::remove_file(&dest_path).await;
-                    if let Err(e) = tokio::fs::hard_link(&c_path, &dest_path).await {
-                        tracing::warn!("Global cache hard link failed (Error: {}). Falling back to copy: {} -> {}", e, c_path.display(), dest_path.display());
-                        if let Err(copy_err) = tokio::fs::copy(&c_path, &dest_path).await {
-                            tracing::warn!("Global cache copy failed: {}", copy_err);
-                            let _ = tokio::fs::remove_file(&dest_path).await;
-                            size_ok = false; // Fallthrough to download
-                        }
-                    } else {
-                        tracing::trace!("Global cache hit (hard link): {} -> {}", c_path.display(), dest_path.display());
-                    }
-                    
-                    if size_ok {
-                        return Ok(());
-                    }
-                }
-            }
-            }
-        }
+    let (cache_path, _cache_lock, cache_reused) =
+        resolve_global_cache_target(&dest_path, task.hash.as_deref(), task.expected_size).await;
+    if cache_reused {
+        return Ok(());
     }
 
     if is_cancelled() {
         return Err("Cancelled".to_string());
     }
 
-    let mut req = client.get(&task.url);
-    if let Ok(parsed_url) = reqwest::Url::parse(&task.url) {
-        if let Some(host) = parsed_url.host_str() {
-            if host == "forgecdn.net" || host.ends_with(".forgecdn.net") {
-                if let Some(key) = crate::core::curseforge::CURSE_API_KEY.get() {
-                    req = req.header("x-api-key", key);
-                }
-            }
-        }
-    }
-
-    // Step 1: Initial request to get headers
-    let req_clone = match req.try_clone() {
-        Some(r) => r,
-        None => return Err("Request body cannot be cloned".to_string()),
-    };
-    let response = match await_cancellable(req_clone.send(), cancel_token.as_ref(), &is_cancelled).await? {
-        Ok(resp) => resp,
-        Err(e) => {
-            if is_cancelled() {
-                return Err("Cancelled".to_string());
-            }
-            tracing::debug!("Failed to connect to {}: {}", task.url, e);
-            return Err(format!("Request failed: {}", e));
-        }
-    };
-
-    let mut response = if !response.status().is_success() {
-        if task.url.contains("bmclapi2.bangbang93.com") {
-            let fallbacks = get_bmclapi_fallbacks(&task.url);
-            let mut fallback_success = false;
-            let mut fallback_resp = response;
-            for fallback_url in fallbacks {
-                let fallback_res = await_cancellable(
-                    client.get(&fallback_url).send(),
-                    cancel_token.as_ref(),
-                    &is_cancelled,
-                )
-                .await?;
-                if let Ok(resp) = fallback_res {
-                    if resp.status().is_success() {
-                        fallback_resp = resp;
-                        fallback_success = true;
-                        break;
-                    }
-                }
-            }
-            if !fallback_success {
-                tracing::debug!("HTTP Error for {}: {} (Fallbacks failed)", task.url, fallback_resp.status());
-                return Err(format!("HTTP error: {} (Fallbacks failed)", fallback_resp.status()));
-            }
-            fallback_resp
-        } else {
-            tracing::debug!("HTTP Error for {}: {}", task.url, response.status());
-            return Err(format!("HTTP error: {}", response.status()));
-        }
-    } else {
-        response
-    };
+    let response =
+        send_initial_download_request(&client, &task.url, cancel_token.as_ref(), &is_cancelled)
+            .await?;
 
     let total_size = response.content_length().unwrap_or(0);
-    let accept_ranges = response.headers().get(reqwest::header::ACCEPT_RANGES).map(|v| v.to_str().unwrap_or("")) == Some("bytes")
-        || task.url.contains("forgecdn.net")
-        || task.url.contains("modrinth.com")
-        || task.url.contains("github.com")
-        || task.url.contains("githubusercontent.com")
-        || task.url.contains("bangbang93.com")
-        || task.url.contains("mojang.com")
-        || task.url.contains("minecraft.net");
+    let (accept_ranges, chunk_count) =
+        determine_download_chunks(&task.url, response.headers(), total_size);
 
-    let chunk_count = if accept_ranges && total_size > 0 {
-        let mb = total_size / (1024 * 1024);
-        if mb <= 50 { 1 }
-        else if mb <= 100 { 4 }
-        else if mb <= 500 { 8 }
-        else if mb <= 1024 { 16 }
-        else { 32 }
-    } else {
-        1
-    };
-
-    let file_name = dest_path.file_name().unwrap_or_default().to_string_lossy();
-    let target_path = if let Some(c_path) = cache_path.as_ref() { c_path.clone() } else { dest_path.clone() };
-    let target_file_name = target_path.file_name().unwrap_or_default().to_string_lossy();
+    let file_name = dest_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let target_path = cache_path.as_ref().unwrap_or(&dest_path).clone();
+    let target_file_name = target_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
     let tmp_path = target_path.with_file_name(format!("{}.tmp", target_file_name));
 
-    // Support small file resume
-    let mut initial_downloaded = 0;
-    if chunk_count == 1 {
-        if let Ok(meta) = tokio::fs::metadata(&tmp_path).await {
-            initial_downloaded = meta.len();
-            if initial_downloaded > 0 && accept_ranges && initial_downloaded < total_size {
-                // We drop the initial response and create a new range request
-                let url = response.url().clone();
-                drop(response);
-                let mut range_req = client.get(url.clone()).header("Range", format!("bytes={}-", initial_downloaded));
-                if let Some(host) = url.host_str() {
-                    if host == "forgecdn.net" || host.ends_with(".forgecdn.net") {
-                        if let Some(key) = crate::core::curseforge::CURSE_API_KEY.get() {
-                            range_req = range_req.header("x-api-key", key);
-                        }
-                    }
-                }
-                let range_resp = await_cancellable(range_req.send(), cancel_token.as_ref(), &is_cancelled)
-                    .await?
-                    .map_err(|e| format!("Range request failed: {}", e))?;
-                if range_resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-                    response = range_resp;
-                } else {
-                    initial_downloaded = 0;
-                    let _ = tokio::fs::remove_file(&tmp_path).await;
-                    let mut fallback_req = client.get(url.clone());
-                    if let Some(host) = url.host_str() {
-                        if host == "forgecdn.net" || host.ends_with(".forgecdn.net") {
-                            if let Some(key) = crate::core::curseforge::CURSE_API_KEY.get() {
-                                fallback_req = fallback_req.header("x-api-key", key);
-                            }
-                        }
-                    }
-                    response = await_cancellable(fallback_req.send(), cancel_token.as_ref(), &is_cancelled)
-                        .await?
-                        .map_err(|e| e.to_string())?;
-                }
-            } else {
-                initial_downloaded = 0;
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-            }
-        }
-    }
+    let shared = Arc::new(ChunkWorkerShared {
+        client: client.clone(),
+        url: response.url().to_string(),
+        app: app_handle,
+        task_id: task.id.clone(),
+        file_name,
+        total_size,
+        global_dl: Arc::new(AtomicU64::new(0)),
+        add_global_dl: add_global_downloaded,
+        last_emit_time: Arc::new(tokio::sync::Mutex::new(std::time::Instant::now())),
+        speed_tracker: Arc::new(tokio::sync::Mutex::new(SpeedTracker::new(0))),
+        inner_sem: Arc::new(Semaphore::new(4)),
+        is_cancelled: is_cancelled.clone(),
+        cancel_token: cancel_token.clone(),
+    });
 
     if chunk_count > 1 {
-        let final_url = response.url().to_string();
-        drop(response); // Cancel the sequential download body stream
+        drop(response);
         let chunk_size = total_size / chunk_count;
-        let mut parts = vec![];
-        let mut ranges = vec![];
+        let parts: Vec<_> = (0..chunk_count)
+            .map(|i| target_path.with_file_name(format!("{}.tmp.part{}", target_file_name, i)))
+            .collect();
+        let ranges: Vec<_> = (0..chunk_count)
+            .map(|i| {
+                let start = i * chunk_size;
+                let end = if i == chunk_count - 1 {
+                    total_size - 1
+                } else {
+                    (i + 1) * chunk_size - 1
+                };
+                (start, end)
+            })
+            .collect();
 
-        for i in 0..chunk_count {
-            let start = i * chunk_size;
-            let end = if i == chunk_count - 1 { total_size - 1 } else { (i + 1) * chunk_size - 1 };
-            parts.push(target_path.with_file_name(format!("{}.tmp.part{}", target_file_name, i)));
-            ranges.push((start, end));
-        }
+        let initial_dl = compute_initial_chunk_progress(&parts, &ranges).await;
+        shared.global_dl.store(initial_dl, Ordering::Relaxed);
+        *shared.speed_tracker.lock().await = SpeedTracker::new(initial_dl);
 
-        let task_downloaded = Arc::new(AtomicU64::new(0));
-        let mut spawn_handles = vec![];
+        let spawn_handles: Vec<_> = parts
+            .iter()
+            .zip(ranges.iter())
+            .map(|(part, &range)| {
+                tokio::spawn(run_single_chunk_worker(shared.clone(), part.clone(), range))
+            })
+            .collect();
 
-        // Ensure not too many simultaneous connections globally by limiting inside chunk logic.
-        // Actually, we can use an inner semaphore to avoid overwhelming the network with 32 connections per file.
-        let inner_sem = Arc::new(Semaphore::new(4));
-
-        // Pre-check parts and calculate already downloaded
-        let mut initial_dl = 0;
-        for i in 0..chunk_count as usize {
-            if let Ok(meta) = tokio::fs::metadata(&parts[i]).await {
-                let size = meta.len();
-                let expected = ranges[i].1 - ranges[i].0 + 1;
-                if size == expected {
-                    initial_dl += expected;
-                } else if size < expected {
-                    initial_dl += size;
-                }
-            }
-        }
-        task_downloaded.store(initial_dl, Ordering::Relaxed);
-
-        let last_emit_time_global = Arc::new(tokio::sync::Mutex::new(std::time::Instant::now()));
-        let speed_tracker_global = Arc::new(tokio::sync::Mutex::new(SpeedTracker::new(initial_dl)));
-        
-        let client_clone = client.clone();
-        let target_url = final_url;
-
-        for i in 0..chunk_count as usize {
-            let part_path = parts[i].clone();
-            let (start, end) = ranges[i];
-            let client = client_clone.clone();
-            let url = target_url.clone();
-            let app = app_handle.clone();
-            let task_id = task.id.clone();
-            let file_name_clone = file_name.to_string();
-            let global_dl = task_downloaded.clone();
-            let add_global_dl = add_global_downloaded.clone();
-            let last_emit_time_global = last_emit_time_global.clone();
-            let speed_tracker_global = speed_tracker_global.clone();
-            let inner_sem = inner_sem.clone();
-
-            let is_cancelled_clone = is_cancelled.clone();
-            let cancel_token_chunk = cancel_token.clone();
-
-            
-            let h = tokio::spawn(async move {
-                let _permit = inner_sem.acquire().await.unwrap();
-                if is_cancelled_clone() { return Err("Cancelled".to_string()); }
-
-                let expected_size = end - start + 1;
-                let mut current_start = start;
-                let mut append = false;
-
-                if let Ok(meta) = tokio::fs::metadata(&part_path).await {
-                    let size = meta.len();
-                    if size == expected_size {
-                        return Ok(()); // Already done
-                    } else if size < expected_size {
-                        current_start = start + size;
-                        append = true;
-                    } else {
-                        let _ = tokio::fs::remove_file(&part_path).await;
-                    }
-                }
-
-                let mut req = client.get(&url).header("Range", format!("bytes={}-{}", current_start, end));
-                if let Ok(parsed_url) = reqwest::Url::parse(&url) {
-                    if let Some(host) = parsed_url.host_str() {
-                        if host == "forgecdn.net" || host.ends_with(".forgecdn.net") {
-                            if let Some(key) = crate::core::curseforge::CURSE_API_KEY.get() {
-                                req = req.header("x-api-key", key);
-                            }
-                        }
-                    }
-                }
-                let mut resp = await_cancellable(req.send(), cancel_token_chunk.as_ref(), &is_cancelled_clone)
-                    .await?
-                    .map_err(|e| e.to_string())?;
-                
-                // Safety check: if server ignores Range and returns 200 OK with the full file,
-                // we should abort to prevent downloading the whole file N times.
-                if resp.status() == reqwest::StatusCode::OK && expected_size < total_size {
-                    return Err("Server ignored Range header and returned full file".to_string());
-                }
-                
-                if !resp.status().is_success() {
-                    return Err(format!("Chunk error: {}", resp.status()));
-                }
-
-                let mut file = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .append(append)
-                    .truncate(!append)
-                    .open(&part_path)
-                    .await
-                    .map_err(|e| e.to_string())?;
-
-                let mut stream = resp.bytes_stream();
-                loop {
-                    let next_chunk = match await_cancellable(
-                        stream.next(),
-                        cancel_token_chunk.as_ref(),
-                        &is_cancelled_clone,
-                    )
-                    .await
-                    {
-                        Ok(item) => item,
-                        Err(cancel_err) => {
-                            drop(file);
-                            return Err(cancel_err);
-                        }
-                    };
-                    let Some(chunk_result) = next_chunk else {
-                        break;
-                    };
-                    let chunk = chunk_result.map_err(|e| {
-                        if is_cancelled_clone() {
-                            "Cancelled".to_string()
-                        } else {
-                            e.to_string()
-                        }
-                    })?;
-                    file.write_all(&chunk).await.map_err(|e| e.to_string())?;
-                    
-                    let chunk_len = chunk.len() as u64;
-                    global_dl.fetch_add(chunk_len, Ordering::Relaxed);
-                    add_global_dl(chunk_len);
-
-                    // Throttle emit
-                    let mut emit_time = last_emit_time_global.lock().await;
-                    let current_total = global_dl.load(Ordering::Relaxed);
-                    let mut tracker = speed_tracker_global.lock().await;
-                    emit_progress_throttled(
-                        &app,
-                        &task_id,
-                        &file_name_clone,
-                        current_total,
-                        total_size,
-                        &mut emit_time,
-                        &mut tracker,
-                    );
-                }
-                file.flush().await.map_err(|e| e.to_string())?;
-                Ok(())
-            });
-            spawn_handles.push(h);
-        }
-
-        let mut chunk_err: Option<String> = None;
-        for h in &mut spawn_handles {
-            match h.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    chunk_err = Some(e);
-                    break;
-                }
-                Err(e) => {
-                    chunk_err = Some(e.to_string());
-                    break;
-                }
-            }
-        }
-        if let Some(err) = chunk_err {
-            for h in &spawn_handles {
-                h.abort();
-            }
-            for h in spawn_handles {
-                let _ = h.await;
-            }
-            for part in &parts {
-                let _ = tokio::fs::remove_file(part).await;
-            }
-            if is_cancelled() {
-                return Err("Cancelled".to_string());
-            }
-            return Err(err);
-        }
-
-        // Merge parts
-        let merge_res = async {
-            let mut final_file = File::create(&tmp_path).await.map_err(|e| e.to_string())?;
-            for part in &parts {
-                let mut part_file = File::open(part).await.map_err(|e| e.to_string())?;
-                tokio::io::copy(&mut part_file, &mut final_file).await.map_err(|e| e.to_string())?;
-            }
-            final_file.flush().await.map_err(|e| e.to_string())?;
-            drop(final_file);
-
-            if total_size > 0 {
-                let metadata = tokio::fs::metadata(&tmp_path)
-                    .await
-                    .map_err(|e| e.to_string())?;
-
-                if metadata.len() != total_size {
-                    let _ = tokio::fs::remove_file(&tmp_path).await;
-                    return Err(format!(
-                        "downloaded size mismatch: expected {}, got {}",
-                        total_size,
-                        metadata.len()
-                    ));
-                }
-            }
-            Ok::<(), String>(())
-        }.await;
-
-        for part in &parts {
-            let _ = tokio::fs::remove_file(part).await;
-        }
-
-        merge_res?;
-
-        if let Some(expected_hash) = &task.hash {
-            let tmp_path_clone = tmp_path.clone();
-            if let Ok(actual_hash) = tokio::task::spawn_blocking(move || compute_sha1_sync(&tmp_path_clone))
-                .await
-                .unwrap_or_else(|_| Err("Panic".to_string()))
-            {
-                if !actual_hash.eq_ignore_ascii_case(expected_hash) {
-                    let _ = tokio::fs::remove_file(&tmp_path).await;
-                    return Err(format!(
-                        "downloaded hash mismatch: expected {}, got {}",
-                        expected_hash, actual_hash
-                    ));
-                }
-            } else {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err("Failed to compute hash for downloaded file".to_string());
-            }
-        }
-
-        if let Err(e) = tokio::fs::rename(&tmp_path, &target_path).await {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(format!("Failed to finalize file: {}", e));
-        }
-
-        if target_path != dest_path {
-            let _ = tokio::fs::remove_file(&dest_path).await;
-            if let Err(e) = tokio::fs::hard_link(&target_path, &dest_path).await {
-                tracing::warn!("Failed to hard link from cache (Error: {}). Falling back to copy.", e);
-                if let Err(copy_err) = tokio::fs::copy(&target_path, &dest_path).await {
-                    return Err(format!("Failed to copy from cache: {}", copy_err));
-                }
-            }
-        }
-
+        wait_for_chunk_handles(spawn_handles, &parts, &is_cancelled).await?;
+        merge_chunk_parts(&parts, &tmp_path).await?;
+        verify_and_finalize_download(
+            &tmp_path,
+            &target_path,
+            &dest_path,
+            task.hash.as_deref(),
+            total_size,
+        )
+        .await?;
         tracing::trace!("Chunked download completed: {}", task.dest_path);
         return Ok(());
     }
 
-    // Sequential fallback
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .append(initial_downloaded > 0)
-        .truncate(initial_downloaded == 0)
-        .open(&tmp_path)
-        .await
-        .map_err(|e| e.to_string())?;
+    let (response, initial_downloaded) = try_resume_single_chunk(
+        &client,
+        response,
+        &tmp_path,
+        accept_ranges,
+        total_size,
+        cancel_token.as_ref(),
+        &is_cancelled,
+    )
+    .await?;
 
-    let mut stream = response.bytes_stream();
-    let mut downloaded: u64 = initial_downloaded;
-    let mut last_emit_time = std::time::Instant::now();
-    let mut speed_tracker = SpeedTracker::new(initial_downloaded);
-
-    loop {
-        let next_chunk = match await_cancellable(stream.next(), cancel_token.as_ref(), &is_cancelled).await {
-            Ok(item) => item,
-            Err(cancel_err) => {
-                drop(file);
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err(cancel_err);
-            }
-        };
-        let Some(chunk_result) = next_chunk else {
-            break;
-        };
-
-        match chunk_result {
-            Ok(chunk) => {
-                file.write_all(&chunk).await.map_err(|e| e.to_string())?;
-                downloaded += chunk.len() as u64;
-                add_global_downloaded(chunk.len() as u64);
-
-                emit_progress_throttled(
-                    &app_handle,
-                    &task.id,
-                    &file_name,
-                    downloaded,
-                    total_size,
-                    &mut last_emit_time,
-                    &mut speed_tracker,
-                );
-            }
-            Err(e) => {
-                drop(file);
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                if is_cancelled() {
-                    return Err("Cancelled".to_string());
-                }
-                return Err(format!("Stream error: {}", e));
-            }
-        }
-    }
-    file.flush().await.map_err(|e| e.to_string())?;
-    drop(file);
-    if total_size > 0 {
-        let metadata = tokio::fs::metadata(&tmp_path)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        if metadata.len() != total_size {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(format!(
-                "downloaded size mismatch: expected {}, got {}",
-                total_size,
-                metadata.len()
-            ));
-        }
-    }
-
-    if let Some(expected_hash) = &task.hash {
-        let tmp_path_clone = tmp_path.clone();
-        if let Ok(actual_hash) = tokio::task::spawn_blocking(move || compute_sha1_sync(&tmp_path_clone))
-            .await
-            .unwrap_or_else(|_| Err("Panic".to_string()))
-        {
-            if !actual_hash.eq_ignore_ascii_case(expected_hash) {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err(format!(
-                    "downloaded hash mismatch: expected {}, got {}",
-                    expected_hash, actual_hash
-                ));
-            }
-        } else {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err("Failed to compute hash for downloaded file".to_string());
-        }
-    }
-
-    if let Err(e) = tokio::fs::rename(&tmp_path, &target_path).await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(format!("Failed to finalize file: {}", e));
-    }
-
-    if target_path != dest_path {
-        let _ = tokio::fs::remove_file(&dest_path).await;
-        if let Err(e) = tokio::fs::hard_link(&target_path, &dest_path).await {
-            tracing::warn!("Failed to hard link from cache (Error: {}). Falling back to copy.", e);
-            if let Err(copy_err) = tokio::fs::copy(&target_path, &dest_path).await {
-                return Err(format!("Failed to copy from cache: {}", copy_err));
-            }
-        }
-    }
-
+    run_sequential_download(response, &tmp_path, initial_downloaded, total_size, &shared).await?;
+    verify_and_finalize_download(
+        &tmp_path,
+        &target_path,
+        &dest_path,
+        task.hash.as_deref(),
+        total_size,
+    )
+    .await?;
     tracing::trace!("Download completed: {}", task.dest_path);
-    
     Ok(())
 }
 
@@ -1349,6 +1487,149 @@ mod tests {
             .expect("drain_join_set_on_cancel should abort and drain promptly");
 
         assert!(join_set.is_empty());
+    }
+
+    #[test]
+    fn test_determine_download_chunks_and_cachable_path() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(determine_download_chunks("https://example.com/a.jar", &headers, 1024), (false, 1));
+        assert_eq!(
+            determine_download_chunks("https://cdn.modrinth.com/a.jar", &headers, 10 * 1024 * 1024),
+            (true, 1)
+        );
+        headers.insert(
+            reqwest::header::ACCEPT_RANGES,
+            reqwest::header::HeaderValue::from_static("bytes"),
+        );
+        assert_eq!(
+            determine_download_chunks("https://example.com/big.zip", &headers, 60 * 1024 * 1024),
+            (true, 4)
+        );
+        assert_eq!(
+            determine_download_chunks("https://example.com/bigger.zip", &headers, 200 * 1024 * 1024),
+            (true, 8)
+        );
+        assert_eq!(
+            determine_download_chunks("https://example.com/huge.zip", &headers, 700 * 1024 * 1024),
+            (true, 16)
+        );
+        assert_eq!(
+            determine_download_chunks("https://example.com/giant.zip", &headers, 1200 * 1024 * 1024),
+            (true, 32)
+        );
+        assert!(!is_cachable_dest_path(std::path::Path::new("outside/file.jar")));
+    }
+
+    #[tokio::test]
+    async fn test_check_existing_reuse_cache_and_finalize_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("mod.jar");
+        let payload = b"hello world";
+        let sha1 = "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed";
+
+        // Missing file -> false
+        assert!(!check_existing_dest_file(&dest, Some(sha1), None).await.unwrap());
+
+        // Matching hash -> true
+        tokio::fs::write(&dest, payload).await.unwrap();
+        assert!(check_existing_dest_file(&dest, Some(sha1), None).await.unwrap());
+        assert!(dest.exists());
+
+        // Mismatching hash -> false & deleted
+        assert!(!check_existing_dest_file(&dest, Some("0000000000000000000000000000000000000000"), None).await.unwrap());
+        assert!(!dest.exists());
+
+        // Matching size -> true, mismatching size -> false & deleted
+        tokio::fs::write(&dest, payload).await.unwrap();
+        assert!(check_existing_dest_file(&dest, None, Some(payload.len() as u64)).await.unwrap());
+        assert!(!check_existing_dest_file(&dest, None, Some(999)).await.unwrap());
+        assert!(!dest.exists());
+
+        // Cache reuse: missing, size mismatch, corrupt hash deleted, valid hardlink/copy
+        let cache = dir.path().join("cached.obj");
+        assert!(!try_reuse_global_cache(&cache, &dest, sha1, None).await);
+        tokio::fs::write(&cache, b"wrong").await.unwrap();
+        assert!(!try_reuse_global_cache(&cache, &dest, sha1, Some(payload.len() as u64)).await);
+        assert!(!try_reuse_global_cache(&cache, &dest, sha1, None).await);
+        assert!(!cache.exists());
+        tokio::fs::write(&cache, payload).await.unwrap();
+        assert!(try_reuse_global_cache(&cache, &dest, sha1, Some(payload.len() as u64)).await);
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), payload);
+
+        // Merge chunk parts & verify/finalize
+        let p0 = dir.path().join("part0");
+        let p1 = dir.path().join("part1");
+        let tmp = dir.path().join("merged.tmp");
+        let out = dir.path().join("out.jar");
+        tokio::fs::write(&p0, b"hello ").await.unwrap();
+        tokio::fs::write(&p1, b"world").await.unwrap();
+        assert_eq!(compute_initial_chunk_progress(&[p0.clone(), p1.clone()], &[(0, 5), (6, 10)]).await, 11);
+        merge_chunk_parts(&[p0.clone(), p1.clone()], &tmp).await.unwrap();
+        assert!(!p0.exists() && !p1.exists());
+        verify_and_finalize_download(&tmp, &out, &out, Some(sha1), payload.len() as u64).await.unwrap();
+        assert_eq!(tokio::fs::read(&out).await.unwrap(), payload);
+
+        // Size mismatch removes tmp
+        tokio::fs::write(&tmp, b"short").await.unwrap();
+        assert!(verify_and_finalize_download(&tmp, &out, &out, None, 100).await.is_err());
+        assert!(!tmp.exists());
+
+        // Hash mismatch removes tmp
+        tokio::fs::write(&tmp, b"hello world").await.unwrap();
+        assert!(verify_and_finalize_download(&tmp, &out, &out, Some("deadbeef"), 11).await.is_err());
+        assert!(!tmp.exists());
+    }
+
+    #[tokio::test]
+    async fn test_loopback_initial_request_and_range_resume() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else { break; };
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.contains("GET /missing ") {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if req.to_ascii_lowercase().contains("range: bytes=5-") {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nConnection: close\r\n\r\n world".to_string()
+                } else {
+                    "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world".to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let never_cancel = || false;
+        let ok_url = format!("http://{}/file.bin", addr);
+        let missing_url = format!("http://{}/missing", addr);
+
+        // 404 returns error
+        assert!(send_initial_download_request(&client, &missing_url, None, &never_cancel).await.is_err());
+
+        // 200 OK + 206 resume
+        let resp = send_initial_download_request(&client, &ok_url, None, &never_cancel).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tmp_path = dir.path().join("file.tmp");
+        tokio::fs::write(&tmp_path, b"hello").await.unwrap();
+        let (resumed_resp, initial_dl) = try_resume_single_chunk(&client, resp, &tmp_path, true, 11, None, &never_cancel).await.unwrap();
+        assert_eq!(initial_dl, 5);
+        assert_eq!(resumed_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        let body = resumed_resp.bytes().await.unwrap();
+        assert_eq!(&body[..], b" world");
+
+        // Fresh 200 removes oversize/stale tmp
+        let resp2 = send_initial_download_request(&client, &ok_url, None, &never_cancel).await.unwrap();
+        tokio::fs::write(&tmp_path, vec![0u8; 50]).await.unwrap();
+        let (_, init2) = try_resume_single_chunk(&client, resp2, &tmp_path, true, 11, None, &never_cancel).await.unwrap();
+        assert_eq!(init2, 0);
+        assert!(!tmp_path.exists());
+
+        server.abort();
     }
 }
 

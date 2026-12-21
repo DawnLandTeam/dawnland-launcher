@@ -191,27 +191,41 @@ function compareSemver(v1: string, v2: string): number {
   return 0;
 }
 
+const findCurrentModpackVersionIndex = (cv: string): number => {
+  const cvLower = cv.toLowerCase();
+  const cvVer = extractVersionNumber(cv);
+  return modpackVersions.value.findIndex((v) => {
+    const vName = String(v.name || "");
+    const vId = String(v.id || "");
+    if (vName === cv || vId === cv || (vName && vName.toLowerCase().includes(cvLower))) {
+      return true;
+    }
+    const vNameVer = extractVersionNumber(vName);
+    return Boolean(cvVer && vNameVer && cvVer === vNameVer);
+  });
+};
+
+const resolveTargetVersionString = (targetVersion?: ModpackVersionTarget | string | null): string => {
+  if (!targetVersion) {
+    return localArchiveVersion.value || "";
+  }
+  if (typeof targetVersion === 'string') {
+    return targetVersion;
+  }
+  const targetId = targetVersion.id ? String(targetVersion.id) : '';
+  return targetVersion.name || targetId || targetVersion.version || "";
+};
+
 const isDowngradeTarget = (targetVersion?: ModpackVersionTarget | string | null): boolean => {
   const cv = currentDisplayVersion.value?.trim();
   if (!cv) return false;
 
   if (targetVersion && modpackVersions.value.length > 0) {
-    const cvLower = cv.toLowerCase();
-    const currentVersionIndex = modpackVersions.value.findIndex(v => {
-      const vName = String(v.name || "");
-      const vId = String(v.id || "");
-      if (vName === cv || vId === cv || (vName && vName.toLowerCase().includes(cvLower))) {
-        return true;
-      }
-      const cvVer = extractVersionNumber(cv);
-      const vNameVer = extractVersionNumber(vName);
-      return cvVer && vNameVer && cvVer === vNameVer;
-    });
-
+    const currentVersionIndex = findCurrentModpackVersionIndex(cv);
     if (currentVersionIndex !== -1) {
       const targetKey = getVersionKey(targetVersion);
       const targetIndex = modpackVersions.value.findIndex(
-        v => v === targetVersion || getVersionKey(v) === targetKey
+        (v) => v === targetVersion || getVersionKey(v) === targetKey,
       );
       if (targetIndex !== -1) {
         return targetIndex > currentVersionIndex;
@@ -219,21 +233,8 @@ const isDowngradeTarget = (targetVersion?: ModpackVersionTarget | string | null)
     }
   }
 
-  let targetVerStr = localArchiveVersion.value || "";
-  if (targetVersion) {
-    if (typeof targetVersion === 'string') {
-      targetVerStr = targetVersion;
-    } else {
-      const targetId = targetVersion.id ? String(targetVersion.id) : '';
-      targetVerStr = targetVersion.name || targetId || targetVersion.version || "";
-    }
-  }
-  
-  if (targetVerStr) {
-    return compareSemver(String(targetVerStr), cv) < 0;
-  }
-
-  return false;
+  const targetVerStr = resolveTargetVersionString(targetVersion);
+  return targetVerStr ? compareSemver(String(targetVerStr), cv) < 0 : false;
 };
 const instanceName = ref("");
 const isInstalling = ref(false);
@@ -1056,216 +1057,262 @@ watch(
 
 let isSubmittingInstall = false;
 
-const installModpack = async () => {
-  if (isInstalling.value || isSubmittingInstall) return;
-  isSubmittingInstall = true;
-  try {
-    if (isTargetInstanceRunning.value) {
-      toast.error(t('common.error', 'Error'), t('modpack.instanceRunningWarning'));
-      return;
+const reportInstallNameError = (mode: string, errorMsg: string): void => {
+  if (mode === 'online') {
+    if (showVersionsModal.value) {
+      onlineNameError.value = errorMsg;
+    } else {
+      toast.error(t('common.error', 'Error'), errorMsg);
     }
+  } else {
+    localNameError.value = errorMsg;
+  }
+};
+
+const validateAndTrimInstallInputs = (): string | null => {
+  if (isTargetInstanceRunning.value) {
+    toast.error(t('common.error', 'Error'), t('modpack.instanceRunningWarning'));
+    return null;
+  }
   if (installMode.value === 'online') {
-    if (!onlineUrl.value) return;
+    if (!onlineUrl.value) return null;
     instanceNameInput.value = instanceNameInput.value.trim();
   } else {
-    if (!zipPath.value) return;
+    if (!zipPath.value) return null;
     instanceName.value = instanceName.value.trim();
   }
-  
+
   const finalInstanceName = installMode.value === 'online' ? instanceNameInput.value : instanceName.value;
-  if (!finalInstanceName) return;
+  if (!finalInstanceName) return null;
 
   if (!isSafeDirectoryName(finalInstanceName)) {
     const errorMsg = t('dropInstall.invalidInstanceName', 'Instance name contains invalid characters or path separators');
-    if (installMode.value === 'online') {
-      if (showVersionsModal.value) {
-        onlineNameError.value = errorMsg;
-      } else {
-        toast.error(t('common.error', 'Error'), errorMsg);
-      }
-    } else {
-      localNameError.value = errorMsg;
+    reportInstallNameError(installMode.value, errorMsg);
+    return null;
+  }
+  return finalInstanceName;
+};
+
+const revalidateInstallTarget = (targetMode: string, targetOnlineUrl: string, targetZipPath: string): boolean => {
+  if (targetMode === 'online' && !targetOnlineUrl) {
+    isInstalling.value = false;
+    toast.error(t('common.error', 'Error'), t('install.missingOnlineUrl', 'Missing online modpack download URL'));
+    return false;
+  }
+  if (targetMode !== 'online' && !targetZipPath) {
+    isInstalling.value = false;
+    toast.error(t('common.error', 'Error'), t('install.missingZipPath', 'Missing modpack archive file'));
+    return false;
+  }
+  return true;
+};
+
+const retryScanIfNeeded = async (): Promise<boolean> => {
+  if (!scanError.value) return true;
+  try {
+    installedInstances.value = (await fetchInstances(true)) as unknown as InstalledInstance[];
+    scanError.value = null;
+    localNameError.value = null;
+    return true;
+  } catch (e) {
+    logger.error("Failed to retry fetching installed instances:", e);
+    const errMsg = getErrorMessage(e);
+    scanError.value = errMsg;
+    localNameError.value = errMsg;
+    isInstalling.value = false;
+    toast.error(t('common.error', 'Error'), errMsg);
+    return false;
+  }
+};
+
+const ensureInstanceNotDuplicate = async (finalInstanceName: string, targetMode: string): Promise<boolean> => {
+  if (isUpdate.value) return true;
+  try {
+    const scannedInstances = await fetchInstances(true);
+    scanError.value = null;
+    const normalized = finalInstanceName.trim().toLowerCase();
+    const exists = scannedInstances.some((i) => i.id.toLowerCase() === normalized);
+    if (exists) {
+      isInstalling.value = false;
+      reportInstallNameError(
+        targetMode,
+        t("install.instanceAlreadyExists", "Instance with this name already exists. Please choose a different name."),
+      );
+      return false;
     }
-    return;
+    return true;
+  } catch (e) {
+    logger.error("Failed to check instance existence:", e);
+    const errMsg = getErrorMessage(e);
+    scanError.value = errMsg;
+    isInstalling.value = false;
+    toast.error(t('common.error', 'Error'), errMsg);
+    return false;
+  }
+};
+
+const resolveModpackInstallMeta = (finalInstanceName: string, targetMode: string, targetZipPath: string) => {
+  const existingInst = installedInstances.value.find(
+    (i: InstalledInstance) =>
+      i.id.toLowerCase() === finalInstanceName.toLowerCase() ||
+      (route.query.server_id && i.serverId === String(route.query.server_id)),
+  );
+  const effectiveServerId = route.query.server_id ? String(route.query.server_id) : (existingInst?.serverId || null);
+  const effectivePackVersionId = selectedVersionId.value || (route.query.version_id ? String(route.query.version_id) : null);
+  let effectivePackFileName: string | null = null;
+  if (route.query.pack_file_name) {
+    effectivePackFileName = String(route.query.pack_file_name);
+  } else if (targetMode === 'local' && targetZipPath) {
+    effectivePackFileName = targetZipPath.replace(/\\/g, '/').split('/').pop() || null;
+  }
+  return { effectiveServerId, effectivePackVersionId, effectivePackFileName };
+};
+
+const submitModpackInstallCommand = async (
+  targetMode: string,
+  targetOnlineUrl: string,
+  targetZipPath: string,
+  finalInstanceName: string,
+): Promise<string> => {
+  const { effectiveServerId, effectivePackVersionId, effectivePackFileName } =
+    resolveModpackInstallMeta(finalInstanceName, targetMode, targetZipPath);
+
+  if (targetMode === 'online') {
+    logger.debug("Invoking download_and_install_online_modpack...");
+    return invoke<string>("download_and_install_online_modpack", {
+      url: targetOnlineUrl,
+      instanceName: finalInstanceName,
+      projectId: selectedModpack.value?.project_id || route.query.project_id || null,
+      isUpdate: isUpdate.value,
+      serverId: effectiveServerId,
+      packVersionId: effectivePackVersionId,
+      packFileName: effectivePackFileName,
+    });
   }
 
-  // Lock installing before awaiting downgrade check so mode watcher guard covers the flow
-  isInstalling.value = true;
-  let downgradeOk = false;
+  logger.debug("Invoking install_modpack...");
+  return invoke<string>("install_modpack", {
+    zipPath: targetZipPath,
+    instanceName: finalInstanceName,
+    isUpdate: isUpdate.value,
+    projectId: null,
+    serverId: effectiveServerId,
+    packVersionId: effectivePackVersionId,
+    packFileName: effectivePackFileName,
+  });
+};
+
+const resolveTrackedModpackName = async (targetZipPath: string): Promise<string> => {
+  if (selectedModpack.value) {
+    return selectedModpack.value.title || selectedModpack.value.name;
+  }
+  if (!targetZipPath) {
+    return "Unknown Modpack";
+  }
   try {
-    downgradeOk = await checkDowngrade();
+    return await invoke<string>("get_modpack_name", { zipPath: targetZipPath });
+  } catch (e) {
+    logger.warn("Could not read manifest name, falling back to filename", e);
+    return targetZipPath.replace(/\\/g, '/').split('/').pop() || "Unknown Modpack";
+  }
+};
+
+const handleModpackInstallFailure = (error: unknown): void => {
+  isDowngradeConfirmed.value = false;
+  confirmedDowngradeVersionId.value = null;
+  pendingDowngradeVersion.value = null;
+  logger.error("Installation failed:", error);
+  trackEvent("Error Occurred", { context: "modpack_install", error_type: getErrorType(error) });
+  const errMsg = getErrorMessage(error);
+  statusMessage.value = `Installation failed: ${errMsg}`;
+  toast.error(
+    t('common.error', 'Error'),
+    errMsg.includes("GAME_IS_RUNNING") ? t('modpack.instanceRunningWarning') : errMsg,
+  );
+  isInstalling.value = false;
+  if (currentTaskId.value) {
+    dismissTask(currentTaskId.value);
+    currentTaskId.value = null;
+  }
+  if (errMsg.includes("cancelled by user") && route.query.server_id) {
+    router.push("/servers");
+  }
+};
+
+const confirmDowngradeBeforeInstall = async (): Promise<boolean> => {
+  try {
+    const downgradeOk = await checkDowngrade();
+    if (!downgradeOk) {
+      isInstalling.value = false;
+    }
+    return downgradeOk;
   } catch (err) {
     logger.error("Failed to check downgrade status:", err);
     isInstalling.value = false;
     toast.error(t('common.error', 'Error'), getErrorMessage(err));
-    return;
+    return false;
   }
-  if (!downgradeOk) {
-    isInstalling.value = false;
-    return;
-  }
+};
 
-  // Copy mode and inputs into immutable local constants right after re-validation
-  const targetMode = installMode.value;
-  const targetOnlineUrl = onlineUrl.value;
-  const targetZipPath = zipPath.value;
-
-  // Re-validate that the required input for the currently active mode is still present
-  if (targetMode === 'online') {
-    if (!targetOnlineUrl) {
-      isInstalling.value = false;
-      toast.error(t('common.error', 'Error'), t('install.missingOnlineUrl', 'Missing online modpack download URL'));
-      return;
-    }
-  } else if (!targetZipPath) {
-    isInstalling.value = false;
-    toast.error(t('common.error', 'Error'), t('install.missingZipPath', 'Missing modpack archive file'));
-    return;
-  }
-
-  if (scanError.value) {
-    try {
-      installedInstances.value = (await fetchInstances(true)) as unknown as InstalledInstance[];
-      scanError.value = null;
-      localNameError.value = null;
-    } catch (e) {
-      logger.error("Failed to retry fetching installed instances:", e);
-      const errMsg = getErrorMessage(e);
-      scanError.value = errMsg;
-      localNameError.value = errMsg;
-      isInstalling.value = false;
-      toast.error(t('common.error', 'Error'), errMsg);
-      return;
-    }
-  }
-
-  if (!isUpdate.value) {
-    try {
-      const scannedInstances = await fetchInstances(true);
-      scanError.value = null;
-      const exists = scannedInstances.some((i: any) => i.id.toLowerCase() === finalInstanceName.trim().toLowerCase());
-      if (exists) {
-        isInstalling.value = false;
-        if (targetMode === 'online') {
-          if (showVersionsModal.value) {
-            onlineNameError.value = t("install.instanceAlreadyExists", "Instance with this name already exists. Please choose a different name.");
-          } else {
-            toast.error(t('common.error', 'Error'), t("install.instanceAlreadyExists", "Instance with this name already exists. Please choose a different name."));
-          }
-        } else {
-          localNameError.value = t("install.instanceAlreadyExists", "Instance with this name already exists. Please choose a different name.");
-        }
-        return;
-      }
-    } catch (e) {
-      logger.error("Failed to check instance existence:", e);
-      const errMsg = getErrorMessage(e);
-      scanError.value = errMsg;
-      isInstalling.value = false;
-      toast.error(t('common.error', 'Error'), errMsg);
-      return;
-    }
-  }
-
-  instanceName.value = finalInstanceName;
-  showVersionsModal.value = false;
-  localNameError.value = null;
-  onlineNameError.value = null;
-  completedMods.value.clear();
-  forgeLogs.value = [];
-  totalMods.value = 0;
-  currentPhase.value = "starting";
-  statusMessage.value = "Starting installation...";
-
+const installModpack = async () => {
+  if (isInstalling.value || isSubmittingInstall) return;
+  isSubmittingInstall = true;
   try {
-    // Event tracking removed: trackEvent("modpack_install_started", { type: onlineUrl.value ? "online" : "local", isUpdate: isUpdate.value });
-    const targetInstanceName = finalInstanceName;
-    const existingInst = installedInstances.value.find(
-      (i: InstalledInstance) => i.id.toLowerCase() === targetInstanceName.toLowerCase() || (route.query.server_id && i.serverId === String(route.query.server_id))
-    );
-    const effectiveServerId = route.query.server_id ? String(route.query.server_id) : (existingInst?.serverId || null);
-    // Explicitly selected version ID takes priority over route query
-    const effectivePackVersionId = selectedVersionId.value || (route.query.version_id ? String(route.query.version_id) : null);
-    let effectivePackFileName: string | null = null;
-    if (route.query.pack_file_name) {
-      effectivePackFileName = String(route.query.pack_file_name);
-    } else if (targetMode === 'local' && targetZipPath) {
-      effectivePackFileName = targetZipPath.replace(/\\/g, '/').split('/').pop() || null;
-    }
+    const finalInstanceName = validateAndTrimInstallInputs();
+    if (!finalInstanceName) return;
 
-    if (targetMode === 'online') {
-      logger.debug("Invoking download_and_install_online_modpack...");
-      currentTaskId.value = await invoke<string>("download_and_install_online_modpack", {
-        url: targetOnlineUrl,
-        instanceName: finalInstanceName,
-        projectId: selectedModpack.value?.project_id || route.query.project_id || null,
-        isUpdate: isUpdate.value,
-        serverId: effectiveServerId,
-        packVersionId: effectivePackVersionId,
-        packFileName: effectivePackFileName,
-      });
-    } else {
-      logger.debug("Invoking install_modpack...");
-      currentTaskId.value = await invoke<string>("install_modpack", {
-        zipPath: targetZipPath,
-        instanceName: finalInstanceName,
-        isUpdate: isUpdate.value,
-        projectId: null,
-        serverId: effectiveServerId,
-        packVersionId: effectivePackVersionId,
-        packFileName: effectivePackFileName,
-      });
-    }
-    
-    if (currentTaskId.value) {
-      if (props.isModalUpdate || isUpdate.value) {
-        setInstanceUpdateTaskId(props.updateId || finalInstanceName, currentTaskId.value);
+    // Lock installing before awaiting downgrade check so mode watcher guard covers the flow
+    isInstalling.value = true;
+    if (!(await confirmDowngradeBeforeInstall())) return;
+
+    const targetMode = installMode.value;
+    const targetOnlineUrl = onlineUrl.value;
+    const targetZipPath = zipPath.value;
+    if (!revalidateInstallTarget(targetMode, targetOnlineUrl, targetZipPath)) return;
+    if (!(await retryScanIfNeeded())) return;
+    if (!(await ensureInstanceNotDuplicate(finalInstanceName, targetMode))) return;
+
+    instanceName.value = finalInstanceName;
+    showVersionsModal.value = false;
+    localNameError.value = null;
+    onlineNameError.value = null;
+    completedMods.value.clear();
+    forgeLogs.value = [];
+    totalMods.value = 0;
+    currentPhase.value = "starting";
+    statusMessage.value = "Starting installation...";
+
+    try {
+      currentTaskId.value = await submitModpackInstallCommand(
+        targetMode,
+        targetOnlineUrl,
+        targetZipPath,
+        finalInstanceName,
+      );
+      if (currentTaskId.value) {
+        if (props.isModalUpdate || isUpdate.value) {
+          setInstanceUpdateTaskId(props.updateId || finalInstanceName, currentTaskId.value);
+        } else {
+          setDownloadsModpackTaskId(currentTaskId.value);
+        }
+        logger.withTask(currentTaskId.value).info("Installation task submitted successfully.");
       } else {
-        setDownloadsModpackTaskId(currentTaskId.value);
+        logger.info("Installation task submitted successfully.");
       }
-      logger.withTask(currentTaskId.value).info("Installation task submitted successfully.");
-    } else {
-      logger.info("Installation task submitted successfully.");
+      isDowngradeConfirmed.value = false;
+      confirmedDowngradeVersionId.value = null;
+      pendingDowngradeVersion.value = null;
+      const finalName = await resolveTrackedModpackName(targetZipPath);
+      trackEvent("Modpack Install Completed", {
+        name: finalName,
+        projectId: selectedModpack.value?.project_id || route.query.project_id || null,
+      });
+    } catch (error) {
+      handleModpackInstallFailure(error);
     }
-    isDowngradeConfirmed.value = false;
-    confirmedDowngradeVersionId.value = null;
-    pendingDowngradeVersion.value = null;
-    let finalName = selectedModpack.value ? selectedModpack.value.title || selectedModpack.value.name : "Unknown Modpack";
-    if (!selectedModpack.value && targetZipPath) {
-      try {
-        finalName = await invoke<string>("get_modpack_name", { zipPath: targetZipPath });
-      } catch (e) {
-        logger.warn("Could not read manifest name, falling back to filename", e);
-        finalName = targetZipPath.replace(/\\/g, '/').split('/').pop() || "Unknown Modpack";
-      }
-    }
-    trackEvent("Modpack Install Completed", { name: finalName, projectId: selectedModpack.value?.project_id || route.query.project_id || null });
-  } catch (error) {
-    isDowngradeConfirmed.value = false;
-    confirmedDowngradeVersionId.value = null;
-    pendingDowngradeVersion.value = null;
-    logger.error("Installation failed:", error);
-    trackEvent("Error Occurred", { context: "modpack_install", error_type: getErrorType(error) });
-    const errMsg = getErrorMessage(error);
-    statusMessage.value = `Installation failed: ${errMsg}`;
-    if (errMsg.includes("GAME_IS_RUNNING")) {
-      toast.error(t('common.error', 'Error'), t('modpack.instanceRunningWarning'));
-    } else {
-      toast.error(t('common.error', 'Error'), errMsg);
-    }
-    isInstalling.value = false;
-    if (currentTaskId.value) {
-      dismissTask(currentTaskId.value);
-      currentTaskId.value = null;
-    }
-    
-    if (getErrorMessage(error).includes("cancelled by user") && route.query.server_id) {
-      router.push("/servers");
-    }
+  } finally {
+    isSubmittingInstall = false;
   }
-} finally {
-  isSubmittingInstall = false;
-}
 };
 
 const cancelInstallation = async () => {

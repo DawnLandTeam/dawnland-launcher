@@ -147,114 +147,157 @@ pub async fn login_microsoft_oauth() -> Result<Account, AppError> {
     auth::login_microsoft_oauth().await
 }
 
+#[derive(serde::Deserialize)]
+struct AuthlibProperty {
+    name: String,
+    value: String,
+}
+
+#[derive(serde::Deserialize)]
+struct AuthlibProfile {
+    properties: Option<Vec<AuthlibProperty>>,
+}
+
+#[derive(serde::Deserialize)]
+struct TextureData {
+    url: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+struct TexturesPayload {
+    skin: Option<TextureData>,
+    cape: Option<TextureData>,
+}
+
+#[derive(serde::Deserialize)]
+struct DecodedTexturesPayload {
+    textures: Option<TexturesPayload>,
+}
+
+async fn save_account_textures_if_token_matches(
+    account_id: &str,
+    expected_token: Option<&str>,
+    textures: Option<auth::AccountTextures>,
+) -> Result<(), AppError> {
+    let target_id = account_id.to_string();
+    let expected = expected_token.map(ToOwned::to_owned);
+    auth::modify_accounts(|all_accounts| {
+        let Some(a) = all_accounts.iter_mut().find(|a| a.id == target_id) else {
+            return Ok(());
+        };
+        let token_ok = expected
+            .as_deref()
+            .is_none_or(|exp| a.access_token.as_deref() == Some(exp));
+        if token_ok {
+            a.textures = textures;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+async fn fetch_microsoft_account_textures(
+    account_id: &str,
+    account: &auth::Account,
+) -> Result<Option<auth::AccountTextures>, AppError> {
+    let token = account.access_token.as_ref().ok_or_else(|| {
+        DawnlandError::Unknown("No access token found for Microsoft account".to_string())
+    })?;
+
+    if let Ok((_, _, textures)) = auth::microsoft::get_minecraft_profile(token).await {
+        if let Some(t) = textures.clone() {
+            let _ = save_account_textures_if_token_matches(account_id, Some(token), textures).await;
+            return Ok(Some(t));
+        }
+    }
+
+    // Token might be expired, fallback to refresh only if not already rotated concurrently
+    let updated_account = auth::refresh_microsoft_token_if_unchanged(account_id, Some(token)).await?;
+    Ok(updated_account.textures)
+}
+
+fn decode_authlib_textures_payload(prop_value: &str) -> Option<auth::AccountTextures> {
+    use base64::{engine::general_purpose, Engine as _};
+    let decoded = general_purpose::STANDARD.decode(prop_value).unwrap_or_default();
+    let json_str = String::from_utf8(decoded).ok()?;
+    let payload: DecodedTexturesPayload = serde_json::from_str(&json_str).ok()?;
+    let tex = payload.textures;
+    Some(auth::AccountTextures {
+        skin_url: tex.as_ref().and_then(|t| t.skin.as_ref().map(|s| s.url.clone())),
+        cape_url: tex.as_ref().and_then(|t| t.cape.as_ref().map(|c| c.url.clone())),
+        variant: None,
+    })
+}
+
+async fn fetch_authlib_account_textures(
+    account_id: &str,
+    account: &auth::Account,
+) -> Result<Option<auth::AccountTextures>, AppError> {
+    let authlib_url = account
+        .authlib_url
+        .as_ref()
+        .ok_or_else(|| DawnlandError::Unknown("No Authlib URL found".to_string()))?;
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let url = format!(
+        "{}/sessionserver/session/minecraft/profile/{}?unsigned=false&t={}",
+        authlib_url.trim_end_matches('/'),
+        account.id.replace('-', ""),
+        timestamp
+    );
+
+    let res = crate::core::utils::get_http_client()
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| DawnlandError::Unknown(e.to_string()))?;
+    if !res.status().is_success() {
+        return Ok(None);
+    }
+
+    let profile: AuthlibProfile = res
+        .json()
+        .await
+        .map_err(|e| DawnlandError::Unknown(e.to_string()))?;
+    let Some(prop) = profile
+        .properties
+        .and_then(|props| props.into_iter().find(|p| p.name == "textures"))
+    else {
+        return Ok(None);
+    };
+    let Some(textures) = decode_authlib_textures_payload(&prop.value) else {
+        return Ok(None);
+    };
+
+    save_account_textures_if_token_matches(account_id, None, Some(textures.clone())).await?;
+    Ok(Some(textures))
+}
+
 /// Fetch latest account textures (skin/cape).
 #[tauri::command]
 pub async fn fetch_account_textures(account_id: String) -> Result<auth::AccountTextures, AppError> {
     tracing::info!("Fetching textures for account: {}", account_id);
     let accounts = auth::get_accounts().await?;
-    let mut account = accounts
+    let account = accounts
         .into_iter()
         .find(|a| a.id == account_id)
         .ok_or_else(|| DawnlandError::Unknown("Account not found".to_string()))?;
 
-    match account.account_type {
-        auth::AccountType::Microsoft => {
-            let token = account.access_token.as_ref().ok_or_else(|| {
-                DawnlandError::Unknown("No access token found for Microsoft account".to_string())
-            })?;
-            
-            // Try fetching with current token first
-            if let Ok((_, _, textures)) = auth::microsoft::get_minecraft_profile(token).await {
-                if let Some(t) = textures.clone() {
-                    let textures_to_save = textures.clone();
-                    let target_id = account_id.clone();
-                    let expected_token = token.clone();
-                    let _ = auth::modify_accounts(|all_accounts| {
-                        if let Some(a) = all_accounts.iter_mut().find(|a| a.id == target_id) {
-                            if a.access_token.as_deref() == Some(expected_token.as_str()) {
-                                a.textures = textures_to_save;
-                            }
-                        }
-                        Ok(())
-                    })
-                    .await;
-                    return Ok(t);
-                }
-            }
+    let fetched = match account.account_type {
+        auth::AccountType::Microsoft => fetch_microsoft_account_textures(&account_id, &account).await?,
+        auth::AccountType::Authlib => fetch_authlib_account_textures(&account_id, &account).await?,
+        _ => None,
+    };
 
-            // Token might be expired, fallback to refresh only if not already rotated concurrently
-            let updated_account =
-                auth::refresh_microsoft_token_if_unchanged(&account_id, Some(token)).await?;
-            if let Some(textures) = updated_account.textures {
-                return Ok(textures);
-            }
-        }
-        auth::AccountType::Authlib => {
-            let authlib_url = account.authlib_url.as_ref().ok_or_else(|| {
-                DawnlandError::Unknown("No Authlib URL found".to_string())
-            })?;
-            // Call sessionserver profile API
-            let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
-            let url = format!("{}/sessionserver/session/minecraft/profile/{}?unsigned=false&t={}", authlib_url.trim_end_matches('/'), account.id.replace("-", ""), timestamp);
-            let client = crate::core::utils::get_http_client();
-            let res = client.get(&url).send().await.map_err(|e| DawnlandError::Unknown(e.to_string()))?;
-            if res.status().is_success() {
-                #[derive(serde::Deserialize)]
-                struct AuthlibProperty {
-                    name: String,
-                    value: String,
-                }
-                #[derive(serde::Deserialize)]
-                struct AuthlibProfile {
-                    properties: Option<Vec<AuthlibProperty>>,
-                }
-                
-                let profile: AuthlibProfile = res.json().await.map_err(|e| DawnlandError::Unknown(e.to_string()))?;
-                if let Some(props) = profile.properties {
-                    if let Some(prop) = props.into_iter().find(|p| p.name == "textures") {
-                        use base64::{Engine as _, engine::general_purpose};
-                        let decoded = general_purpose::STANDARD.decode(prop.value).unwrap_or_default();
-                        if let Ok(json_str) = String::from_utf8(decoded) {
-                            #[derive(serde::Deserialize)]
-                            struct TextureData { url: String }
-                            #[derive(serde::Deserialize)]
-                            #[serde(rename_all = "UPPERCASE")]
-                            struct TexturesPayload { skin: Option<TextureData>, cape: Option<TextureData> }
-                            #[derive(serde::Deserialize)]
-                            struct DecodedPayload { textures: Option<TexturesPayload> }
-
-                            if let Ok(payload) = serde_json::from_str::<DecodedPayload>(&json_str) {
-                                let mut textures = auth::AccountTextures { skin_url: None, cape_url: None, variant: None };
-                                if let Some(tex) = payload.textures {
-                                    if let Some(skin) = tex.skin { textures.skin_url = Some(skin.url); }
-                                    if let Some(cape) = tex.cape { textures.cape_url = Some(cape.url); }
-                                }
-                                account.textures = Some(textures.clone());
-                                let textures_to_save = account.textures.clone();
-                                let target_id = account_id.clone();
-                                auth::modify_accounts(|all_accounts| {
-                                    if let Some(a) = all_accounts.iter_mut().find(|a| a.id == target_id) {
-                                        a.textures = textures_to_save;
-                                    }
-                                    Ok(())
-                                })
-                                .await?;
-                                return Ok(textures);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    
-    // Return empty textures by default
-    Ok(auth::AccountTextures {
+    Ok(fetched.unwrap_or(auth::AccountTextures {
         skin_url: None,
         cape_url: None,
         variant: None,
-    })
+    }))
 }
 
 /// Upload a new skin for a Microsoft account.

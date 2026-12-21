@@ -3,6 +3,14 @@ import { createLogger } from './logger';
 
 const logger = createLogger('Backend');
 
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
+
 function isLoopbackHost(hostname: string): boolean {
   const clean = hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (clean === 'localhost' || clean === '::1') {
@@ -35,7 +43,7 @@ export function parsePrimaryBackendUrl(raw?: string): string | null {
   }
 
   for (const part of raw.split(',')) {
-    const normalized = part.trim().replace(/\/+$/, '');
+    const normalized = stripTrailingSlashes(part.trim());
     if (!normalized) {
       continue;
     }

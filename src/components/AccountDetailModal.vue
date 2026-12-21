@@ -83,6 +83,41 @@ async function initViewer() {
   skinContainer.value.appendChild(viewer.canvas);
 }
 
+async function resolveProxiedTextureUrl(url: string, label: string): Promise<string> {
+  try {
+    return await getProxiedImageBase64(invoke, url, true);
+  } catch (e) {
+    logger.debug(`Failed to proxy updated ${label} URL, falling back to raw URL:`, e);
+    return url;
+  }
+}
+
+async function applyTexturesToViewer(textures: AccountTextures) {
+  if (!viewer) return;
+  const skinUrl = textures.skinUrl
+    ? await resolveProxiedTextureUrl(textures.skinUrl, 'skin')
+    : STEVE_SKIN_BASE64;
+
+  viewer.loadSkin(skinUrl).catch((e) => {
+    logger.warn("Failed to load updated skin:", e);
+    if (skinUrl !== STEVE_SKIN_BASE64) {
+      viewer?.loadSkin(STEVE_SKIN_BASE64).catch(() => {});
+    }
+  });
+
+  if (textures.capeUrl) {
+    const capeUrl = await resolveProxiedTextureUrl(textures.capeUrl, 'cape');
+    viewer.loadCape(capeUrl).catch((e) => logger.warn("Failed to load updated cape:", e));
+  } else {
+    viewer.resetCape();
+  }
+}
+
+function isMicrosoftReauthError(err: unknown): boolean {
+  if (err === 'MICROSOFT_REAUTH_REQUIRED') return true;
+  return typeof err === 'object' && err !== null && 'code' in err && (err as { code?: unknown }).code === 'MICROSOFT_REAUTH_REQUIRED';
+}
+
 async function fetchTextures() {
   if (!props.account) return;
   isLoading.value = true;
@@ -91,37 +126,9 @@ async function fetchTextures() {
   try {
     const textures = await invoke<AccountTextures>('fetch_account_textures', { accountId: props.account.id });
     emit('textures-updated', { ...props.account, textures });
-    if (viewer) {
-      let skinUrl = textures.skinUrl || STEVE_SKIN_BASE64;
-      if (textures.skinUrl) {
-        try {
-          skinUrl = await getProxiedImageBase64(invoke, skinUrl, true);
-        } catch (e) {
-          logger.debug("Failed to proxy updated skin URL, falling back to raw URL:", e);
-        }
-      }
-
-      viewer.loadSkin(skinUrl).catch(e => {
-        logger.warn("Failed to load updated skin:", e);
-        if (skinUrl !== STEVE_SKIN_BASE64) {
-          viewer?.loadSkin(STEVE_SKIN_BASE64).catch(() => {});
-        }
-      });
-      
-      if (textures.capeUrl) {
-        let capeUrl = textures.capeUrl;
-        try {
-          capeUrl = await getProxiedImageBase64(invoke, capeUrl, true);
-        } catch (e) {
-          logger.debug("Failed to proxy updated cape URL, falling back to raw URL:", e);
-        }
-        viewer.loadCape(capeUrl).catch(e => logger.warn("Failed to load updated cape:", e));
-      } else {
-        viewer.resetCape();
-      }
-    }
-  } catch (e: any) {
-    if (typeof e === 'object' && e?.code === 'MICROSOFT_REAUTH_REQUIRED' || e === 'MICROSOFT_REAUTH_REQUIRED') {
+    await applyTexturesToViewer(textures);
+  } catch (e: unknown) {
+    if (isMicrosoftReauthError(e)) {
       isReauthRequired.value = true;
     }
     errorMsg.value = getErrorMessage(e);

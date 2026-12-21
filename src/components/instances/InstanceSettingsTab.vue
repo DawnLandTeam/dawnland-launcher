@@ -324,6 +324,99 @@ watch(
 
 let loadDataRequestSeq = 0;
 
+function isActiveLoadRequest(requestId: number, requestedInstanceId: string): boolean {
+  return requestId === loadDataRequestSeq && props.instanceId === requestedInstanceId;
+}
+
+async function loadMemoryAndGlobalSettings(requestId: number, requestedInstanceId: string): Promise<void> {
+  try {
+    const memInfo = await invoke<SystemMemoryInfo>('get_system_memory');
+    if (!isActiveLoadRequest(requestId, requestedInstanceId)) return;
+    systemMemory.value = memInfo;
+    globalMaxMemory.value = memInfo.recommendedMaxMb;
+
+    const launcherSettings = await invoke<{ globalMaxMemory?: number }>('load_launcher_settings');
+    if (!isActiveLoadRequest(requestId, requestedInstanceId)) return;
+    if (launcherSettings.globalMaxMemory) {
+      globalMaxMemory.value = launcherSettings.globalMaxMemory;
+    }
+  } catch (e) {
+    if (isActiveLoadRequest(requestId, requestedInstanceId)) {
+      logger.error('Failed to load system memory:', e);
+    }
+  }
+}
+
+async function loadInstalledJavas(requestId: number, requestedInstanceId: string): Promise<void> {
+  try {
+    const javas = await invoke<JavaInfo[]>('scan_local_javas');
+    if (isActiveLoadRequest(requestId, requestedInstanceId)) {
+      installedJavas.value = javas;
+    }
+  } catch (e) {
+    if (isActiveLoadRequest(requestId, requestedInstanceId)) {
+      logger.error('Failed to load installed Javas:', e);
+    }
+  }
+}
+
+async function loadInstanceConfigOrDefault(requestId: number, requestedInstanceId: string): Promise<void> {
+  try {
+    const config = await invoke<InstanceConfig>('get_instance_config', {
+      versionId: requestedInstanceId,
+    });
+    if (!isActiveLoadRequest(requestId, requestedInstanceId)) return;
+    useGlobalMemory.value = !config.maxMemory;
+    const extraArgs = Array.isArray(config.jvmArgsExtra) ? config.jvmArgsExtra : [];
+    jvmArgsExtraText.value = formatJvmArgs(extraArgs);
+    const loadedWidth = sanitizeWindowDimension(config.windowWidth, 1280);
+    const loadedHeight = sanitizeWindowDimension(config.windowHeight, 720);
+    selectedResolutionPreset.value = resolveResolutionPreset(loadedWidth, loadedHeight);
+    settingsConfig.value = {
+      javaPath: config.javaPath || '',
+      maxMemory: config.maxMemory || globalMaxMemory.value,
+      jvmArgsExtra: extraArgs,
+      jvmTunerMode: config.jvmTunerMode || 'followGlobal',
+      windowWidth: loadedWidth,
+      windowHeight: loadedHeight,
+      windowBehavior: config.windowBehavior || 'keep',
+      showGameLog: config.showGameLog === true,
+      enablePrelaunchCheck: config.enablePrelaunchCheck !== false,
+    };
+    await loadTuningPreview();
+  } catch (e) {
+    if (!isActiveLoadRequest(requestId, requestedInstanceId)) return;
+    logger.error('Failed to load instance config:', e);
+    useGlobalMemory.value = true;
+    jvmArgsExtraText.value = '';
+    selectedResolutionPreset.value = '1280x720';
+    settingsConfig.value = {
+      javaPath: '',
+      maxMemory: globalMaxMemory.value,
+      jvmArgsExtra: [],
+      jvmTunerMode: 'followGlobal',
+      windowWidth: 1280,
+      windowHeight: 720,
+      windowBehavior: 'keep',
+      showGameLog: false,
+      enablePrelaunchCheck: true,
+    };
+  }
+}
+
+async function loadInstanceStatsSafe(requestId: number, requestedInstanceId: string): Promise<void> {
+  try {
+    const res = await fetchInstanceStats(requestedInstanceId);
+    if (isActiveLoadRequest(requestId, requestedInstanceId)) {
+      instanceStats.value = res ?? null;
+    }
+  } catch {
+    if (isActiveLoadRequest(requestId, requestedInstanceId)) {
+      instanceStats.value = null;
+    }
+  }
+}
+
 async function loadData() {
   const requestedInstanceId = props.instanceId;
   if (!requestedInstanceId) return;
@@ -331,87 +424,15 @@ async function loadData() {
   isLoadingConfig.value = true;
 
   try {
-    try {
-      const memInfo = await invoke<SystemMemoryInfo>('get_system_memory');
-      if (requestId !== loadDataRequestSeq || props.instanceId !== requestedInstanceId) return;
-      systemMemory.value = memInfo;
-      globalMaxMemory.value = memInfo.recommendedMaxMb;
-
-      const launcherSettings = await invoke<any>('load_launcher_settings');
-      if (requestId !== loadDataRequestSeq || props.instanceId !== requestedInstanceId) return;
-      if (launcherSettings.globalMaxMemory) {
-        globalMaxMemory.value = launcherSettings.globalMaxMemory;
-      }
-    } catch (e) {
-      if (requestId !== loadDataRequestSeq || props.instanceId !== requestedInstanceId) return;
-      logger.error('Failed to load system memory:', e);
-    }
-
-    try {
-      const javas = await invoke<JavaInfo[]>('scan_local_javas');
-      if (requestId !== loadDataRequestSeq || props.instanceId !== requestedInstanceId) return;
-      installedJavas.value = javas;
-    } catch (e) {
-      if (requestId !== loadDataRequestSeq || props.instanceId !== requestedInstanceId) return;
-      logger.error('Failed to load installed Javas:', e);
-    }
-
-    try {
-      const config = await invoke<InstanceConfig>('get_instance_config', {
-        versionId: requestedInstanceId,
-      });
-      if (requestId !== loadDataRequestSeq || props.instanceId !== requestedInstanceId) return;
-      useGlobalMemory.value = !config.maxMemory;
-      const extraArgs = Array.isArray(config.jvmArgsExtra) ? config.jvmArgsExtra : [];
-      jvmArgsExtraText.value = formatJvmArgs(extraArgs);
-      const loadedWidth = sanitizeWindowDimension(config.windowWidth, 1280);
-      const loadedHeight = sanitizeWindowDimension(config.windowHeight, 720);
-      selectedResolutionPreset.value = resolveResolutionPreset(loadedWidth, loadedHeight);
-      settingsConfig.value = {
-        javaPath: config.javaPath || '',
-        maxMemory: config.maxMemory || globalMaxMemory.value,
-        jvmArgsExtra: extraArgs,
-        jvmTunerMode: config.jvmTunerMode || 'followGlobal',
-        windowWidth: loadedWidth,
-        windowHeight: loadedHeight,
-        windowBehavior: config.windowBehavior || 'keep',
-        showGameLog: config.showGameLog === true,
-        enablePrelaunchCheck: config.enablePrelaunchCheck !== false,
-      };
-      await loadTuningPreview();
-    } catch (e) {
-      if (requestId !== loadDataRequestSeq || props.instanceId !== requestedInstanceId) return;
-      logger.error('Failed to load instance config:', e);
-      useGlobalMemory.value = true;
-      jvmArgsExtraText.value = '';
-      selectedResolutionPreset.value = '1280x720';
-      settingsConfig.value = {
-        javaPath: '',
-        maxMemory: globalMaxMemory.value,
-        jvmArgsExtra: [],
-        jvmTunerMode: 'followGlobal',
-        windowWidth: 1280,
-        windowHeight: 720,
-        windowBehavior: 'keep',
-        showGameLog: false,
-        enablePrelaunchCheck: true,
-      };
-    }
+    await loadMemoryAndGlobalSettings(requestId, requestedInstanceId);
+    await loadInstalledJavas(requestId, requestedInstanceId);
+    await loadInstanceConfigOrDefault(requestId, requestedInstanceId);
   } finally {
-    if (requestId === loadDataRequestSeq && props.instanceId === requestedInstanceId) {
+    if (isActiveLoadRequest(requestId, requestedInstanceId)) {
       isLoadingConfig.value = false;
     }
   }
-  try {
-    const res = await fetchInstanceStats(requestedInstanceId);
-    if (requestId === loadDataRequestSeq && props.instanceId === requestedInstanceId) {
-      instanceStats.value = res ?? null;
-    }
-  } catch {
-    if (requestId === loadDataRequestSeq && props.instanceId === requestedInstanceId) {
-      instanceStats.value = null;
-    }
-  }
+  await loadInstanceStatsSafe(requestId, requestedInstanceId);
 }
 
 watch(() => props.instanceId, loadData, { immediate: true });
