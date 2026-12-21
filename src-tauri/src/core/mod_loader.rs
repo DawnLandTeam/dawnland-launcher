@@ -252,6 +252,107 @@ pub(crate) struct LoaderRollbackContext<'a> {
     pub config_bak: &'a Path,
 }
 
+/// Verifies that an instance is not currently running or blocked by another active task.
+pub(crate) async fn ensure_instance_install_allowed(
+    app: &AppHandle,
+    task_manager: &TaskManager,
+    instance_id: &str,
+    check_running: bool,
+) -> Result<(), String> {
+    if check_running {
+        if let Some(running_state) = app.try_state::<crate::core::launcher::RunningInstances>() {
+            if running_state.is_instance_running(instance_id).await {
+                return Err("GAME_IS_RUNNING".to_string());
+            }
+        }
+    }
+
+    if task_manager.is_instance_busy(instance_id).await {
+        return Err(format!("CONFLICTING_TASK:{}", instance_id));
+    }
+
+    if let Ok(all_tasks) = task_manager.load_history().await {
+        for task in all_tasks {
+            let matches_instance = task
+                .task_type
+                .instance_id()
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(instance_id));
+            if task.status.is_active() && matches_instance {
+                return Err(format!("CONFLICTING_TASK:{}", task.task_type.name()));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn log_loader_rollback_reason(
+    loader_label: &str,
+    instance_id: &str,
+    cancelled: bool,
+    err: &TaskError,
+) {
+    if cancelled {
+        tracing::info!(
+            "{} installation cancelled for '{}'. Rolling back...",
+            loader_label,
+            instance_id
+        );
+    } else {
+        tracing::warn!(
+            "{} installation failed for '{}': {:?}. Rolling back...",
+            loader_label,
+            instance_id,
+            err
+        );
+    }
+}
+
+async fn restore_backup_if_exists(backup_path: &Path, target_path: PathBuf) {
+    if !tokio::fs::try_exists(backup_path).await.unwrap_or(false) {
+        return;
+    }
+    let _ = crate::core::fs_utils::copy_file_atomic(backup_path, target_path).await;
+    let _ = tokio::fs::remove_file(backup_path).await;
+}
+
+async fn restore_existing_loader_backups(rollback: &LoaderRollbackContext<'_>) {
+    let json_target = rollback
+        .instance_dir
+        .join(format!("{}.json", rollback.instance_id));
+    restore_backup_if_exists(rollback.json_bak, json_target).await;
+    restore_backup_if_exists(rollback.config_bak, rollback.instance_dir.join("dlml.json")).await;
+    let _ = crate::core::launcher::update_instance_config_if(
+        rollback.instance_dir,
+        |c| {
+            matches!(
+                c.effective_status(),
+                crate::core::launcher::InstanceStatus::Updating
+                    | crate::core::launcher::InstanceStatus::CancellingUpdate
+            )
+        },
+        |c| c.set_status(crate::core::launcher::InstanceStatus::Ready),
+    )
+    .await;
+}
+
+async fn remove_failed_fresh_loader_dir(instance_dir: &Path) {
+    if !tokio::fs::try_exists(instance_dir).await.unwrap_or(false) {
+        return;
+    }
+    if let Err(err) = tokio::fs::remove_dir_all(instance_dir).await {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(
+                "Failed to remove failed fresh loader directory {:?}: {}",
+                instance_dir,
+                err
+            );
+            crate::core::launcher::mark_instance_install_failed(instance_dir).await;
+        }
+    }
+}
+
 /// Runs a loader installation body and performs backup restoration or dependency cache cleanup on any error.
 pub(crate) async fn execute_loader_install_with_rollback<F, Fut, C>(
     rollback: LoaderRollbackContext<'_>,
@@ -266,8 +367,8 @@ where
     let dep_pre_state = if !rollback.is_existing && rollback.is_dep {
         Some(
             crate::core::cache::capture_dependency_cache_pre_state(
-                rollback.versions_dir,
-                rollback.cache_root,
+                rollback.versions_dir.clone(),
+                rollback.cache_root.clone(),
                 rollback.instance_id,
             )
             .await,
@@ -279,54 +380,9 @@ where
     let res = run_inner().await;
 
     if let Err(ref e) = res {
-        if is_cancelled() {
-            tracing::info!(
-                "{} installation cancelled for '{}'. Rolling back...",
-                rollback.loader_label,
-                rollback.instance_id
-            );
-        } else {
-            tracing::warn!(
-                "{} installation failed for '{}': {:?}. Rolling back...",
-                rollback.loader_label,
-                rollback.instance_id,
-                e
-            );
-        }
+        log_loader_rollback_reason(rollback.loader_label, rollback.instance_id, is_cancelled(), e);
         if rollback.is_existing {
-            if tokio::fs::try_exists(rollback.json_bak).await.unwrap_or(false) {
-                let _ = crate::core::fs_utils::copy_file_atomic(
-                    rollback.json_bak,
-                    rollback
-                        .instance_dir
-                        .join(format!("{}.json", rollback.instance_id)),
-                )
-                .await;
-                let _ = tokio::fs::remove_file(rollback.json_bak).await;
-            }
-            if tokio::fs::try_exists(rollback.config_bak)
-                .await
-                .unwrap_or(false)
-            {
-                let _ = crate::core::fs_utils::copy_file_atomic(
-                    rollback.config_bak,
-                    rollback.instance_dir.join("dlml.json"),
-                )
-                .await;
-                let _ = tokio::fs::remove_file(rollback.config_bak).await;
-            }
-            let _ = crate::core::launcher::update_instance_config_if(
-                rollback.instance_dir,
-                |c| {
-                    matches!(
-                        c.effective_status(),
-                        crate::core::launcher::InstanceStatus::Updating
-                            | crate::core::launcher::InstanceStatus::CancellingUpdate
-                    )
-                },
-                |c| c.set_status(crate::core::launcher::InstanceStatus::Ready),
-            )
-            .await;
+            restore_existing_loader_backups(&rollback).await;
         } else if let Some(pre_state) = dep_pre_state.as_ref() {
             crate::core::cache::cleanup_failed_dependency_cache(
                 pre_state,
@@ -334,20 +390,8 @@ where
                 rollback.instance_id,
             )
             .await;
-        } else if tokio::fs::try_exists(rollback.instance_dir)
-            .await
-            .unwrap_or(false)
-        {
-            if let Err(err) = tokio::fs::remove_dir_all(rollback.instance_dir).await {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!(
-                        "Failed to remove failed fresh loader directory {:?}: {}",
-                        rollback.instance_dir,
-                        err
-                    );
-                    crate::core::launcher::mark_instance_install_failed(rollback.instance_dir).await;
-                }
-            }
+        } else {
+            remove_failed_fresh_loader_dir(rollback.instance_dir).await;
         }
     } else if rollback.is_existing {
         let _ = tokio::fs::remove_file(rollback.json_bak).await;
@@ -682,12 +726,281 @@ pub struct UninstallInstanceLoaderTask {
     pub options: UninstallInstanceLoaderOptions,
 }
 
+#[derive(Default)]
+struct UninstallModsState {
+    backup_dir: Option<PathBuf>,
+    moved_to_trash: bool,
+    disabled_renames: Vec<(PathBuf, PathBuf)>,
+    original_assets_content: Option<String>,
+    previously_enabled_asset_keys: Vec<String>,
+}
+
+async fn ensure_uninstall_vanilla_jar(
+    base_dir: &Path,
+    instance_dir: &Path,
+    instance_id: &str,
+    mc_version: &str,
+    parsed: &serde_json::Value,
+    ctx: &TaskContext,
+) -> Result<(), TaskError> {
+    let dest_jar = instance_dir.join(format!("{}.jar", instance_id));
+    let cached_jar = crate::core::mojang::get_dawnland_cache()
+        .join(mc_version)
+        .join(format!("{}.jar", mc_version));
+    let base_jar = base_dir
+        .join("versions")
+        .join(mc_version)
+        .join(format!("{}.jar", mc_version));
+
+    if cached_jar.exists() {
+        if !dest_jar.exists() || dest_jar != cached_jar {
+            let _ = tokio::fs::copy(&cached_jar, &dest_jar).await;
+        }
+        return Ok(());
+    }
+    if instance_id != mc_version && base_jar.exists() {
+        if !dest_jar.exists() || dest_jar != base_jar {
+            let _ = tokio::fs::copy(&base_jar, &dest_jar).await;
+        }
+        return Ok(());
+    }
+    if dest_jar.exists() {
+        return Ok(());
+    }
+
+    let Some(client_dl) = parsed.get("downloads").and_then(|d| d.get("client")) else {
+        return Ok(());
+    };
+    let Some(url) = client_dl.get("url").and_then(|u| u.as_str()) else {
+        return Ok(());
+    };
+    let sha1 = client_dl.get("sha1").and_then(|s| s.as_str()).map(ToOwned::to_owned);
+    let size = client_dl.get("size").and_then(|s| s.as_u64());
+    let settings = crate::core::settings::get_launcher_settings_sync();
+    let replaced_url = crate::core::settings::replace_download_url(url, &settings.download_source);
+    let dl_task = crate::downloader::DownloadTask::new(
+        replaced_url,
+        dest_jar.to_string_lossy().to_string(),
+        sha1,
+        size,
+    );
+    crate::downloader::run_batch_download_task(vec![dl_task], ctx.clone())
+        .await
+        .map_err(|e| TaskError::ExecutionError(format!("Failed to download vanilla client jar: {}", e)))
+}
+
+async fn rename_dir_with_retries(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut last_err = String::new();
+    for _ in 0..3 {
+        match tokio::fs::rename(src, dst).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = e.to_string();
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+async fn disable_mods_for_uninstall(
+    mods_dir: &Path,
+    assets_path: &Path,
+    state: &mut UninstallModsState,
+) {
+    if let Ok(mut entries) = tokio::fs::read_dir(mods_dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let p = entry.path();
+            let is_jar = p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("jar"));
+            if !is_jar {
+                continue;
+            }
+            let Some(file_name) = p.file_name() else {
+                continue;
+            };
+            let disabled_path = mods_dir.join(format!("{}.disable", file_name.to_string_lossy()));
+            if tokio::fs::rename(&p, &disabled_path).await.is_ok() {
+                state.disabled_renames.push((disabled_path, p));
+            }
+        }
+    }
+
+    let Ok(content) = tokio::fs::read_to_string(assets_path).await else {
+        return;
+    };
+    state.original_assets_content = Some(content.clone());
+    let Ok(mut manifest) = serde_json::from_str::<crate::models::instance::AssetManifest>(&content) else {
+        return;
+    };
+    for (key, record) in manifest.assets.iter_mut() {
+        if record.category == crate::models::instance::AssetCategory::Mod && record.enabled {
+            state.previously_enabled_asset_keys.push(key.clone());
+            record.enabled = false;
+        }
+    }
+    if !state.previously_enabled_asset_keys.is_empty() {
+        if let Ok(serialized) = serde_json::to_string_pretty(&manifest) {
+            let _ = crate::core::fs_utils::write_file_atomic(assets_path, serialized.as_bytes()).await;
+        }
+    }
+}
+
+async fn delete_mods_for_uninstall(
+    mods_dir: &Path,
+    mods_trash: &Path,
+    assets_path: &Path,
+    state: &mut UninstallModsState,
+) -> Result<(), TaskError> {
+    if mods_trash.exists() {
+        let _ = tokio::fs::remove_dir_all(mods_trash).await;
+    }
+    rename_dir_with_retries(mods_dir, mods_trash).await.map_err(|err| {
+        TaskError::ExecutionError(format!(
+            "Failed to move mods folder to trash for deletion (files may be in use): {}",
+            err
+        ))
+    })?;
+    state.moved_to_trash = true;
+
+    let Ok(content) = tokio::fs::read_to_string(assets_path).await else {
+        return Ok(());
+    };
+    state.original_assets_content = Some(content.clone());
+    let Ok(mut manifest) = serde_json::from_str::<crate::models::instance::AssetManifest>(&content) else {
+        return Ok(());
+    };
+    manifest
+        .assets
+        .retain(|_, r| r.category != crate::models::instance::AssetCategory::Mod);
+    if let Ok(serialized) = serde_json::to_string_pretty(&manifest) {
+        let _ = crate::core::fs_utils::write_file_atomic(assets_path, serialized.as_bytes()).await;
+    }
+    Ok(())
+}
+
+async fn apply_mods_handling_for_uninstall(
+    instance_dir: &Path,
+    mod_handling: &str,
+    state: &mut UninstallModsState,
+) -> Result<(), TaskError> {
+    let mods_dir = instance_dir.join("mods");
+    if !mods_dir.exists() {
+        return Ok(());
+    }
+    let mods_trash = instance_dir.join(".mods_trash_tmp");
+    let assets_path = instance_dir.join("assets.json");
+    match mod_handling {
+        "disable" => {
+            disable_mods_for_uninstall(&mods_dir, &assets_path, state).await;
+            Ok(())
+        }
+        "backup" => {
+            let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+            let b_dir = instance_dir.join(format!("mods_backup_{}", timestamp));
+            rename_dir_with_retries(&mods_dir, &b_dir).await.map_err(|_| {
+                TaskError::ExecutionError(
+                    "Failed to backup mods directory (files may be in use)".to_string(),
+                )
+            })?;
+            state.backup_dir = Some(b_dir);
+            Ok(())
+        }
+        "delete" => delete_mods_for_uninstall(&mods_dir, &mods_trash, &assets_path, state).await,
+        _ => Ok(()),
+    }
+}
+
+async fn rollback_uninstall_mods(instance_dir: &Path, state: &UninstallModsState) {
+    let mods_dir = instance_dir.join("mods");
+    let mods_trash = instance_dir.join(".mods_trash_tmp");
+    let assets_path = instance_dir.join("assets.json");
+    if state.moved_to_trash && mods_trash.exists() {
+        let _ = tokio::fs::rename(&mods_trash, &mods_dir).await;
+    }
+    if let Some(ref b_dir) = state.backup_dir {
+        if b_dir.exists() && !mods_dir.exists() {
+            let _ = tokio::fs::rename(b_dir, &mods_dir).await;
+        }
+    }
+    for (disabled_path, orig_path) in &state.disabled_renames {
+        if disabled_path.exists() && !orig_path.exists() {
+            let _ = tokio::fs::rename(disabled_path, orig_path).await;
+        }
+    }
+    if let Some(ref orig_content) = state.original_assets_content {
+        let _ = crate::core::fs_utils::write_file_atomic(&assets_path, orig_content.as_bytes()).await;
+    } else if !state.previously_enabled_asset_keys.is_empty() && assets_path.exists() {
+        if let Ok(content) = tokio::fs::read_to_string(&assets_path).await {
+            if let Ok(mut manifest) = serde_json::from_str::<crate::models::instance::AssetManifest>(&content) {
+                for key in &state.previously_enabled_asset_keys {
+                    if let Some(record) = manifest.assets.get_mut(key) {
+                        record.enabled = true;
+                    }
+                }
+                if let Ok(serialized) = serde_json::to_string_pretty(&manifest) {
+                    let _ = crate::core::fs_utils::write_file_atomic(&assets_path, serialized.as_bytes()).await;
+                }
+            }
+        }
+    }
+}
+
+async fn rollback_uninstall_profile(
+    instance_dir: &Path,
+    json_path: &Path,
+    json_bak: &Path,
+    config_path: &Path,
+    config_bak: &Path,
+) {
+    restore_backup_if_exists(json_bak, json_path.to_path_buf()).await;
+    restore_backup_if_exists(config_bak, config_path.to_path_buf()).await;
+    let _ = crate::core::launcher::update_instance_config_if(
+        instance_dir,
+        |c| {
+            matches!(
+                c.effective_status(),
+                crate::core::launcher::InstanceStatus::Updating
+                    | crate::core::launcher::InstanceStatus::CancellingUpdate
+            )
+        },
+        |c| c.set_status(crate::core::launcher::InstanceStatus::Ready),
+    )
+    .await;
+}
+
+async fn restore_vanilla_profile_json(
+    instance_id: &str,
+    mc_version: &str,
+    json_path: &Path,
+    ctx: &TaskContext,
+) -> Result<serde_json::Value, TaskError> {
+    let pure_vanilla_content = acquire_pure_vanilla_json(mc_version, instance_id)
+        .await
+        .map_err(TaskError::ExecutionError)?;
+    if ctx.is_cancelled() {
+        return Err(TaskError::ExecutionError("Uninstallation cancelled by user".to_string()));
+    }
+    let mut parsed: serde_json::Value = serde_json::from_str(&pure_vanilla_content)
+        .map_err(|e| TaskError::ExecutionError(format!("Failed to parse pure vanilla JSON: {}", e)))?;
+    if let Some(obj) = parsed.as_object_mut() {
+        obj.insert("id".to_string(), serde_json::json!(instance_id));
+        obj.remove("inheritsFrom");
+    }
+    let serialized = serde_json::to_string_pretty(&parsed)
+        .map_err(|e| TaskError::ExecutionError(format!("Failed to serialize restored vanilla JSON: {}", e)))?;
+    crate::core::fs_utils::write_file_atomic(json_path, serialized.as_bytes())
+        .await
+        .map_err(|e| TaskError::ExecutionError(format!("Failed to write restored vanilla JSON: {}", e)))?;
+    Ok(parsed)
+}
+
 #[async_trait::async_trait]
 impl ExecutableTask for UninstallInstanceLoaderTask {
     async fn execute(&self, ctx: TaskContext) -> Result<(), TaskError> {
         let instance_id = &self.options.instance_id;
-        let mod_handling = &self.options.mod_handling_mode;
-
         ctx.update_progress(0, 100, "Starting uninstallation...").await;
 
         let base_dir = crate::core::mojang::get_minecraft_base();
@@ -695,7 +1008,6 @@ impl ExecutableTask for UninstallInstanceLoaderTask {
         if !instance_dir.exists() {
             return Err(TaskError::ExecutionError(format!("Instance '{}' does not exist", instance_id)));
         }
-
         if let Some(running_state) = ctx.app_handle.try_state::<crate::core::launcher::RunningInstances>() {
             if running_state.is_instance_running(instance_id).await {
                 return Err(TaskError::ExecutionError("GAME_IS_RUNNING".to_string()));
@@ -704,13 +1016,10 @@ impl ExecutableTask for UninstallInstanceLoaderTask {
 
         let json_path = instance_dir.join(format!("{}.json", instance_id));
         let config_path = instance_dir.join("dlml.json");
-
-        // Determine Minecraft version
         let mc_version = resolve_instance_mc_version(instance_id, &instance_dir, self.options.mc_version.clone())
             .await
             .map_err(|e| TaskError::ExecutionError(e.message))?;
 
-        // 1. Create backups
         let json_bak = instance_dir.join(format!("{}.json.bak", instance_id));
         let config_bak = instance_dir.join("dlml.json.bak");
         if json_path.exists() {
@@ -720,319 +1029,76 @@ impl ExecutableTask for UninstallInstanceLoaderTask {
             let _ = crate::core::fs_utils::copy_file_atomic(&config_path, &config_bak).await;
         }
 
-        let rollback = || async {
-            if json_bak.exists() {
-                let _ = crate::core::fs_utils::copy_file_atomic(&json_bak, &json_path).await;
-                let _ = tokio::fs::remove_file(&json_bak).await;
-            }
-            if config_bak.exists() {
-                let _ = crate::core::fs_utils::copy_file_atomic(&config_bak, &config_path).await;
-                let _ = tokio::fs::remove_file(&config_bak).await;
-            }
-            let _ = crate::core::launcher::update_instance_config_if(
-                &instance_dir,
-                |c| {
-                    matches!(
-                        c.effective_status(),
-                        crate::core::launcher::InstanceStatus::Updating
-                            | crate::core::launcher::InstanceStatus::CancellingUpdate
-                    )
-                },
-                |c| {
-                    c.set_status(crate::core::launcher::InstanceStatus::Ready);
-                },
-            )
-            .await;
-        };
-
-        // Mark instance as Updating
         if let Err(e) = crate::core::launcher::InstanceConfig::ensure_updating(&instance_dir).await {
             let _ = tokio::fs::remove_file(&json_bak).await;
             let _ = tokio::fs::remove_file(&config_bak).await;
             return Err(TaskError::ExecutionError(e));
         }
 
-        // 2. Reconstruct vanilla version profile JSON
         ctx.update_progress(20, 100, "Restoring vanilla profile...").await;
-
-        let pure_vanilla_content = match acquire_pure_vanilla_json(&mc_version, instance_id).await {
-            Ok(c) => c,
-            Err(e) => {
-                rollback().await;
-                return Err(TaskError::ExecutionError(e));
-            }
-        };
-
-        if ctx.is_cancelled() {
-            rollback().await;
-            return Err(TaskError::ExecutionError("Uninstallation cancelled by user".to_string()));
-        }
-
-        let mut parsed: serde_json::Value = match serde_json::from_str(&pure_vanilla_content) {
+        let parsed = match restore_vanilla_profile_json(instance_id, &mc_version, &json_path, &ctx).await {
             Ok(v) => v,
             Err(e) => {
-                rollback().await;
-                return Err(TaskError::ExecutionError(format!("Failed to parse pure vanilla JSON: {}", e)));
+                rollback_uninstall_profile(&instance_dir, &json_path, &json_bak, &config_path, &config_bak).await;
+                return Err(e);
             }
         };
 
-        if let Some(obj) = parsed.as_object_mut() {
-            obj.insert("id".to_string(), serde_json::json!(instance_id));
-            obj.remove("inheritsFrom");
-        }
-
-        let serialized = match serde_json::to_string_pretty(&parsed) {
-            Ok(s) => s,
-            Err(e) => {
-                rollback().await;
-                return Err(TaskError::ExecutionError(format!("Failed to serialize restored vanilla JSON: {}", e)));
-            }
-        };
-
-        if let Err(e) = crate::core::fs_utils::write_file_atomic(&json_path, serialized.as_bytes()).await {
-            rollback().await;
-            return Err(TaskError::ExecutionError(format!("Failed to write restored vanilla JSON: {}", e)));
-        }
-
-        // 3. Restore / ensure vanilla client jar
         ctx.update_progress(50, 100, "Ensuring vanilla client jar...").await;
-        let dest_jar = instance_dir.join(format!("{}.jar", instance_id));
-        let dawnland_cache = crate::core::mojang::get_dawnland_cache();
-        let cached_jar = dawnland_cache.join(&mc_version).join(format!("{}.jar", mc_version));
-        let base_jar = base_dir.join("versions").join(&mc_version).join(format!("{}.jar", mc_version));
-
-        let mut jar_restored = false;
-        if cached_jar.exists() {
-            if !dest_jar.exists() || dest_jar != cached_jar {
-                let _ = tokio::fs::copy(&cached_jar, &dest_jar).await;
-            }
-            jar_restored = true;
-        } else if instance_id != &mc_version && base_jar.exists() {
-            if !dest_jar.exists() || dest_jar != base_jar {
-                let _ = tokio::fs::copy(&base_jar, &dest_jar).await;
-            }
-            jar_restored = true;
+        if let Err(e) = ensure_uninstall_vanilla_jar(base_dir, &instance_dir, instance_id, &mc_version, &parsed, &ctx).await {
+            rollback_uninstall_profile(&instance_dir, &json_path, &json_bak, &config_path, &config_bak).await;
+            return Err(e);
         }
-
-        if !jar_restored && !dest_jar.exists() {
-            if let Some(client_dl) = parsed.get("downloads").and_then(|d| d.get("client")) {
-                if let Some(url) = client_dl.get("url").and_then(|u| u.as_str()) {
-                    let sha1 = client_dl.get("sha1").and_then(|s| s.as_str()).map(|s| s.to_string());
-                    let size = client_dl.get("size").and_then(|s| s.as_u64());
-                    let settings = crate::core::settings::get_launcher_settings_sync();
-                    let replaced_url = crate::core::settings::replace_download_url(url, &settings.download_source);
-                    let dl_task = crate::downloader::DownloadTask::new(
-                        replaced_url,
-                        dest_jar.to_string_lossy().to_string(),
-                        sha1,
-                        size,
-                    );
-                    if let Err(e) = crate::downloader::run_batch_download_task(vec![dl_task], ctx.clone()).await {
-                        rollback().await;
-                        return Err(TaskError::ExecutionError(format!("Failed to download vanilla client jar: {}", e)));
-                    }
-                }
-            }
-        }
-
         if ctx.is_cancelled() {
-            rollback().await;
+            rollback_uninstall_profile(&instance_dir, &json_path, &json_bak, &config_path, &config_bak).await;
             return Err(TaskError::ExecutionError("Uninstallation cancelled by user".to_string()));
         }
 
-        // 4. Remove loader temporary artifacts
-        let artifacts = [
+        for dir in [
             instance_dir.join(".fabric"),
             instance_dir.join(".fabric-installer"),
             instance_dir.join(".forge"),
             instance_dir.join(".neoforge"),
-        ];
-        for dir in &artifacts {
+        ] {
             if dir.exists() {
                 let _ = tokio::fs::remove_dir_all(dir).await;
             }
         }
 
-        // 5. Handle mods directory after vanilla profile and jar have been safely acquired
         ctx.update_progress(75, 100, "Handling mods folder...").await;
-        let mods_dir = instance_dir.join("mods");
-        let mods_trash = instance_dir.join(".mods_trash_tmp");
-        let assets_path = instance_dir.join("assets.json");
-        let mut backup_dir_opt: Option<std::path::PathBuf> = None;
-        let mut moved_to_trash = false;
-        let mut disabled_renames: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
-        let mut original_assets_content: Option<String> = None;
-        let mut previously_enabled_asset_keys: Vec<String> = Vec::new();
-
-        if mods_dir.exists() {
-            match mod_handling.as_str() {
-                "disable" => {
-                    if let Ok(mut entries) = tokio::fs::read_dir(&mods_dir).await {
-                        while let Ok(Some(entry)) = entries.next_entry().await {
-                            let p = entry.path();
-                            if p.is_file() {
-                                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                                    if ext.eq_ignore_ascii_case("jar") {
-                                        let file_name = p.file_name().unwrap().to_string_lossy();
-                                        let disabled_name = format!("{}.disable", file_name);
-                                        let disabled_path = mods_dir.join(disabled_name);
-                                        if tokio::fs::rename(&p, &disabled_path).await.is_ok() {
-                                            disabled_renames.push((disabled_path, p));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if assets_path.exists() {
-                        if let Ok(content) = tokio::fs::read_to_string(&assets_path).await {
-                            original_assets_content = Some(content.clone());
-                            if let Ok(mut manifest) = serde_json::from_str::<crate::models::instance::AssetManifest>(&content) {
-                                for (key, record) in manifest.assets.iter_mut() {
-                                    if record.category == crate::models::instance::AssetCategory::Mod
-                                        && record.enabled
-                                    {
-                                        previously_enabled_asset_keys.push(key.clone());
-                                        record.enabled = false;
-                                    }
-                                }
-                                if !previously_enabled_asset_keys.is_empty() {
-                                    if let Ok(serialized) = serde_json::to_string_pretty(&manifest) {
-                                        let _ = crate::core::fs_utils::write_file_atomic(&assets_path, serialized.as_bytes()).await;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                "backup" => {
-                    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-                    let b_dir = instance_dir.join(format!("mods_backup_{}", timestamp));
-                    let mut renamed = false;
-                    for _ in 0..3 {
-                        if tokio::fs::rename(&mods_dir, &b_dir).await.is_ok() {
-                            renamed = true;
-                            break;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    }
-                    if renamed {
-                        backup_dir_opt = Some(b_dir);
-                    } else {
-                        rollback().await;
-                        return Err(TaskError::ExecutionError(
-                            "Failed to backup mods directory (files may be in use)".to_string(),
-                        ));
-                    }
-                }
-                "delete" => {
-                    // Move to temporary trash directory during uninstallation to allow rollback
-                    if mods_trash.exists() {
-                        let _ = tokio::fs::remove_dir_all(&mods_trash).await;
-                    }
-                    let mut renamed = false;
-                    let mut rename_err = String::new();
-                    for _ in 0..3 {
-                        match tokio::fs::rename(&mods_dir, &mods_trash).await {
-                            Ok(_) => {
-                                renamed = true;
-                                break;
-                            }
-                            Err(e) => {
-                                rename_err = e.to_string();
-                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                            }
-                        }
-                    }
-                    if renamed {
-                        moved_to_trash = true;
-                    } else {
-                        rollback().await;
-                        return Err(TaskError::ExecutionError(format!(
-                            "Failed to move mods folder to trash for deletion (files may be in use): {}",
-                            rename_err
-                        )));
-                    }
-                    if assets_path.exists() {
-                        if let Ok(content) = tokio::fs::read_to_string(&assets_path).await {
-                            original_assets_content = Some(content.clone());
-                            if let Ok(mut manifest) = serde_json::from_str::<crate::models::instance::AssetManifest>(&content) {
-                                manifest.assets.retain(|_, r| r.category != crate::models::instance::AssetCategory::Mod);
-                                if let Ok(serialized) = serde_json::to_string_pretty(&manifest) {
-                                    let _ = crate::core::fs_utils::write_file_atomic(&assets_path, serialized.as_bytes()).await;
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    // "keep": do nothing to files
-                }
-            }
+        let mut mods_state = UninstallModsState::default();
+        if let Err(e) = apply_mods_handling_for_uninstall(&instance_dir, &self.options.mod_handling_mode, &mut mods_state).await {
+            rollback_uninstall_profile(&instance_dir, &json_path, &json_bak, &config_path, &config_bak).await;
+            return Err(e);
         }
-
-        let rollback_mods = || async {
-            if moved_to_trash && mods_trash.exists() {
-                let _ = tokio::fs::rename(&mods_trash, &mods_dir).await;
-            }
-            if let Some(ref b_dir) = backup_dir_opt {
-                if b_dir.exists() && !mods_dir.exists() {
-                    let _ = tokio::fs::rename(b_dir, &mods_dir).await;
-                }
-            }
-            for (disabled_path, orig_path) in &disabled_renames {
-                if disabled_path.exists() && !orig_path.exists() {
-                    let _ = tokio::fs::rename(disabled_path, orig_path).await;
-                }
-            }
-            if let Some(ref orig_content) = original_assets_content {
-                let _ = crate::core::fs_utils::write_file_atomic(&assets_path, orig_content.as_bytes()).await;
-            } else if !previously_enabled_asset_keys.is_empty() && assets_path.exists() {
-                if let Ok(content) = tokio::fs::read_to_string(&assets_path).await {
-                    if let Ok(mut manifest) = serde_json::from_str::<crate::models::instance::AssetManifest>(&content) {
-                        for key in &previously_enabled_asset_keys {
-                            if let Some(record) = manifest.assets.get_mut(key) {
-                                record.enabled = true;
-                            }
-                        }
-                        if let Ok(serialized) = serde_json::to_string_pretty(&manifest) {
-                            let _ = crate::core::fs_utils::write_file_atomic(&assets_path, serialized.as_bytes()).await;
-                        }
-                    }
-                }
-            }
-        };
-
         if ctx.is_cancelled() {
-            rollback_mods().await;
-            rollback().await;
+            rollback_uninstall_mods(&instance_dir, &mods_state).await;
+            rollback_uninstall_profile(&instance_dir, &json_path, &json_bak, &config_path, &config_bak).await;
             return Err(TaskError::ExecutionError("Uninstallation cancelled by user".to_string()));
         }
 
-        // 6. Update dlml.json
         ctx.update_progress(90, 100, "Updating instance configuration...").await;
         let update_res = crate::core::launcher::update_instance_config(&instance_dir, |c| {
             c.loader_type = Some(crate::models::instance::LoaderType::Vanilla);
             c.loader_version = None;
             c.mc_version = Some(mc_version.clone());
             c.set_status(crate::core::launcher::InstanceStatus::Ready);
-        }).await;
-
+        })
+        .await;
         if let Err(e) = update_res {
-            rollback_mods().await;
-            rollback().await;
+            rollback_uninstall_mods(&instance_dir, &mods_state).await;
+            rollback_uninstall_profile(&instance_dir, &json_path, &json_bak, &config_path, &config_bak).await;
             return Err(TaskError::ExecutionError(e));
         }
 
-        // Clean up backup and temporary trash files on success
         let _ = tokio::fs::remove_file(&json_bak).await;
         let _ = tokio::fs::remove_file(&config_bak).await;
-        if moved_to_trash && mods_trash.exists() {
+        let mods_trash = instance_dir.join(".mods_trash_tmp");
+        if mods_state.moved_to_trash && mods_trash.exists() {
             let _ = tokio::fs::remove_dir_all(&mods_trash).await;
         }
 
         crate::core::cache::trigger_auto_gc(ctx.app_handle.clone());
-
         ctx.update_progress(100, 100, "Uninstallation complete").await;
         tracing::info!("Successfully uninstalled mod loader from instance '{}'", instance_id);
         Ok(())

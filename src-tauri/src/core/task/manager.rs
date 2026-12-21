@@ -418,20 +418,27 @@ impl TaskManager {
         self.db.get_task(id).await
     }
 
-    pub async fn clear_history(&self) -> Result<(), TaskError> {
+    async fn collect_clear_history_candidate_ids(&self) -> Vec<String> {
+        let Ok(all_tasks) = self.db.load_all_tasks().await else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
         let mut candidate_ids = Vec::new();
-        if let Ok(all_tasks) = self.db.load_all_tasks().await {
-            let mut seen = HashSet::new();
-            for task in all_tasks {
-                if is_cleanup_candidate_fresh_install_task(&task) {
-                    if let Some(instance_id) = task.task_type.instance_id() {
-                        if seen.insert(instance_id.to_lowercase()) {
-                            candidate_ids.push(instance_id);
-                        }
-                    }
+        for task in all_tasks {
+            if !is_cleanup_candidate_fresh_install_task(&task) {
+                continue;
+            }
+            if let Some(instance_id) = task.task_type.instance_id() {
+                if seen.insert(instance_id.to_lowercase()) {
+                    candidate_ids.push(instance_id);
                 }
             }
         }
+        candidate_ids
+    }
+
+    pub async fn clear_history(&self) -> Result<(), TaskError> {
+        let candidate_ids = self.collect_clear_history_candidate_ids().await;
         self.db.clear_history().await?;
         for instance_id in candidate_ids {
             self.cleanup_orphaned_install_failed_dir(&instance_id).await;
@@ -497,40 +504,38 @@ impl TaskManager {
         let _ = self.app_handle.emit("task-progress-update", state);
     }
 
+    async fn has_active_db_task_for_instance(
+        &self,
+        instance_id: &str,
+        exclude_task_id: Option<&str>,
+    ) -> bool {
+        let Ok(all_tasks) = self.db.load_all_tasks().await else {
+            return false;
+        };
+        all_tasks.into_iter().any(|task| {
+            if exclude_task_id.is_some_and(|exclude| task.id == exclude) {
+                return false;
+            }
+            task.status.is_active()
+                && task
+                    .task_type
+                    .instance_id()
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(instance_id))
+        })
+    }
+
     pub async fn wait_for_instance(
         &self,
         instance_id: &str,
         exclude_task_id: Option<&str>,
         cancel_token: &CancellationToken,
     ) {
-        loop {
-            if cancel_token.is_cancelled() {
-                break;
-            }
-            let is_running = {
-                let mut running = false;
-                if let Ok(all_tasks) = self.db.load_all_tasks().await {
-                    for task in all_tasks {
-                        if let Some(exclude) = exclude_task_id {
-                            if task.id == exclude {
-                                continue;
-                            }
-                        }
-                        if task.status.is_active()
-                            && task
-                                .task_type
-                                .instance_id()
-                                .as_deref()
-                                .is_some_and(|id| id.eq_ignore_ascii_case(instance_id))
-                        {
-                            running = true;
-                            break;
-                        }
-                    }
-                }
-                running
-            };
-            if !is_running {
+        while !cancel_token.is_cancelled() {
+            if !self
+                .has_active_db_task_for_instance(instance_id, exclude_task_id)
+                .await
+            {
                 break;
             }
             tokio::select! {
@@ -581,6 +586,301 @@ impl TaskManager {
         self.spawn_task_with_id(id, task_type, executable).await
     }
 
+    async fn await_previous_worker_if_active(&self, id: &str) -> Result<(), TaskError> {
+        let Some(handle) = self.active_tasks.read().await.get(id).cloned() else {
+            return Ok(());
+        };
+        tracing::info!(
+            "Awaiting completion of previous worker for task {} before spawning replacement",
+            id
+        );
+        handle.cancel_token.cancel();
+        let mut rx = handle.done_rx.clone();
+        let wait_res = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        if wait_res.is_err() {
+            tracing::warn!(
+                "Timed out waiting for previous worker for task {} to stop after cancellation",
+                id
+            );
+            return Err(TaskError::ExecutionError(format!(
+                "Timed out waiting for previous task worker {} to stop. Please try again.",
+                id
+            )));
+        }
+        Ok(())
+    }
+
+    async fn finalize_cancelled_ok_instance_dir(
+        &self,
+        id_clone: &str,
+        task_token: &Arc<CancellationToken>,
+        task_type: &TaskType,
+    ) {
+        if task_type.is_dependency() || !(task_type.is_core_installation() || task_type.is_update()) {
+            return;
+        }
+        let Some(instance_id) = task_type.instance_id() else {
+            return;
+        };
+        if !crate::core::fs_utils::is_safe_single_name(&instance_id) {
+            return;
+        }
+        let versions_dir = crate::core::mojang::get_minecraft_base().join("versions");
+        let startup_guard = self.try_start_instance_install(&instance_id);
+        let outcome = {
+            let instance_lock = self.get_instance_lock(&instance_id).await;
+            let _instance_guard = instance_lock.lock().await;
+            let active = self.active_tasks.read().await;
+            let is_still_current = active
+                .get(id_clone)
+                .is_some_and(|h| Arc::ptr_eq(&h.cancel_token, task_token));
+            let has_other_active_worker =
+                has_other_active_worker_for_instance(&active, id_clone, &instance_id);
+            if startup_guard.is_some() && is_still_current && !has_other_active_worker {
+                apply_cancelled_ok_to_instance_dir(&versions_dir, &instance_id, task_type).await
+            } else {
+                CancelledOkCleanupOutcome::Unchanged
+            }
+        };
+        drop(startup_guard);
+
+        match outcome {
+            CancelledOkCleanupOutcome::RemovedDir => {
+                let _ = self.app_handle.emit("instances-changed", ());
+                crate::core::cache::trigger_auto_gc(self.app_handle.clone());
+            }
+            CancelledOkCleanupOutcome::StatusUpdated => {
+                let _ = self.app_handle.emit("instances-changed", ());
+            }
+            CancelledOkCleanupOutcome::Unchanged => {}
+        }
+    }
+
+    async fn handle_worker_ok(
+        &self,
+        id_clone: &str,
+        state_arc: &Arc<RwLock<TaskState>>,
+        task_token: &Arc<CancellationToken>,
+    ) {
+        let mut completed_while_cancelling = false;
+        {
+            let mut state = state_arc.write().await;
+            if state.status == TaskStatus::Cancelled {
+                tracing::info!(
+                    "Task {} finished after force-cancellation; preserving Cancelled state",
+                    id_clone
+                );
+            } else if state.status == TaskStatus::Cancelling || task_token.is_cancelled() {
+                tracing::info!(
+                    "Task {} completed while cancellation was requested; finalizing Cancelled state",
+                    id_clone
+                );
+                if state.status != TaskStatus::Cancelling {
+                    let _ = state.transition_to(TaskStatus::Cancelling);
+                    state.error = Some("Task cancelled".to_string());
+                    self.emit_state(&state).await;
+                }
+                completed_while_cancelling = true;
+            } else {
+                tracing::info!("Task {} finished successfully (task_type={:?})", id_clone, state.task_type);
+                let _ = state.transition_to(TaskStatus::Completed);
+                state.progress.current = state.progress.total;
+                state.progress.detail = "Completed".to_string();
+                self.emit_state(&state).await;
+            }
+        }
+        if !completed_while_cancelling {
+            return;
+        }
+        let task_type = state_arc.read().await.task_type.clone();
+        self.finalize_cancelled_ok_instance_dir(id_clone, task_token, &task_type)
+            .await;
+        let mut state = state_arc.write().await;
+        if state.status != TaskStatus::Cancelled {
+            let _ = state.transition_to(TaskStatus::Cancelled);
+            state.status = TaskStatus::Cancelled;
+            self.emit_state(&state).await;
+        }
+    }
+
+    async fn cleanup_cancelled_instance_dir(
+        &self,
+        id_clone: &str,
+        state_arc: &Arc<RwLock<TaskState>>,
+        task_token: &Arc<CancellationToken>,
+        task_type: &TaskType,
+    ) {
+        let Some(instance_id) = task_type.instance_id() else {
+            return;
+        };
+        if !crate::core::fs_utils::is_safe_single_name(&instance_id) {
+            return;
+        }
+        let instance_dir = if task_type.is_dependency() {
+            crate::core::mojang::get_dawnland_cache().join(&instance_id)
+        } else {
+            crate::core::mojang::get_minecraft_base()
+                .join("versions")
+                .join(&instance_id)
+        };
+        let config_path = instance_dir.join("dlml.json");
+
+        let _startup_guard = self.try_start_instance_install(&instance_id);
+        let instance_lock = self.get_instance_lock(&instance_id).await;
+        let _instance_guard = instance_lock.lock().await;
+        let active = self.active_tasks.read().await;
+        let is_still_current = active
+            .get(id_clone)
+            .is_some_and(|h| Arc::ptr_eq(&h.cancel_token, task_token));
+        let has_other_active = has_other_active_worker_for_instance(&active, id_clone, &instance_id);
+        drop(active);
+
+        if _startup_guard.is_none() || !is_still_current || has_other_active {
+            tracing::warn!(
+                "Skipping cancelled instance cleanup for {} (task {}): startup_guard={}, is_still_current={}, has_other_active={}",
+                instance_id,
+                id_clone,
+                _startup_guard.is_some(),
+                is_still_current,
+                has_other_active
+            );
+            return;
+        }
+
+        if task_type.is_update() {
+            tracing::warn!(
+                "Instance {} is an existing instance being updated. Resetting status to Ready after cancellation.",
+                instance_id
+            );
+            let reset_ok = tokio::fs::try_exists(&config_path).await.unwrap_or(false)
+                && crate::core::launcher::update_instance_config_if(
+                    &instance_dir,
+                    |config| {
+                        matches!(
+                            config.effective_status(),
+                            crate::core::launcher::InstanceStatus::Updating
+                                | crate::core::launcher::InstanceStatus::CancellingUpdate
+                        )
+                    },
+                    |config| config.set_status(crate::core::launcher::InstanceStatus::Ready),
+                )
+                .await
+                .is_ok();
+            if reset_ok {
+                let _ = self.app_handle.emit("instances-changed", ());
+            }
+            return;
+        }
+
+        if !task_type.is_core_installation() {
+            return;
+        }
+        tracing::info!("Cleaning up cancelled fresh installation instance: {}", instance_id);
+        match tokio::fs::remove_dir_all(&instance_dir).await {
+            Ok(()) => {
+                let _ = self.app_handle.emit("instances-changed", ());
+                crate::core::cache::trigger_auto_gc(self.app_handle.clone());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::error!(
+                    "Failed to remove cancelled instance directory {:?}: {}",
+                    instance_dir,
+                    err
+                );
+                let mut state = state_arc.write().await;
+                state.error = Some(format!(
+                    "Task cancelled (failed to clean up instance directory: {})",
+                    err
+                ));
+                self.emit_state(&state).await;
+                drop(state);
+                if tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
+                    crate::core::launcher::mark_instance_install_failed(&instance_dir).await;
+                    let _ = self.app_handle.emit("instances-changed", ());
+                }
+            }
+        }
+    }
+
+    async fn handle_worker_cancelled(
+        &self,
+        id_clone: &str,
+        state_arc: &Arc<RwLock<TaskState>>,
+        task_token: &Arc<CancellationToken>,
+    ) {
+        {
+            let mut state = state_arc.write().await;
+            if state.status != TaskStatus::Cancelled && state.status != TaskStatus::Cancelling {
+                let _ = state.transition_to(TaskStatus::Cancelling);
+                state.error = Some("Task cancelled".to_string());
+                self.emit_state(&state).await;
+            }
+        }
+        let task_type = state_arc.read().await.task_type.clone();
+        self.cleanup_cancelled_instance_dir(id_clone, state_arc, task_token, &task_type)
+            .await;
+        let mut state = state_arc.write().await;
+        if state.status != TaskStatus::Cancelled {
+            let _ = state.transition_to(TaskStatus::Cancelled);
+            state.status = TaskStatus::Cancelled;
+            self.emit_state(&state).await;
+        }
+    }
+
+    async fn handle_worker_failure(
+        &self,
+        id_clone: &str,
+        state_arc: &Arc<RwLock<TaskState>>,
+        err: TaskError,
+        spawn_guard: &mut TaskSpawnGuard,
+    ) {
+        let error_msg = err.to_string();
+        let task_type = {
+            let mut state = state_arc.write().await;
+            let _ = state.transition_to(TaskStatus::Failed);
+            state.error = Some(error_msg.clone());
+            self.emit_state(&state).await;
+            state.task_type.clone()
+        };
+        let redacted_err = crate::logger::redact::truncate_for_log(
+            &crate::logger::redact::redact_sensitive(&error_msg),
+            512,
+        );
+        tracing::error!("Task {} failed ({}): {}", id_clone, task_type.name(), redacted_err);
+
+        if !(task_type.is_core_installation() || task_type.is_update()) {
+            return;
+        }
+        let Some(instance_id) = task_type.instance_id() else {
+            return;
+        };
+        if !crate::core::fs_utils::is_safe_single_name(&instance_id) {
+            return;
+        }
+        let has_other_active_worker = has_other_active_worker_for_instance(
+            &*self.active_tasks.read().await,
+            id_clone,
+            &instance_id,
+        );
+        if has_other_active_worker {
+            return;
+        }
+        spawn_guard.mark_done();
+        let versions_dir = crate::core::mojang::get_minecraft_base().join("versions");
+        let cache_dir = crate::core::mojang::get_dawnland_cache();
+        if apply_task_failure_to_instance_dir(&versions_dir, &cache_dir, &instance_id, &task_type).await {
+            let _ = self.app_handle.emit("instances-changed", ());
+        }
+    }
+
     pub async fn spawn_task_with_id<T: ExecutableTask + 'static>(
         &self,
         id: String,
@@ -591,55 +891,21 @@ impl TaskManager {
         let task_lock = self.get_task_lock(&id).await;
         let _task_guard = task_lock.lock().await;
 
-        // If a previous worker for this task ID is still active, signal cancellation
-        // and await its full completion before spawning the replacement worker.
-        let existing_handle = self.active_tasks.read().await.get(&id).cloned();
-        if let Some(handle) = existing_handle {
-            tracing::info!(
-                "Awaiting completion of previous worker for task {} before spawning replacement",
-                id
-            );
-            handle.cancel_token.cancel();
-            let mut rx = handle.done_rx.clone();
-            let timeout_duration = std::time::Duration::from_secs(15);
-            let wait_res = tokio::time::timeout(timeout_duration, async {
-                while !*rx.borrow() {
-                    if rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-            })
-            .await;
-
-            if wait_res.is_err() {
-                tracing::warn!(
-                    "Timed out waiting for previous worker for task {} to stop after cancellation",
-                    id
-                );
-                return Err(TaskError::ExecutionError(format!(
-                    "Timed out waiting for previous task worker {} to stop. Please try again.",
-                    id
-                )));
-            }
-        }
+        self.await_previous_worker_if_active(&id).await?;
 
         let instance_id = task_type.instance_id();
-
-        // Ensure any in-progress cleanup for the target instance is completed before spawning
         if let Some(ref inst_id) = instance_id {
             let instance_lock = self.get_instance_lock(inst_id).await;
             let _guard = instance_lock.lock().await;
         }
 
         let state = if let Ok(Some(existing_state)) = self.db.get_task(&id).await {
-            // Reusing an existing task, preserve its ID and context_data
             let mut state = TaskState::new(id.clone(), task_type);
             state.context_data = existing_state.context_data;
             state
         } else {
             TaskState::new(id.clone(), task_type)
         };
-
         self.emit_state(&state).await;
 
         let task_type_for_handle = state.task_type.clone();
@@ -647,22 +913,19 @@ impl TaskManager {
         let cancel_token = CancellationToken::new();
         let task_token = Arc::new(cancel_token.clone());
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
-        let worker_handle = Arc::new(TaskWorkerHandle {
-            cancel_token: task_token.clone(),
-            done_rx,
-            instance_id,
-            task_type: task_type_for_handle,
-            state: state_arc.clone(),
-        });
-
-        self.active_tasks
-            .write()
-            .await
-            .insert(id.clone(), worker_handle);
+        self.active_tasks.write().await.insert(
+            id.clone(),
+            Arc::new(TaskWorkerHandle {
+                cancel_token: task_token.clone(),
+                done_rx,
+                instance_id,
+                task_type: task_type_for_handle,
+                state: state_arc.clone(),
+            }),
+        );
 
         let manager = self.clone();
         let id_clone = id.clone();
-
         let ctx = TaskContext {
             id: id.clone(),
             app_handle: self.app_handle.clone(),
@@ -673,427 +936,86 @@ impl TaskManager {
             last_emit_time: Arc::new(RwLock::new(tokio::time::Instant::now())),
         };
 
-        use futures_util::FutureExt;
         use tracing::Instrument;
         let span = tracing::info_span!("task", task_id = %id_clone);
+        tokio::spawn(
+            async move {
+                let mut spawn_guard = TaskSpawnGuard {
+                    done_tx: Some(done_tx),
+                    task_id: id_clone.clone(),
+                    active_tasks: manager.active_tasks.clone(),
+                    task_token: task_token.clone(),
+                    finished: false,
+                    op_permit: Some(op_permit),
+                };
 
-        tokio::spawn(async move {
-            struct TaskSpawnGuard {
-                done_tx: Option<tokio::sync::watch::Sender<bool>>,
-                task_id: String,
-                active_tasks: Arc<RwLock<HashMap<String, Arc<TaskWorkerHandle>>>>,
-                task_token: Arc<CancellationToken>,
-                finished: bool,
-                op_permit: Option<crate::core::cache::GcOperationPermit>,
-            }
-            impl TaskSpawnGuard {
-                fn mark_done(&mut self) {
-                    if let Some(tx) = self.done_tx.take() {
-                        let _ = tx.send(true);
-                    }
-                }
-            }
-            impl Drop for TaskSpawnGuard {
-                fn drop(&mut self) {
-                    self.mark_done();
-                    if !self.finished {
-                        let active_tasks = self.active_tasks.clone();
-                        let task_id = self.task_id.clone();
-                        let task_token = self.task_token.clone();
-                        let op_permit = self.op_permit.take();
-                        tokio::spawn(async move {
-                            let mut active = active_tasks.write().await;
-                            if active.get(&task_id).is_some_and(|h| Arc::ptr_eq(&h.cancel_token, &task_token)) {
-                                active.remove(&task_id);
-                            }
-                            drop(active);
-                            drop(op_permit);
-                            crate::core::cache::notify_deferred_gc();
-                        });
-                    }
-                }
-            }
-            let mut spawn_guard = TaskSpawnGuard {
-                done_tx: Some(done_tx),
-                task_id: id_clone.clone(),
-                active_tasks: manager.active_tasks.clone(),
-                task_token: task_token.clone(),
-                finished: false,
-                op_permit: Some(op_permit),
-            };
-
-            let start_cancelled = {
-                let mut state = state_arc.write().await;
-                if task_token.is_cancelled() || state.status != TaskStatus::Pending {
-                    true
-                } else {
-                    let _ = state.transition_to(TaskStatus::Running);
-                    manager.emit_state(&state).await;
-                    false
-                }
-            };
-
-            let exec_res = if start_cancelled {
-                Ok(Err(TaskError::ExecutionError("Task cancelled".to_string())))
-            } else {
-                std::panic::AssertUnwindSafe(executable.execute(ctx))
-                    .catch_unwind()
-                    .await
-            };
-
-            let res: Result<(), TaskError> = match exec_res {
-                Ok(r) => r,
-                Err(panic_err) => {
-                    let msg = if let Some(s) = panic_err.downcast_ref::<&str>() {
-                        s.to_string()
-                    } else if let Some(s) = panic_err.downcast_ref::<String>() {
-                        s.clone()
+                let start_cancelled = {
+                    let mut state = state_arc.write().await;
+                    if task_token.is_cancelled() || state.status != TaskStatus::Pending {
+                        true
                     } else {
-                        "Fatal: Task worker panicked unexpectedly".to_string()
-                    };
-                    tracing::error!("Task {} panicked: {}", id_clone, msg);
-                    Err(TaskError::Fatal(msg))
-                }
-            };
-
-            match res {
-                Ok(_) => {
-                    let mut completed_while_cancelling = false;
-                    {
-                        let mut state = state_arc.write().await;
-                        if state.status == TaskStatus::Cancelled {
-                            tracing::info!(
-                                "Task {} finished after force-cancellation; preserving Cancelled state",
-                                id_clone
-                            );
-                        } else if state.status == TaskStatus::Cancelling || task_token.is_cancelled() {
-                            tracing::info!(
-                                "Task {} completed while cancellation was requested; finalizing Cancelled state",
-                                id_clone
-                            );
-                            if state.status != TaskStatus::Cancelling {
-                                let _ = state.transition_to(TaskStatus::Cancelling);
-                                state.error = Some("Task cancelled".to_string());
-                                manager.emit_state(&state).await;
-                            }
-                            completed_while_cancelling = true;
-                        } else {
-                            tracing::info!("Task {} finished successfully (task_type={:?})", id_clone, state.task_type);
-                            let _ = state.transition_to(TaskStatus::Completed);
-                            state.progress.current = state.progress.total;
-                            state.progress.detail = "Completed".to_string();
-                            manager.emit_state(&state).await;
-                        }
+                        let _ = state.transition_to(TaskStatus::Running);
+                        manager.emit_state(&state).await;
+                        false
                     }
-                    if completed_while_cancelling {
-                        let task_type = state_arc.read().await.task_type.clone();
-                        if !task_type.is_dependency()
-                            && (task_type.is_core_installation() || task_type.is_update())
-                        {
-                            if let Some(instance_id) = task_type.instance_id() {
-                                if crate::core::fs_utils::is_safe_single_name(&instance_id) {
-                                    let versions_dir =
-                                        crate::core::mojang::get_minecraft_base().join("versions");
+                };
 
-                                    let startup_guard =
-                                        manager.try_start_instance_install(&instance_id);
-                                    let outcome = {
-                                        let instance_lock =
-                                            manager.get_instance_lock(&instance_id).await;
-                                        let _instance_guard = instance_lock.lock().await;
-
-                                        let is_still_current = manager
-                                            .active_tasks
-                                            .read()
-                                            .await
-                                            .get(&id_clone)
-                                            .is_some_and(|h| {
-                                                Arc::ptr_eq(&h.cancel_token, &task_token)
-                                            });
-
-                                        let has_other_active_worker =
-                                            has_other_active_worker_for_instance(
-                                                &*manager.active_tasks.read().await,
-                                                &id_clone,
-                                                &instance_id,
-                                            );
-
-                                        if startup_guard.is_some()
-                                            && is_still_current
-                                            && !has_other_active_worker
-                                        {
-                                            apply_cancelled_ok_to_instance_dir(
-                                                &versions_dir,
-                                                &instance_id,
-                                                &task_type,
-                                            )
-                                            .await
-                                        } else {
-                                            CancelledOkCleanupOutcome::Unchanged
-                                        }
-                                    };
-                                    drop(startup_guard);
-
-                                    match outcome {
-                                        CancelledOkCleanupOutcome::RemovedDir => {
-                                            let _ = manager
-                                                .app_handle
-                                                .emit("instances-changed", ());
-                                            crate::core::cache::trigger_auto_gc(
-                                                manager.app_handle.clone(),
-                                            );
-                                        }
-                                        CancelledOkCleanupOutcome::StatusUpdated => {
-                                            let _ = manager
-                                                .app_handle
-                                                .emit("instances-changed", ());
-                                        }
-                                        CancelledOkCleanupOutcome::Unchanged => {}
-                                    }
-                                }
-                            }
-                        }
-
-                        {
-                            let mut state = state_arc.write().await;
-                            if state.status != TaskStatus::Cancelled {
-                                let _ = state.transition_to(TaskStatus::Cancelled);
-                                state.status = TaskStatus::Cancelled;
-                                manager.emit_state(&state).await;
-                            }
-                        }
-                    }
-                    spawn_guard.mark_done();
-                }
-                Err(e) => {
-                    let is_replaced_by_retry = manager
-                        .active_tasks
-                        .read()
-                        .await
-                        .get(&id_clone)
-                        .is_some_and(|h| !Arc::ptr_eq(&h.cancel_token, &task_token) && !h.cancel_token.is_cancelled());
-
-                    if is_replaced_by_retry {
-                        spawn_guard.finished = true;
-                        return;
-                    }
-
-                    if task_token.is_cancelled() {
-                        {
-                            let mut state = state_arc.write().await;
-                            if state.status != TaskStatus::Cancelled && state.status != TaskStatus::Cancelling {
-                                // Mark task as Cancelling while cleanup is proceeding
-                                let _ = state.transition_to(TaskStatus::Cancelling);
-                                state.error = Some("Task cancelled".to_string());
-                                manager.emit_state(&state).await;
-                            }
-                        }
-
-                        let task_type = state_arc.read().await.task_type.clone();
-
-                        // Clean up the cancelled instance directory safely after task execution has terminated
-                        if let Some(instance_id) = task_type.instance_id() {
-                            if crate::core::fs_utils::is_safe_single_name(&instance_id) {
-                                let is_update_task = task_type.is_update();
-                                let instance_dir = if task_type.is_dependency() {
-                                    crate::core::mojang::get_dawnland_cache().join(&instance_id)
-                                } else {
-                                    crate::core::mojang::get_minecraft_base().join("versions").join(&instance_id)
-                                };
-                                let config_path = instance_dir.join("dlml.json");
-
-                                // Acquire exclusive per-instance lock and startup guard before cleanup
-                                let _startup_guard = manager.try_start_instance_install(&instance_id);
-                                let instance_lock = manager.get_instance_lock(&instance_id).await;
-                                let _instance_guard = instance_lock.lock().await;
-
-                                // Confirm this worker's token is still the exact same token in active_tasks
-                                let is_still_current = manager
-                                    .active_tasks
-                                    .read()
-                                    .await
-                                    .get(&id_clone)
-                                    .is_some_and(|h| Arc::ptr_eq(&h.cancel_token, &task_token));
-
-                                // Verify that no other active non-cancelled worker is operating on the same instance
-                                let has_other_active_worker = has_other_active_worker_for_instance(
-                                    &*manager.active_tasks.read().await,
-                                    &id_clone,
-                                    &instance_id,
-                                );
-
-                                let should_cleanup_instance = if _startup_guard.is_none() {
-                                    tracing::warn!(
-                                        "Another startup or cleanup operation is active for instance {}. Skipping cleanup for task {}.",
-                                        instance_id,
-                                        id_clone
-                                    );
-                                    false
-                                } else if !is_still_current {
-                                    tracing::warn!(
-                                        "Cancelled worker for task {} was replaced or removed before cleanup. Skipping instance cleanup.",
-                                        id_clone
-                                    );
-                                    false
-                                } else if has_other_active_worker {
-                                    tracing::warn!(
-                                        "Another active non-cancelled task is operating on instance {}. Skipping cleanup for task {}.",
-                                        instance_id,
-                                        id_clone
-                                    );
-                                    false
-                                } else {
-                                    true
-                                };
-
-                                if should_cleanup_instance {
-                                    // If it is an update task, it is an existing instance and MUST NOT be deleted!
-                                    if is_update_task {
-                                        tracing::warn!(
-                                            "Instance {} is an existing instance being updated. Resetting status to Ready after cancellation.",
-                                            instance_id
-                                        );
-                                        if tokio::fs::try_exists(&config_path).await.unwrap_or(false)
-                                            && crate::core::launcher::update_instance_config_if(
-                                                &instance_dir,
-                                                |config| {
-                                                    matches!(
-                                                        config.effective_status(),
-                                                        crate::core::launcher::InstanceStatus::Updating
-                                                            | crate::core::launcher::InstanceStatus::CancellingUpdate
-                                                    )
-                                                },
-                                                |config| {
-                                                    config.set_status(crate::core::launcher::InstanceStatus::Ready);
-                                                },
-                                            )
-                                            .await
-                                            .is_ok()
-                                        {
-                                            let _ = manager.app_handle.emit("instances-changed", ());
-                                        }
-                                    } else if task_type.is_core_installation() {
-                                        tracing::info!(
-                                            "Cleaning up cancelled fresh installation instance: {}",
-                                            instance_id
-                                        );
-                                        if let Err(err) = tokio::fs::remove_dir_all(&instance_dir).await {
-                                            if err.kind() != std::io::ErrorKind::NotFound {
-                                                tracing::error!(
-                                                    "Failed to remove cancelled instance directory {:?}: {}",
-                                                    instance_dir,
-                                                    err
-                                                );
-                                                let mut state = state_arc.write().await;
-                                                state.error = Some(format!(
-                                                    "Task cancelled (failed to clean up instance directory: {})",
-                                                    err
-                                                ));
-                                                manager.emit_state(&state).await;
-
-                                                // If removal failed and dlml.json still exists, mark as InstallFailed (never Ready)
-                                                if tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
-                                                    crate::core::launcher::mark_instance_install_failed(&instance_dir).await;
-                                                    let _ = manager.app_handle.emit("instances-changed", ());
-                                                }
-                                            }
-                                        } else {
-                                            let _ = manager.app_handle.emit("instances-changed", ());
-                                            crate::core::cache::trigger_auto_gc(manager.app_handle.clone());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Complete cancellation transition: Cancelling -> Cancelled
-                        {
-                            let mut state = state_arc.write().await;
-                            if state.status != TaskStatus::Cancelled {
-                                let _ = state.transition_to(TaskStatus::Cancelled);
-                                state.status = TaskStatus::Cancelled;
-                                manager.emit_state(&state).await;
-                            }
-                        }
+                let res = run_task_catching_panic(executable, ctx, &id_clone, start_cancelled).await;
+                match res {
+                    Ok(()) => {
+                        manager.handle_worker_ok(&id_clone, &state_arc, &task_token).await;
                         spawn_guard.mark_done();
-                    } else {
-                        let error_msg = e.to_string();
-                        let task_type = {
-                            let mut state = state_arc.write().await;
-                            let _ = state.transition_to(TaskStatus::Failed);
-                            state.error = Some(error_msg.clone());
-                            manager.emit_state(&state).await;
-                            state.task_type.clone()
-                        };
-
-                        let redacted_err = crate::logger::redact::truncate_for_log(
-                            &crate::logger::redact::redact_sensitive(&error_msg),
-                            512,
-                        );
-                        tracing::error!(
-                            "Task {} failed ({}): {}",
-                            id_clone,
-                            task_type.name(),
-                            redacted_err
-                        );
-
-                        // Only core installation or update tasks may mutate dlml.json status on failure.
-                        // Never let non-core asset tasks (InstallMod, InstallResourcepack, etc.) alter instance status.
-                        if task_type.is_core_installation() || task_type.is_update() {
-                            if let Some(instance_id) = task_type.instance_id() {
-                                if crate::core::fs_utils::is_safe_single_name(&instance_id) {
-                                    let has_other_active_worker =
-                                        has_other_active_worker_for_instance(
-                                            &*manager.active_tasks.read().await,
-                                            &id_clone,
-                                            &instance_id,
-                                        );
-
-                                    if !has_other_active_worker {
-                                        spawn_guard.mark_done();
-                                        let versions_dir = crate::core::mojang::get_minecraft_base().join("versions");
-                                        let cache_dir = crate::core::mojang::get_dawnland_cache();
-                                        if apply_task_failure_to_instance_dir(
-                                            &versions_dir,
-                                            &cache_dir,
-                                            &instance_id,
-                                            &task_type,
-                                        )
-                                        .await
-                                        {
-                                            let _ = manager.app_handle.emit("instances-changed", ());
-                                        }
-                                    }
-                                }
-                            }
+                    }
+                    Err(e) => {
+                        let is_replaced_by_retry = manager
+                            .active_tasks
+                            .read()
+                            .await
+                            .get(&id_clone)
+                            .is_some_and(|h| {
+                                !Arc::ptr_eq(&h.cancel_token, &task_token)
+                                    && !h.cancel_token.is_cancelled()
+                            });
+                        if is_replaced_by_retry {
+                            spawn_guard.finished = true;
+                            return;
+                        }
+                        if task_token.is_cancelled() {
+                            manager
+                                .handle_worker_cancelled(&id_clone, &state_arc, &task_token)
+                                .await;
+                            spawn_guard.mark_done();
+                        } else {
+                            manager
+                                .handle_worker_failure(&id_clone, &state_arc, e, &mut spawn_guard)
+                                .await;
                         }
                     }
                 }
+
+                spawn_guard.mark_done();
+                spawn_guard.finished = true;
+                let mut active = manager.active_tasks.write().await;
+                if active
+                    .get(&id_clone)
+                    .is_some_and(|h| Arc::ptr_eq(&h.cancel_token, &task_token))
+                {
+                    active.remove(&id_clone);
+                }
+                drop(active);
+                drop(spawn_guard.op_permit.take());
+
+                let is_instance_mutating = {
+                    let state = state_arc.read().await;
+                    state.task_type.is_core_installation() || state.task_type.is_update()
+                };
+                if is_instance_mutating {
+                    let _ = manager.app_handle.emit("instances-changed", ());
+                }
+                crate::core::cache::on_active_task_finished(manager.app_handle.clone());
             }
-
-            spawn_guard.mark_done();
-            spawn_guard.finished = true;
-
-            let mut active = manager.active_tasks.write().await;
-            if active
-                .get(&id_clone)
-                .is_some_and(|h| Arc::ptr_eq(&h.cancel_token, &task_token))
-            {
-                active.remove(&id_clone);
-            }
-            drop(active);
-            drop(spawn_guard.op_permit.take());
-
-            let is_instance_mutating = {
-                let state = state_arc.read().await;
-                state.task_type.is_core_installation() || state.task_type.is_update()
-            };
-            if is_instance_mutating {
-                let _ = manager.app_handle.emit("instances-changed", ());
-            }
-
-            crate::core::cache::on_active_task_finished(manager.app_handle.clone());
-        }.instrument(span));
+            .instrument(span),
+        );
 
         Ok(id)
     }
@@ -1597,6 +1519,284 @@ pub async fn recover_stale_cache_instances_internal(
     recover_stale_configs_in_root(cache_dir, Some(versions_dir), None, active_tasks, true).await;
 }
 
+struct TaskSpawnGuard {
+    done_tx: Option<tokio::sync::watch::Sender<bool>>,
+    task_id: String,
+    active_tasks: Arc<RwLock<HashMap<String, Arc<TaskWorkerHandle>>>>,
+    task_token: Arc<CancellationToken>,
+    finished: bool,
+    op_permit: Option<crate::core::cache::GcOperationPermit>,
+}
+
+impl TaskSpawnGuard {
+    fn mark_done(&mut self) {
+        if let Some(tx) = self.done_tx.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+impl Drop for TaskSpawnGuard {
+    fn drop(&mut self) {
+        self.mark_done();
+        if self.finished {
+            return;
+        }
+        let active_tasks = self.active_tasks.clone();
+        let task_id = self.task_id.clone();
+        let task_token = self.task_token.clone();
+        let op_permit = self.op_permit.take();
+        tokio::spawn(async move {
+            let mut active = active_tasks.write().await;
+            if active
+                .get(&task_id)
+                .is_some_and(|h| Arc::ptr_eq(&h.cancel_token, &task_token))
+            {
+                active.remove(&task_id);
+            }
+            drop(active);
+            drop(op_permit);
+            crate::core::cache::notify_deferred_gc();
+        });
+    }
+}
+
+async fn run_task_catching_panic<T: ExecutableTask + 'static>(
+    executable: T,
+    ctx: TaskContext,
+    task_id: &str,
+    start_cancelled: bool,
+) -> Result<(), TaskError> {
+    use futures_util::FutureExt;
+    if start_cancelled {
+        return Err(TaskError::ExecutionError("Task cancelled".to_string()));
+    }
+    match std::panic::AssertUnwindSafe(executable.execute(ctx))
+        .catch_unwind()
+        .await
+    {
+        Ok(r) => r,
+        Err(panic_err) => {
+            let msg = if let Some(s) = panic_err.downcast_ref::<&str>() {
+                s.to_string()
+            } else if let Some(s) = panic_err.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "Fatal: Task worker panicked unexpectedly".to_string()
+            };
+            tracing::error!("Task {} panicked: {}", task_id, msg);
+            Err(TaskError::Fatal(msg))
+        }
+    }
+}
+
+enum RecoveryAction {
+    RemoveDir,
+    MarkInstallFailed,
+    ResetReady,
+    KeepAsIs,
+}
+
+async fn recover_stale_cache_dir(
+    path: &std::path::Path,
+    config_path: &std::path::Path,
+    instance_id: &str,
+    status: crate::core::launcher::InstanceStatus,
+    inherited_cache_targets: Option<&std::collections::HashSet<String>>,
+) {
+    let should_remove_dir = if matches!(
+        status,
+        crate::core::launcher::InstanceStatus::Installing
+            | crate::core::launcher::InstanceStatus::CancellingInstall
+            | crate::core::launcher::InstanceStatus::InstallFailed
+    ) {
+        let is_referenced =
+            inherited_cache_targets.is_none_or(|targets| targets.contains(instance_id));
+        let is_complete =
+            crate::core::cache::is_dependency_cache_complete(path, instance_id).await;
+        !is_referenced || !is_complete
+    } else {
+        false
+    };
+
+    if should_remove_dir {
+        tracing::info!(
+            "Startup recovery: removing leftover directory of interrupted dependency cache installation: {}",
+            instance_id
+        );
+        if let Err(err) = tokio::fs::remove_dir_all(path).await {
+            tracing::warn!(
+                "Startup recovery: failed to remove leftover dir {}: {}",
+                crate::logger::redact::redact_user_paths(&path.display().to_string()),
+                err
+            );
+            if tokio::fs::try_exists(config_path).await.unwrap_or(false) {
+                crate::core::launcher::mark_instance_install_failed(path).await;
+            }
+        }
+        return;
+    }
+
+    tracing::info!(
+        "Startup recovery: resetting stale status ({:?}) for dependency cache: {}",
+        status,
+        instance_id
+    );
+    let _ = crate::core::launcher::update_instance_config(path, |cfg| {
+        cfg.set_status(crate::core::launcher::InstanceStatus::Ready);
+    })
+    .await;
+}
+
+fn decide_instance_recovery_action(
+    instance_id: &str,
+    status: crate::core::launcher::InstanceStatus,
+    all_tasks: Option<&[TaskState]>,
+) -> RecoveryAction {
+    let Some(tasks) = all_tasks else {
+        return match status {
+            crate::core::launcher::InstanceStatus::Running
+            | crate::core::launcher::InstanceStatus::Updating
+            | crate::core::launcher::InstanceStatus::CancellingUpdate => RecoveryAction::ResetReady,
+            crate::core::launcher::InstanceStatus::CancellingInstall => RecoveryAction::RemoveDir,
+            crate::core::launcher::InstanceStatus::Installing => RecoveryAction::MarkInstallFailed,
+            crate::core::launcher::InstanceStatus::InstallFailed
+            | crate::core::launcher::InstanceStatus::Ready => RecoveryAction::KeepAsIs,
+        };
+    };
+
+    let mut related: Vec<&TaskState> = tasks
+        .iter()
+        .filter(|t| {
+            t.task_type
+                .instance_id()
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(instance_id))
+                && (t.task_type.is_core_installation() || t.task_type.is_update())
+        })
+        .collect();
+    related.sort_by_key(|a| std::cmp::Reverse((a.updated_at, a.created_at)));
+    let latest_cancelled = related
+        .first()
+        .is_some_and(|t| matches!(t.status, TaskStatus::Cancelled | TaskStatus::Cancelling));
+    let has_retryable_fresh = related.iter().any(|t| {
+        t.status == TaskStatus::Failed
+            && t.task_type.is_core_installation()
+            && !t.task_type.is_update()
+    });
+
+    match status {
+        crate::core::launcher::InstanceStatus::Running
+        | crate::core::launcher::InstanceStatus::Updating
+        | crate::core::launcher::InstanceStatus::CancellingUpdate => RecoveryAction::ResetReady,
+        crate::core::launcher::InstanceStatus::CancellingInstall => RecoveryAction::RemoveDir,
+        crate::core::launcher::InstanceStatus::Installing => {
+            if latest_cancelled || !has_retryable_fresh {
+                RecoveryAction::RemoveDir
+            } else {
+                RecoveryAction::MarkInstallFailed
+            }
+        }
+        crate::core::launcher::InstanceStatus::InstallFailed => {
+            if has_retryable_fresh {
+                RecoveryAction::KeepAsIs
+            } else {
+                RecoveryAction::RemoveDir
+            }
+        }
+        crate::core::launcher::InstanceStatus::Ready => RecoveryAction::KeepAsIs,
+    }
+}
+
+async fn apply_instance_recovery_action(
+    action: RecoveryAction,
+    path: &std::path::Path,
+    config_path: &std::path::Path,
+    instance_id: &str,
+    status: crate::core::launcher::InstanceStatus,
+) {
+    match action {
+        RecoveryAction::RemoveDir => {
+            tracing::info!(
+                "Startup recovery: removing leftover directory of interrupted fresh installation: {}",
+                instance_id
+            );
+            if let Err(err) = tokio::fs::remove_dir_all(path).await {
+                tracing::warn!(
+                    "Startup recovery: failed to remove leftover dir {}: {}",
+                    crate::logger::redact::redact_user_paths(&path.display().to_string()),
+                    err
+                );
+                if tokio::fs::try_exists(config_path).await.unwrap_or(false) {
+                    crate::core::launcher::mark_instance_install_failed(path).await;
+                }
+            }
+        }
+        RecoveryAction::MarkInstallFailed => {
+            tracing::info!(
+                "Startup recovery: marking interrupted fresh installation as InstallFailed for retry: {}",
+                instance_id
+            );
+            crate::core::launcher::mark_instance_install_failed(path).await;
+        }
+        RecoveryAction::ResetReady => {
+            tracing::info!(
+                "Startup recovery: resetting stale status ({:?}) for instance: {}",
+                status,
+                instance_id
+            );
+            let _ = crate::core::launcher::update_instance_config(path, |cfg| {
+                cfg.set_status(crate::core::launcher::InstanceStatus::Ready);
+            })
+            .await;
+        }
+        RecoveryAction::KeepAsIs => {}
+    }
+}
+
+async fn load_recovery_tasks(db: Option<&TaskDatabase>) -> Option<Vec<TaskState>> {
+    let db = db?;
+    match db.load_all_tasks().await {
+        Ok(tasks) => Some(tasks),
+        Err(e) => {
+            tracing::warn!(
+                "Startup recovery: failed to load task history ({}); preserving failed/interrupted installation directories",
+                e
+            );
+            None
+        }
+    }
+}
+
+async fn load_inherited_cache_targets_opt(
+    root_dir: &std::path::Path,
+    versions_dir: Option<&std::path::Path>,
+    is_cache_root: bool,
+) -> Option<std::collections::HashSet<String>> {
+    if !is_cache_root {
+        return Some(std::collections::HashSet::new());
+    }
+    let v_dir = versions_dir?.to_path_buf();
+    let cache_dir = root_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::core::cache::collect_inherited_cache_targets_in_dirs(&v_dir, &cache_dir)
+    })
+    .await
+    .unwrap_or(None)
+}
+
+async fn read_stale_instance_status(
+    config_path: &std::path::Path,
+) -> Option<crate::core::launcher::InstanceStatus> {
+    if !tokio::fs::try_exists(config_path).await.unwrap_or(false) {
+        return None;
+    }
+    let content = tokio::fs::read_to_string(config_path).await.ok()?;
+    let config: crate::core::launcher::InstanceConfig = serde_json::from_str(&content).ok()?;
+    let status = config.effective_status();
+    (status.is_busy() || status.is_running() || status.is_install_failed()).then_some(status)
+}
+
 async fn recover_stale_configs_in_root(
     root_dir: &std::path::Path,
     versions_dir: Option<&std::path::Path>,
@@ -1607,7 +1807,6 @@ async fn recover_stale_configs_in_root(
     if !tokio::fs::try_exists(root_dir).await.unwrap_or(false) {
         return;
     }
-
     let mut entries = match tokio::fs::read_dir(root_dir).await {
         Ok(entries) => entries,
         Err(e) => {
@@ -1620,240 +1819,47 @@ async fn recover_stale_configs_in_root(
         }
     };
 
-    let all_tasks: Option<Vec<TaskState>> = match db {
-        Some(db) => match db.load_all_tasks().await {
-            Ok(tasks) => Some(tasks),
-            Err(e) => {
-                tracing::warn!(
-                    "Startup recovery: failed to load task history ({}); preserving failed/interrupted installation directories",
-                    e
-                );
-                None
-            }
-        },
-        None => None,
-    };
+    let all_tasks = load_recovery_tasks(db).await;
     let active_tasks_guard = active_tasks.read().await;
-    let inherited_cache_targets: Option<std::collections::HashSet<String>> = if is_cache_root {
-        let versions_dir_buf = versions_dir.map(|p| p.to_path_buf());
-        let cache_dir_buf = root_dir.to_path_buf();
-        match versions_dir_buf {
-            Some(v_dir) => tokio::task::spawn_blocking(move || {
-                crate::core::cache::collect_inherited_cache_targets_in_dirs(&v_dir, &cache_dir_buf)
-            })
-            .await
-            .unwrap_or(None),
-            None => None,
-        }
-    } else {
-        Some(std::collections::HashSet::new())
-    };
+    let inherited_cache_targets =
+        load_inherited_cache_targets_opt(root_dir, versions_dir, is_cache_root).await;
 
     while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
-        if !entry.file_type().await.map(|ft| ft.is_dir()).unwrap_or(false) {
+        if !entry.file_type().await.is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
-
         let instance_id = entry.file_name().to_string_lossy().to_string();
         if !crate::core::fs_utils::is_safe_single_name(&instance_id) {
             continue;
         }
-
         let config_path = path.join("dlml.json");
-        if !tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
+        let Some(status) = read_stale_instance_status(&config_path).await else {
             continue;
-        }
-
-        let content = match tokio::fs::read_to_string(&config_path).await {
-            Ok(c) => c,
-            Err(_) => continue,
         };
-
-        let config: crate::core::launcher::InstanceConfig = match serde_json::from_str(&content) {
-            Ok(cfg) => cfg,
-            Err(_) => continue,
-        };
-
-        let status = config.effective_status();
-        if !status.is_busy() && !status.is_running() && !status.is_install_failed() {
-            continue;
-        }
-
-        // Check if there is an active in-memory task targeting this instance
-        let has_active_memory_task = active_tasks_guard.iter().any(|(_task_id, handle)| {
+        let has_active_memory_task = active_tasks_guard.values().any(|handle| {
             !handle.cancel_token.is_cancelled()
                 && handle
                     .instance_id
                     .as_deref()
                     .is_some_and(|id| id.eq_ignore_ascii_case(&instance_id))
         });
-
         if has_active_memory_task {
             continue;
         }
-
         if is_cache_root {
-            let should_remove_dir = if matches!(
+            recover_stale_cache_dir(
+                &path,
+                &config_path,
+                &instance_id,
                 status,
-                crate::core::launcher::InstanceStatus::Installing
-                    | crate::core::launcher::InstanceStatus::CancellingInstall
-                    | crate::core::launcher::InstanceStatus::InstallFailed
-            ) {
-                let is_referenced = inherited_cache_targets
-                    .as_ref()
-                    .is_none_or(|targets| targets.contains(&instance_id));
-                let is_complete =
-                    crate::core::cache::is_dependency_cache_complete(&path, &instance_id).await;
-                !is_referenced || !is_complete
-            } else {
-                false
-            };
-
-            if should_remove_dir {
-                tracing::info!(
-                    "Startup recovery: removing leftover directory of interrupted dependency cache installation: {}",
-                    instance_id
-                );
-                if let Err(err) = tokio::fs::remove_dir_all(&path).await {
-                    tracing::warn!(
-                        "Startup recovery: failed to remove leftover dir {}: {}",
-                        crate::logger::redact::redact_user_paths(&path.display().to_string()),
-                        err
-                    );
-                    if tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
-                        crate::core::launcher::mark_instance_install_failed(&path).await;
-                    }
-                }
-            } else {
-                tracing::info!(
-                    "Startup recovery: resetting stale status ({:?}) for dependency cache: {}",
-                    status,
-                    instance_id
-                );
-                let _ = crate::core::launcher::update_instance_config(&path, |cfg| {
-                    cfg.set_status(crate::core::launcher::InstanceStatus::Ready);
-                })
-                .await;
-            }
+                inherited_cache_targets.as_ref(),
+            )
+            .await;
             continue;
         }
-
-        enum RecoveryAction {
-            RemoveDir,
-            MarkInstallFailed,
-            ResetReady,
-            KeepAsIs,
-        }
-
-        let action = if let Some(tasks) = all_tasks.as_deref() {
-            // Find core installation / update tasks related to this instance in DB
-            let mut related_tasks: Vec<&TaskState> = tasks
-                .iter()
-                .filter(|t| {
-                    t.task_type
-                        .instance_id()
-                        .as_deref()
-                        .is_some_and(|id| id.eq_ignore_ascii_case(&instance_id))
-                        && (t.task_type.is_core_installation() || t.task_type.is_update())
-                })
-                .collect();
-
-            // Sort by latest (updated_at, then created_at) descending
-            related_tasks.sort_by_key(|a| std::cmp::Reverse((a.updated_at, a.created_at)));
-
-            let latest_task = related_tasks.first().copied();
-            let has_retryable_fresh_install_task = related_tasks.iter().any(|t| {
-                t.status == TaskStatus::Failed
-                    && t.task_type.is_core_installation()
-                    && !t.task_type.is_update()
-            });
-
-            match status {
-                crate::core::launcher::InstanceStatus::Running
-                | crate::core::launcher::InstanceStatus::Updating
-                | crate::core::launcher::InstanceStatus::CancellingUpdate => {
-                    RecoveryAction::ResetReady
-                }
-                crate::core::launcher::InstanceStatus::CancellingInstall => {
-                    RecoveryAction::RemoveDir
-                }
-                crate::core::launcher::InstanceStatus::Installing => {
-                    if latest_task.is_some_and(|t| {
-                        matches!(t.status, TaskStatus::Cancelled | TaskStatus::Cancelling)
-                    }) || !has_retryable_fresh_install_task
-                    {
-                        RecoveryAction::RemoveDir
-                    } else {
-                        RecoveryAction::MarkInstallFailed
-                    }
-                }
-                crate::core::launcher::InstanceStatus::InstallFailed => {
-                    if has_retryable_fresh_install_task {
-                        RecoveryAction::KeepAsIs
-                    } else {
-                        RecoveryAction::RemoveDir
-                    }
-                }
-                crate::core::launcher::InstanceStatus::Ready => RecoveryAction::KeepAsIs,
-            }
-        } else {
-            // Task history could not be loaded: preserve failed/interrupted fresh installs
-            // rather than deleting retryable partial directories.
-            match status {
-                crate::core::launcher::InstanceStatus::Running
-                | crate::core::launcher::InstanceStatus::Updating
-                | crate::core::launcher::InstanceStatus::CancellingUpdate => {
-                    RecoveryAction::ResetReady
-                }
-                crate::core::launcher::InstanceStatus::CancellingInstall => {
-                    RecoveryAction::RemoveDir
-                }
-                crate::core::launcher::InstanceStatus::Installing => {
-                    RecoveryAction::MarkInstallFailed
-                }
-                crate::core::launcher::InstanceStatus::InstallFailed
-                | crate::core::launcher::InstanceStatus::Ready => RecoveryAction::KeepAsIs,
-            }
-        };
-
-        match action {
-            RecoveryAction::RemoveDir => {
-                tracing::info!(
-                    "Startup recovery: removing leftover directory of interrupted fresh installation: {}",
-                    instance_id
-                );
-                if let Err(err) = tokio::fs::remove_dir_all(&path).await {
-                    tracing::warn!(
-                        "Startup recovery: failed to remove leftover dir {}: {}",
-                        crate::logger::redact::redact_user_paths(&path.display().to_string()),
-                        err
-                    );
-                    if tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
-                        crate::core::launcher::mark_instance_install_failed(&path).await;
-                    }
-                }
-            }
-            RecoveryAction::MarkInstallFailed => {
-                tracing::info!(
-                    "Startup recovery: marking interrupted fresh installation as InstallFailed for retry: {}",
-                    instance_id
-                );
-                crate::core::launcher::mark_instance_install_failed(&path).await;
-            }
-            RecoveryAction::ResetReady => {
-                tracing::info!(
-                    "Startup recovery: resetting stale status ({:?}) for instance: {}",
-                    status,
-                    instance_id
-                );
-                let _ = crate::core::launcher::update_instance_config(&path, |cfg| {
-                    cfg.set_status(crate::core::launcher::InstanceStatus::Ready);
-                })
-                .await;
-            }
-            RecoveryAction::KeepAsIs => {}
-        }
+        let action = decide_instance_recovery_action(&instance_id, status, all_tasks.as_deref());
+        apply_instance_recovery_action(action, &path, &config_path, &instance_id, status).await;
     }
 }
 

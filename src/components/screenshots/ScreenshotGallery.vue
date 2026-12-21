@@ -244,6 +244,30 @@ async function handleRequestThumbnail(item: ScreenshotItem) {
 
 let loadSeq = 0;
 
+function syncSelectionAndThumbs(items: ScreenshotItem[]): void {
+  const validIds = new Set(items.map((i) => i.id));
+  if (selectedIds.value.size > 0) {
+    const nextSelected = new Set<string>();
+    for (const id of selectedIds.value) {
+      if (validIds.has(id)) nextSelected.add(id);
+    }
+    selectedIds.value = nextSelected;
+  }
+
+  const nextThumbs = new Map<string, string>();
+  for (const item of items) {
+    const cached = getCachedThumbnailPath(item);
+    if (cached) {
+      nextThumbs.set(item.id, cached);
+    }
+  }
+  thumbMap.value = nextThumbs;
+
+  if (lightboxItemId.value && !validIds.has(lightboxItemId.value)) {
+    lightboxItemId.value = null;
+  }
+}
+
 async function loadScreenshots(silent = false) {
   const currentSeq = ++loadSeq;
   if (!silent || !hasLoadedOnce.value) {
@@ -262,28 +286,7 @@ async function loadScreenshots(silent = false) {
 
     screenshots.value = items;
     hasLoadedOnce.value = true;
-
-    const validIds = new Set(items.map((i) => i.id));
-    if (selectedIds.value.size > 0) {
-      const nextSelected = new Set<string>();
-      for (const id of selectedIds.value) {
-        if (validIds.has(id)) nextSelected.add(id);
-      }
-      selectedIds.value = nextSelected;
-    }
-
-    const nextThumbs = new Map<string, string>();
-    for (const item of items) {
-      const cached = getCachedThumbnailPath(item);
-      if (cached) {
-        nextThumbs.set(item.id, cached);
-      }
-    }
-    thumbMap.value = nextThumbs;
-
-    if (lightboxItemId.value && !validIds.has(lightboxItemId.value)) {
-      lightboxItemId.value = null;
-    }
+    syncSelectionAndThumbs(items);
   } catch (err) {
     if (currentSeq !== loadSeq) return;
     const msg = getErrorMessage(err);
@@ -453,6 +456,42 @@ function promptDeleteSelected() {
   showDeleteDialog.value = true;
 }
 
+function updateStateAfterDeletion(deletedKeys: Set<string>, requestedCount: number): void {
+  if (deletedKeys.size === 0) return;
+
+  if (lightboxItemId.value && deletedKeys.has(lightboxItemId.value)) {
+    const currentIdx = filteredItems.value.findIndex((i) => i.id === lightboxItemId.value);
+    const remaining = filteredItems.value.filter((i) => !deletedKeys.has(i.id));
+    const fallbackIdx = Math.min(Math.max(0, currentIdx), remaining.length - 1);
+    lightboxItemId.value = remaining.length === 0 ? null : (remaining[fallbackIdx]?.id ?? null);
+  }
+
+  screenshots.value = screenshots.value.filter((item) => !deletedKeys.has(item.id));
+  const nextSelected = new Set(selectedIds.value);
+  for (const key of deletedKeys) {
+    nextSelected.delete(key);
+  }
+  selectedIds.value = nextSelected;
+  if (nextSelected.size === 0 && requestedCount > 1) {
+    selectionMode.value = false;
+  }
+}
+
+function notifyDeleteOutcome(result: Awaited<ReturnType<typeof deleteScreenshots>>): void {
+  if (result.failed.length > 0) {
+    const firstErr = result.failed[0]?.error ?? t('common.unknown');
+    toast.error(
+      t('screenshots.deletePartialError', {
+        deleted: result.deleted.length,
+        failed: result.failed.length,
+        error: firstErr,
+      }),
+    );
+  } else if (result.deleted.length > 0) {
+    toast.success(t('screenshots.deleteSuccess', { count: result.deleted.length }));
+  }
+}
+
 async function executeDelete() {
   if (isDeleting.value || deleteTargets.value.length === 0) return;
   isDeleting.value = true;
@@ -465,44 +504,9 @@ async function executeDelete() {
   try {
     const result = await deleteScreenshots(refs);
     const deletedKeys = new Set(result.deleted.map((r) => `${r.instanceId}/${r.filename}`));
-
-    if (deletedKeys.size > 0) {
-      if (lightboxItemId.value && deletedKeys.has(lightboxItemId.value)) {
-        const currentIdx = filteredItems.value.findIndex((i) => i.id === lightboxItemId.value);
-        const remaining = filteredItems.value.filter((i) => !deletedKeys.has(i.id));
-        if (remaining.length === 0) {
-          lightboxItemId.value = null;
-        } else {
-          const fallbackIdx = Math.min(Math.max(0, currentIdx), remaining.length - 1);
-          lightboxItemId.value = remaining[fallbackIdx]?.id ?? null;
-        }
-      }
-
-      screenshots.value = screenshots.value.filter((item) => !deletedKeys.has(item.id));
-      const nextSelected = new Set(selectedIds.value);
-      for (const key of deletedKeys) {
-        nextSelected.delete(key);
-      }
-      selectedIds.value = nextSelected;
-      if (nextSelected.size === 0 && deleteTargets.value.length > 1) {
-        selectionMode.value = false;
-      }
-    }
-
+    updateStateAfterDeletion(deletedKeys, deleteTargets.value.length);
     showDeleteDialog.value = false;
-
-    if (result.failed.length > 0) {
-      const firstErr = result.failed[0]?.error ?? t('common.unknown');
-      toast.error(
-        t('screenshots.deletePartialError', {
-          deleted: result.deleted.length,
-          failed: result.failed.length,
-          error: firstErr,
-        }),
-      );
-    } else if (result.deleted.length > 0) {
-      toast.success(t('screenshots.deleteSuccess', { count: result.deleted.length }));
-    }
+    notifyDeleteOutcome(result);
   } catch (err) {
     toast.error(t('screenshots.deleteFailed', { error: getErrorMessage(err) }));
   } finally {

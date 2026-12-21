@@ -148,114 +148,115 @@ fn extract_loader_version_from_id(current_id: &str) -> Option<String> {
     None
 }
 
-async fn get_instance_env(instance_dir: &std::path::Path, version_id: &str) -> Result<(String, String, String), String> {
-    let details = crate::core::manager::get_instance_details(version_id.to_string()).await?;
-    
-    let mc_version = details.mc_version.clone();
-    let mut loader_name = details.loader_type.to_lowercase();
-    if loader_name == "vanilla" || loader_name.is_empty() {
-        loader_name = "fabric".to_string(); // fallback
+fn extract_loader_version_from_game_args(json: &serde_json::Value) -> Option<String> {
+    let args = json
+        .get("arguments")
+        .and_then(|a| a.get("game"))
+        .and_then(|g| g.as_array())?;
+    for (i, val) in args.iter().enumerate() {
+        let Some(flag) = val.as_str() else { continue };
+        if flag == "--fml.neoForgeVersion" || flag == "--fml.forgeVersion" {
+            if let Some(next_val) = args.get(i + 1).and_then(|v| v.as_str()) {
+                return Some(next_val.to_string());
+            }
+        }
     }
-    
-    let mut loader_version = "latest".to_string();
-    let base_dir = get_minecraft_base();
-    
+    None
+}
+
+fn parse_loader_version_from_lib_name(name: &str) -> Option<String> {
+    if name.starts_with("net.neoforged:neoforge:")
+        || name.starts_with("net.fabricmc:fabric-loader:")
+    {
+        return name.split(':').nth(2).map(ToOwned::to_owned);
+    }
+    if name.starts_with("net.minecraftforge:forge:") {
+        let ver = name.split(':').nth(2)?;
+        return Some(ver.split_once('-').map_or(ver, |(_, rest)| rest).to_string());
+    }
+    None
+}
+
+fn extract_loader_version_from_libraries(json: &serde_json::Value) -> Option<String> {
+    let libs = json.get("libraries").and_then(|l| l.as_array())?;
+    libs.iter()
+        .filter_map(|lib| lib.get("name").and_then(|n| n.as_str()))
+        .find_map(parse_loader_version_from_lib_name)
+}
+
+async fn resolve_loader_version_from_json_chain(
+    base_dir: &std::path::Path,
+    version_id: &str,
+) -> Option<String> {
     let mut current_id = version_id.to_string();
     for _ in 0..5 {
-        let json_path = base_dir.join("versions").join(&current_id).join(format!("{}.json", current_id));
-        if let Ok(content) = tokio::fs::read_to_string(&json_path).await {
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
-                // 1. Check arguments.game for explicit loader version flags
-                if loader_version == "latest" {
-                    if let Some(args) = json.get("arguments").and_then(|a| a.get("game")).and_then(|g| g.as_array()) {
-                        for (i, val) in args.iter().enumerate() {
-                            if let Some(s) = val.as_str() {
-                                if s == "--fml.neoForgeVersion" || s == "--fml.forgeVersion" {
-                                    if let Some(next_val) = args.get(i + 1).and_then(|v| v.as_str()) {
-                                        loader_version = next_val.to_string();
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 2. Check libraries array for explicit loader dependencies
-                if loader_version == "latest" {
-                    if let Some(libs) = json.get("libraries").and_then(|l| l.as_array()) {
-                        for lib in libs {
-                            if let Some(name) = lib.get("name").and_then(|n| n.as_str()) {
-                                if name.starts_with("net.neoforged:neoforge:") {
-                                    let parts: Vec<&str> = name.split(':').collect();
-                                    if parts.len() >= 3 { loader_version = parts[2].to_string(); break; }
-                                } else if name.starts_with("net.minecraftforge:forge:") {
-                                    let parts: Vec<&str> = name.split(':').collect();
-                                    if parts.len() >= 3 {
-                                        let ver = parts[2];
-                                        if let Some(idx) = ver.find('-') {
-                                            loader_version = ver[idx+1..].to_string();
-                                        } else {
-                                            loader_version = ver.to_string();
-                                        }
-                                        break;
-                                    }
-                                } else if name.starts_with("net.fabricmc:fabric-loader:") {
-                                    let parts: Vec<&str> = name.split(':').collect();
-                                    if parts.len() >= 3 { loader_version = parts[2].to_string(); break; }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 3. Fallback to extracting from inherited IDs
-                if loader_version == "latest" {
-                    if let Some(parsed) = extract_loader_version_from_id(&current_id) {
-                        loader_version = parsed;
-                    }
-                }
-                
-                if loader_version != "latest" {
-                    break;
-                }
-
-                let inherits_from = json.get("inheritsFrom").and_then(|v| v.as_str()).unwrap_or("");
-                if inherits_from.is_empty() {
-                    break;
-                }
-                current_id = inherits_from.to_string();
-            } else {
-                break;
-            }
-        } else {
-            break;
+        let json_path = base_dir
+            .join("versions")
+            .join(&current_id)
+            .join(format!("{}.json", current_id));
+        let Ok(content) = tokio::fs::read_to_string(&json_path).await else {
+            return None;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
+            return None;
+        };
+        if let Some(found) = extract_loader_version_from_game_args(&json)
+            .or_else(|| extract_loader_version_from_libraries(&json))
+            .or_else(|| extract_loader_version_from_id(&current_id))
+        {
+            return Some(found);
         }
-    }
-    
-    if loader_version == "latest" {
-        if loader_name == "neoforge" {
-            if let Ok(list) = crate::core::forge::get_neoforge_loaders(mc_version.clone()).await {
-                if let Some(v) = list.versions.first() {
-                    loader_version = v.version.clone();
-                }
-            }
-        } else if loader_name == "forge" {
-            if let Ok(list) = crate::core::forge::get_forge_loaders(mc_version.clone()).await {
-                if let Some(v) = list.versions.first() {
-                    loader_version = v.version.clone();
-                }
-            }
-        } else if loader_name == "fabric" {
-            if let Ok(list) = crate::core::fabric::get_fabric_loaders(mc_version.clone()).await {
-                if let Some(v) = list.stable.first().or(list.unstable.first()) {
-                    loader_version = v.clone();
-                }
-            }
+        let inherits_from = json
+            .get("inheritsFrom")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if inherits_from.is_empty() {
+            return None;
         }
+        current_id = inherits_from.to_string();
     }
-    
-    Ok((mc_version, loader_name, loader_version))
+    None
+}
+
+async fn resolve_latest_loader_version(loader_name: &str, mc_version: &str) -> Option<String> {
+    match loader_name {
+        "neoforge" => crate::core::forge::get_neoforge_loaders(mc_version.to_string())
+            .await
+            .ok()
+            .and_then(|list| list.versions.first().map(|v| v.version.clone())),
+        "forge" => crate::core::forge::get_forge_loaders(mc_version.to_string())
+            .await
+            .ok()
+            .and_then(|list| list.versions.first().map(|v| v.version.clone())),
+        "fabric" => crate::core::fabric::get_fabric_loaders(mc_version.to_string())
+            .await
+            .ok()
+            .and_then(|list| list.stable.first().or(list.unstable.first()).cloned()),
+        _ => None,
+    }
+}
+
+async fn get_instance_env(_instance_dir: &std::path::Path, version_id: &str) -> Result<(String, String, String), String> {
+    let details = crate::core::manager::get_instance_details(version_id.to_string()).await?;
+    let mc_version = details.mc_version.clone();
+    let raw_loader = details.loader_type.to_lowercase();
+    let loader_name = if raw_loader == "vanilla" || raw_loader.is_empty() {
+        "fabric".to_string()
+    } else {
+        raw_loader
+    };
+
+    let base_dir = get_minecraft_base();
+    let mut loader_version = resolve_loader_version_from_json_chain(base_dir, version_id).await;
+    if loader_version.is_none() {
+        loader_version = resolve_latest_loader_version(&loader_name, &mc_version).await;
+    }
+
+    Ok((
+        mc_version,
+        loader_name,
+        loader_version.unwrap_or_else(|| "latest".to_string()),
+    ))
 }
 
 #[tauri::command]

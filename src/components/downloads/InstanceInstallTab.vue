@@ -799,10 +799,65 @@ function resetToInitialState() {
   emit('clear-task-query');
 }
 
+async function checkInstanceAlreadyExists(finalInstanceName: string): Promise<boolean> {
+  try {
+    const { fetchInstances } = useInstances();
+    const installedInstances = await fetchInstances(true);
+    const exists = installedInstances.some(
+      (i) => i.id.toLowerCase() === finalInstanceName.toLowerCase(),
+    );
+    if (exists) {
+      nameError.value = t(
+        "install.instanceAlreadyExists",
+        "Instance with this name already exists. Please choose a different name.",
+      );
+      return true;
+    }
+  } catch (e) {
+    logger.error("Failed to check instance existence:", e);
+  }
+  return false;
+}
+
+async function submitInstanceInstallTask(versionUrl: string): Promise<string> {
+  if (!installModLoader.value) {
+    return invoke<string>("install_vanilla_version", {
+      versionId: selectedVersion.value,
+      versionJsonUrl: versionUrl,
+      customInstanceName: customInstanceName.value.trim() === "" ? null : customInstanceName.value,
+    });
+  }
+
+  if (selectedLoaderType.value === "fabric" && selectedFabricLoader.value) {
+    return invoke<string>("install_fabric_instance", {
+      mcVersion: selectedVersion.value,
+      fabricVersion: selectedFabricLoader.value,
+      customInstanceName: customInstanceName.value,
+    });
+  }
+  if (selectedLoaderType.value === "forge" && selectedForgeLoader.value) {
+    return invoke<string>("install_forge_instance", {
+      mcVersion: selectedVersion.value,
+      loaderVersion: selectedForgeLoader.value,
+      loaderType: "forge",
+      customInstanceName: customInstanceName.value,
+    });
+  }
+  if (selectedLoaderType.value === "neoforge" && selectedNeoForgeLoader.value) {
+    return invoke<string>("install_forge_instance", {
+      mcVersion: selectedVersion.value,
+      loaderVersion: selectedNeoForgeLoader.value,
+      loaderType: "neoforge",
+      customInstanceName: customInstanceName.value,
+    });
+  }
+  return "";
+}
+
 // Install selected version
 async function installVersion(): Promise<void> {
   customInstanceName.value = customInstanceName.value.trim();
-  
+
   if (!selectedVersion.value) {
     error.value = "Please select a Minecraft version";
     return;
@@ -814,18 +869,9 @@ async function installVersion(): Promise<void> {
     return;
   }
 
-  const trimmedName = customInstanceName.value.trim();
-  const finalInstanceName = trimmedName === "" ? selectedVersion.value : trimmedName;
-  try {
-    const { fetchInstances } = useInstances();
-    const installedInstances = await fetchInstances(true);
-    const exists = installedInstances.some((i: any) => i.id.toLowerCase() === finalInstanceName.toLowerCase());
-    if (exists) {
-      nameError.value = t("install.instanceAlreadyExists", "Instance with this name already exists. Please choose a different name.");
-      return;
-    }
-  } catch (e) {
-    logger.error("Failed to check instance existence:", e);
+  const finalInstanceName = customInstanceName.value || selectedVersion.value;
+  if (await checkInstanceAlreadyExists(finalInstanceName)) {
+    return;
   }
 
   isInstalling.value = true;
@@ -835,50 +881,16 @@ async function installVersion(): Promise<void> {
   downloadProgress.value.clear();
 
   try {
-    let taskId = "";
-    // If mod loader is selected, install the appropriate loader on top
-    if (installModLoader.value) {
-      if (selectedLoaderType.value === "fabric" && selectedFabricLoader.value) {
-        taskId = await invoke<string>("install_fabric_instance", {
-          mcVersion: selectedVersion.value,
-          fabricVersion: selectedFabricLoader.value,
-          customInstanceName: customInstanceName.value,
-        });
-      } else if (selectedLoaderType.value === "forge" && selectedForgeLoader.value) {
-        taskId = await invoke<string>("install_forge_instance", {
-          mcVersion: selectedVersion.value,
-          loaderVersion: selectedForgeLoader.value,
-          loaderType: "forge",
-          customInstanceName: customInstanceName.value,
-        });
-      } else if (selectedLoaderType.value === "neoforge" && selectedNeoForgeLoader.value) {
-        taskId = await invoke<string>("install_forge_instance", {
-          mcVersion: selectedVersion.value,
-          loaderVersion: selectedNeoForgeLoader.value,
-          loaderType: "neoforge",
-          customInstanceName: customInstanceName.value,
-        });
-      }
-    } else {
-      taskId = await invoke<string>("install_vanilla_version", {
-        versionId: selectedVersion.value,
-        versionJsonUrl: version.url,
-        customInstanceName: customInstanceName.value.trim() === "" ? null : customInstanceName.value,
-      });
-    }
-
+    const taskId = await submitInstanceInstallTask(version.url);
     currentTaskId.value = taskId;
     if (taskId) {
       setInstanceInstallTaskId(taskId);
     }
-    
-    trackEvent("Instance Install Completed", { 
-      version: selectedVersion.value, 
-      loader: installModLoader.value ? selectedLoaderType.value : undefined 
-    });
 
-    // We do not set isInstalling = false here anymore because the task runs in the background.
-    // The user will see the task progress via TaskDetailView.
+    trackEvent("Instance Install Completed", {
+      version: selectedVersion.value,
+      loader: installModLoader.value ? selectedLoaderType.value : undefined,
+    });
   } catch (err) {
     trackEvent("Error Occurred", { context: "instance_install", error_type: getErrorType(err) });
     error.value = getErrorMessage(err);

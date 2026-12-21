@@ -229,7 +229,7 @@ describe('StorageSettings.vue', () => {
       expect.objectContaining({ categories: expect.any(Array) }),
     );
     const scanCalls = mockInvoke.mock.calls.filter(([cmd]) => cmd === 'scan_storage_overview');
-    expect(scanCalls.length).toBe(2);
+    expect(scanCalls).toHaveLength(2);
   });
 
   it('opens confirmation dialog before invoking delete_storage_item for an AI model', async () => {

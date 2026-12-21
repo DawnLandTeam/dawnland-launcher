@@ -484,31 +484,25 @@ async fn build_screenshot_item(
     })
 }
 
-async fn scan_instance_screenshots_in_base(
-    base_dir: &Path,
-    thumbs_dir: &Path,
+type ScreenshotCandidate = (String, PathBuf, u64, u64, bool);
+
+async fn is_screenshot_inside_dir(screenshots_dir: &Path, path: &Path) -> bool {
+    if let (Ok(canon_dir), Ok(canon_file)) = (
+        tokio::fs::canonicalize(screenshots_dir).await,
+        tokio::fs::canonicalize(path).await,
+    ) {
+        return canon_file.parent() == Some(canon_dir.as_path());
+    }
+    true
+}
+
+async fn collect_screenshot_candidates(
+    screenshots_dir: &Path,
     instance_id: &str,
     favorites: &HashSet<(String, String)>,
-) -> Result<(Option<PathBuf>, Vec<ScreenshotItem>), DawnlandError> {
-    let screenshots_dir = base_dir
-        .join("versions")
-        .join(instance_id)
-        .join("screenshots");
-
-    if !tokio::fs::try_exists(&screenshots_dir).await.unwrap_or(false) {
-        return Ok((None, Vec::new()));
-    }
-
-    let dir_meta = match tokio::fs::metadata(&screenshots_dir).await {
-        Ok(m) => m,
-        Err(_) => return Ok((None, Vec::new())),
-    };
-    if !dir_meta.is_dir() {
-        return Ok((None, Vec::new()));
-    }
-
-    let mut entries = tokio::fs::read_dir(&screenshots_dir).await?;
-    let mut candidates: Vec<(String, PathBuf, u64, u64, bool)> = Vec::new();
+) -> Result<Vec<ScreenshotCandidate>, DawnlandError> {
+    let mut entries = tokio::fs::read_dir(screenshots_dir).await?;
+    let mut candidates = Vec::new();
 
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -522,13 +516,8 @@ async fn scan_instance_screenshots_in_base(
             continue;
         }
         let path = entry.path();
-        if let (Ok(canon_dir), Ok(canon_file)) = (
-            tokio::fs::canonicalize(&screenshots_dir).await,
-            tokio::fs::canonicalize(&path).await,
-        ) {
-            if canon_file.parent() != Some(canon_dir.as_path()) {
-                continue;
-            }
+        if !is_screenshot_inside_dir(screenshots_dir, &path).await {
+            continue;
         }
         let size = meta.len();
         let modified_at = meta
@@ -539,10 +528,14 @@ async fn scan_instance_screenshots_in_base(
         candidates.push((name, path, size, modified_at, is_fav));
     }
 
-    if candidates.is_empty() {
-        return Ok((Some(screenshots_dir), Vec::new()));
-    }
+    Ok(candidates)
+}
 
+async fn assemble_screenshot_items(
+    thumbs_dir: &Path,
+    instance_id: &str,
+    candidates: Vec<ScreenshotCandidate>,
+) -> Vec<ScreenshotItem> {
     // Batch header-only dimension reads in a single blocking worker per instance
     // to minimize spawn_blocking overhead when scanning hundreds of screenshots.
     let paths_for_dims: Vec<PathBuf> = candidates.iter().map(|(_, p, _, _, _)| p.clone()).collect();
@@ -562,11 +555,10 @@ async fn scan_instance_screenshots_in_base(
         let taken_at = parse_minecraft_screenshot_timestamp(&filename).unwrap_or(modified_at);
         let thumb_name = compute_thumbnail_filename(instance_id, &filename, modified_at, size);
         let thumb_path = thumbs_dir.join(&thumb_name);
-        let thumbnail_path = if tokio::fs::try_exists(&thumb_path).await.unwrap_or(false) {
-            Some(thumb_path.to_string_lossy().to_string())
-        } else {
-            None
-        };
+        let thumbnail_path = tokio::fs::try_exists(&thumb_path)
+            .await
+            .unwrap_or(false)
+            .then(|| thumb_path.to_string_lossy().to_string());
 
         items.push(ScreenshotItem {
             id: format!("{instance_id}/{filename}"),
@@ -582,7 +574,35 @@ async fn scan_instance_screenshots_in_base(
             is_favorite,
         });
     }
+    items
+}
 
+async fn scan_instance_screenshots_in_base(
+    base_dir: &Path,
+    thumbs_dir: &Path,
+    instance_id: &str,
+    favorites: &HashSet<(String, String)>,
+) -> Result<(Option<PathBuf>, Vec<ScreenshotItem>), DawnlandError> {
+    let screenshots_dir = base_dir
+        .join("versions")
+        .join(instance_id)
+        .join("screenshots");
+
+    if !tokio::fs::try_exists(&screenshots_dir).await.unwrap_or(false) {
+        return Ok((None, Vec::new()));
+    }
+    let Ok(dir_meta) = tokio::fs::metadata(&screenshots_dir).await else {
+        return Ok((None, Vec::new()));
+    };
+    if !dir_meta.is_dir() {
+        return Ok((None, Vec::new()));
+    }
+
+    let candidates = collect_screenshot_candidates(&screenshots_dir, instance_id, favorites).await?;
+    if candidates.is_empty() {
+        return Ok((Some(screenshots_dir), Vec::new()));
+    }
+    let items = assemble_screenshot_items(thumbs_dir, instance_id, candidates).await;
     Ok((Some(screenshots_dir), items))
 }
 
@@ -937,6 +957,30 @@ fn sanitize_filename_prefix(raw: &str) -> String {
     }
 }
 
+fn export_name_key(name: &str) -> String {
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
+fn allocate_numbered_export_name(
+    base_stem: &str,
+    ext: &str,
+    used_names: &mut HashSet<String>,
+) -> String {
+    let mut idx = 1usize;
+    loop {
+        let candidate = format!("{base_stem} ({idx}).{ext}");
+        let key = export_name_key(&candidate);
+        if used_names.insert(key) {
+            return candidate;
+        }
+        idx += 1;
+    }
+}
+
 pub fn resolve_export_filename(
     target_dir: &Path,
     instance_id: &str,
@@ -944,21 +988,7 @@ pub fn resolve_export_filename(
     multi_instance: bool,
     used_names: &mut HashSet<String>,
 ) -> PathBuf {
-    let key_for = |name: &str| {
-        if cfg!(any(target_os = "windows", target_os = "macos")) {
-            name.to_ascii_lowercase()
-        } else {
-            name.to_string()
-        }
-    };
-
-    let is_available = |candidate: &str, used: &HashSet<String>| -> bool {
-        let key = key_for(candidate);
-        !used.contains(&key)
-    };
-
-    if is_available(filename, used_names) {
-        used_names.insert(key_for(filename));
+    if used_names.insert(export_name_key(filename)) {
         return target_dir.join(filename);
     }
 
@@ -969,34 +999,56 @@ pub fn resolve_export_filename(
         .unwrap_or("screenshot");
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
 
-    if multi_instance {
+    let base_stem = if multi_instance {
         let inst_prefix = sanitize_filename_prefix(instance_id);
         let prefixed = format!("{inst_prefix}_{stem}.{ext}");
-        if is_available(&prefixed, used_names) {
-            used_names.insert(key_for(&prefixed));
+        if used_names.insert(export_name_key(&prefixed)) {
             return target_dir.join(prefixed);
         }
-
-        let mut idx = 1usize;
-        loop {
-            let candidate = format!("{inst_prefix}_{stem} ({idx}).{ext}");
-            if is_available(&candidate, used_names) {
-                used_names.insert(key_for(&candidate));
-                return target_dir.join(candidate);
-            }
-            idx += 1;
-        }
+        format!("{inst_prefix}_{stem}")
     } else {
-        let mut idx = 1usize;
-        loop {
-            let candidate = format!("{stem} ({idx}).{ext}");
-            if is_available(&candidate, used_names) {
-                used_names.insert(key_for(&candidate));
-                return target_dir.join(candidate);
+        stem.to_string()
+    };
+
+    target_dir.join(allocate_numbered_export_name(&base_stem, ext, used_names))
+}
+
+async fn scan_all_instance_screenshots(
+    base_dir: &Path,
+    thumbs_dir: &Path,
+    versions_dir: &Path,
+    favorites: &HashSet<(String, String)>,
+    authorized_dirs: &mut Vec<PathBuf>,
+    items: &mut Vec<ScreenshotItem>,
+) -> Result<(), DawnlandError> {
+    if !tokio::fs::try_exists(versions_dir).await.unwrap_or(false) {
+        return Ok(());
+    }
+    let mut entries = tokio::fs::read_dir(versions_dir).await?;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let inst_name = entry.file_name().to_string_lossy().to_string();
+        let is_dir = entry.metadata().await.is_ok_and(|meta| meta.is_dir());
+        if !is_dir || !is_safe_or_existing_instance_id(&inst_name, versions_dir).await {
+            continue;
+        }
+        match scan_instance_screenshots_in_base(base_dir, thumbs_dir, &inst_name, favorites).await {
+            Ok((maybe_dir, mut inst_items)) => {
+                if let Some(d) = maybe_dir {
+                    authorized_dirs.push(d);
+                }
+                items.append(&mut inst_items);
             }
-            idx += 1;
+            Err(err) => {
+                tracing::warn!(
+                    target: "dawnland_launcher_lib::screenshots",
+                    "Failed to scan screenshots for instance {}: {}",
+                    inst_name,
+                    err
+                );
+            }
         }
     }
+    Ok(())
 }
 
 async fn list_screenshots_in_base(
@@ -1014,7 +1066,6 @@ async fn list_screenshots_in_base(
         .list_favorites(instance_id.map(ToOwned::to_owned))
         .await
         .map_err(DawnlandError::Unknown)?;
-
     let is_global = instance_id.is_none();
 
     if let Some(inst_id) = instance_id {
@@ -1029,38 +1080,16 @@ async fn list_screenshots_in_base(
             authorized_dirs.push(d);
         }
         items.append(&mut inst_items);
-    } else if tokio::fs::try_exists(&versions_dir).await.unwrap_or(false) {
-        let mut entries = tokio::fs::read_dir(&versions_dir).await?;
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let inst_name = entry.file_name().to_string_lossy().to_string();
-            let Ok(meta) = entry.metadata().await else {
-                continue;
-            };
-            if !meta.is_dir() {
-                continue;
-            }
-            if !is_safe_or_existing_instance_id(&inst_name, &versions_dir).await {
-                continue;
-            }
-            match scan_instance_screenshots_in_base(base_dir, &thumbs_dir, &inst_name, &favorites)
-                .await
-            {
-                Ok((maybe_dir, mut inst_items)) => {
-                    if let Some(d) = maybe_dir {
-                        authorized_dirs.push(d);
-                    }
-                    items.append(&mut inst_items);
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        target: "dawnland_launcher_lib::screenshots",
-                        "Failed to scan screenshots for instance {}: {}",
-                        inst_name,
-                        err
-                    );
-                }
-            }
-        }
+    } else {
+        scan_all_instance_screenshots(
+            base_dir,
+            &thumbs_dir,
+            &versions_dir,
+            &favorites,
+            &mut authorized_dirs,
+            &mut items,
+        )
+        .await?;
     }
 
     items.sort_by(|a, b| {
@@ -1299,6 +1328,100 @@ pub async fn reveal_screenshot(instance_id: String, filename: String) -> Result<
     Ok(())
 }
 
+async fn resolve_export_sources(
+    base_dir: &Path,
+    items: Vec<ScreenshotRef>,
+) -> (Vec<(ScreenshotRef, PathBuf)>, Vec<ScreenshotOpError>, bool) {
+    let mut resolved_items = Vec::with_capacity(items.len());
+    let mut pre_failed = Vec::new();
+    let mut distinct_instances = HashSet::new();
+
+    for item in items {
+        match resolve_screenshot_path_in_base(base_dir, &item.instance_id, &item.filename).await {
+            Ok((_, path)) => {
+                distinct_instances.insert(item.instance_id.clone());
+                resolved_items.push((item, path));
+            }
+            Err(err) => pre_failed.push(ScreenshotOpError {
+                instance_id: item.instance_id,
+                filename: item.filename,
+                error: err.to_string(),
+            }),
+        }
+    }
+
+    (resolved_items, pre_failed, distinct_instances.len() > 1)
+}
+
+async fn pick_export_target_dir(
+    app: &tauri::AppHandle,
+    dialog_title: Option<&str>,
+) -> Result<Option<PathBuf>, DawnlandError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut dialog = app.dialog().file();
+    if let Some(title) = dialog_title.map(str::trim).filter(|s| !s.is_empty()) {
+        dialog = dialog.set_title(title);
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&window);
+    }
+    dialog.pick_folder(move |folder_path| {
+        let _ = tx.send(folder_path);
+    });
+
+    let picked = rx.await.map_err(|_| {
+        DawnlandError::Unknown("Folder picker channel closed unexpectedly".to_string())
+    })?;
+    let Some(folder_path) = picked else {
+        return Ok(None);
+    };
+
+    folder_path
+        .into_path()
+        .map(Some)
+        .map_err(|e| DawnlandError::Unknown(format!("Selected export directory is not accessible: {e}")))
+}
+
+async fn load_existing_export_keys(target_dir: &Path) -> HashSet<String> {
+    let mut used_names = HashSet::new();
+    let Ok(mut entries) = tokio::fs::read_dir(target_dir).await else {
+        return used_names;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let existing = entry.file_name().to_string_lossy().to_string();
+        used_names.insert(export_name_key(&existing));
+    }
+    used_names
+}
+
+async fn copy_resolved_screenshots(
+    target_dir: &Path,
+    resolved_items: Vec<(ScreenshotRef, PathBuf)>,
+    multi_instance: bool,
+    used_names: &mut HashSet<String>,
+    failed: &mut Vec<ScreenshotOpError>,
+) -> usize {
+    let mut exported_count = 0usize;
+    for (item, src_path) in resolved_items {
+        let dest_path = resolve_export_filename(
+            target_dir,
+            &item.instance_id,
+            &item.filename,
+            multi_instance,
+            used_names,
+        );
+        match copy_file_atomic(&src_path, &dest_path).await {
+            Ok(()) => exported_count += 1,
+            Err(err) => failed.push(ScreenshotOpError {
+                instance_id: item.instance_id,
+                filename: item.filename,
+                error: format!("Failed to export screenshot: {err}"),
+            }),
+        }
+    }
+    exported_count
+}
+
 #[tauri::command]
 pub async fn export_screenshots(
     app: tauri::AppHandle,
@@ -1314,32 +1437,13 @@ pub async fn export_screenshots(
         });
     }
 
-    let base_dir = get_minecraft_base();
-    let mut resolved_items: Vec<(ScreenshotRef, PathBuf)> = Vec::with_capacity(items.len());
-    let mut pre_failed: Vec<ScreenshotOpError> = Vec::new();
-    let mut distinct_instances = HashSet::new();
-
-    for item in items {
-        match resolve_screenshot_path_in_base(base_dir, &item.instance_id, &item.filename).await {
-            Ok((_, path)) => {
-                distinct_instances.insert(item.instance_id.clone());
-                resolved_items.push((item, path));
-            }
-            Err(err) => {
-                pre_failed.push(ScreenshotOpError {
-                    instance_id: item.instance_id,
-                    filename: item.filename,
-                    error: err.to_string(),
-                });
-            }
-        }
-    }
-
+    let (resolved_items, mut failed, multi_instance) =
+        resolve_export_sources(get_minecraft_base(), items).await;
     if resolved_items.is_empty() {
         return Ok(ExportScreenshotsResult {
             cancelled: false,
             exported_count: 0,
-            failed: pre_failed,
+            failed,
             target_dir: None,
         });
     }
@@ -1357,26 +1461,7 @@ pub async fn export_screenshots(
     }
     let _picker_guard = ExportPickerGuard;
 
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let mut dialog = app.dialog().file();
-    if let Some(title) = dialog_title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        dialog = dialog.set_title(title);
-    }
-    if let Some(window) = app.get_webview_window("main") {
-        dialog = dialog.set_parent(&window);
-    }
-    dialog.pick_folder(move |folder_path| {
-        let _ = tx.send(folder_path);
-    });
-
-    let picked = rx.await.map_err(|_| {
-        DawnlandError::Unknown("Folder picker channel closed unexpectedly".to_string())
-    })?;
-    let Some(folder_path) = picked else {
+    let Some(target_dir) = pick_export_target_dir(&app, dialog_title.as_deref()).await? else {
         return Ok(ExportScreenshotsResult {
             cancelled: true,
             exported_count: 0,
@@ -1385,47 +1470,15 @@ pub async fn export_screenshots(
         });
     };
 
-    let target_dir = folder_path.into_path().map_err(|e| {
-        DawnlandError::Unknown(format!("Selected export directory is not accessible: {e}"))
-    })?;
-
-    let multi_instance = distinct_instances.len() > 1;
-    let mut used_names = HashSet::new();
-    if let Ok(mut entries) = tokio::fs::read_dir(&target_dir).await {
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let existing = entry.file_name().to_string_lossy().to_string();
-            let key = if cfg!(any(target_os = "windows", target_os = "macos")) {
-                existing.to_ascii_lowercase()
-            } else {
-                existing
-            };
-            used_names.insert(key);
-        }
-    }
-    let mut exported_count = 0usize;
-    let mut failed = pre_failed;
-
-    for (item, src_path) in resolved_items {
-        let dest_path = resolve_export_filename(
-            &target_dir,
-            &item.instance_id,
-            &item.filename,
-            multi_instance,
-            &mut used_names,
-        );
-        match copy_file_atomic(&src_path, &dest_path).await {
-            Ok(()) => {
-                exported_count += 1;
-            }
-            Err(err) => {
-                failed.push(ScreenshotOpError {
-                    instance_id: item.instance_id,
-                    filename: item.filename,
-                    error: format!("Failed to export screenshot: {err}"),
-                });
-            }
-        }
-    }
+    let mut used_names = load_existing_export_keys(&target_dir).await;
+    let exported_count = copy_resolved_screenshots(
+        &target_dir,
+        resolved_items,
+        multi_instance,
+        &mut used_names,
+        &mut failed,
+    )
+    .await;
 
     tracing::info!(
         target: "dawnland_launcher_lib::screenshots",
@@ -1692,5 +1745,82 @@ mod tests {
             p4.file_name().unwrap().to_string_lossy(),
             "Tech_Pack_shot (1).png"
         );
+    }
+
+    #[tokio::test]
+    async fn test_list_and_scan_screenshots_in_base_favorites_and_invalid_id() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join(".minecraft");
+        let db = ScreenshotsDb::new(tmp.path().join("screenshots.db"))
+            .await
+            .unwrap();
+
+        let p_a1 = base.join("versions/Alpha/screenshots/2026-12-10_10.00.00.png");
+        let p_a2 = base.join("versions/Alpha/screenshots/2026-12-12_10.00.00.png");
+        let p_ignored = base.join("versions/Alpha/screenshots/readme.txt");
+        let p_b1 = base.join("versions/Beta/screenshots/2026-12-11_10.00.00.png");
+        write_test_png(&p_a1, 16, 16);
+        write_test_png(&p_a2, 32, 32);
+        std::fs::write(&p_ignored, b"not an image").unwrap();
+        write_test_png(&p_b1, 24, 24);
+
+        db.set_favorite("Alpha".to_string(), "2026-12-12_10.00.00.png".to_string(), true)
+            .await
+            .unwrap();
+
+        // Global list scans both instances and sorts newest first
+        let (dirs_all, items_all, is_global_all) =
+            list_screenshots_in_base(&base, &db, None).await.unwrap();
+        assert!(is_global_all);
+        assert!(dirs_all.len() >= 3);
+        assert_eq!(items_all.len(), 3);
+        assert_eq!(items_all[0].filename, "2026-12-12_10.00.00.png");
+        assert!(items_all[0].is_favorite);
+        assert_eq!(items_all[1].instance_id, "Beta");
+        assert!(!items_all[1].is_favorite);
+        assert_eq!(items_all[2].filename, "2026-12-10_10.00.00.png");
+
+        // Scoped list returns only requested instance
+        let (_, items_alpha, is_global_alpha) = list_screenshots_in_base(&base, &db, Some("Alpha"))
+            .await
+            .unwrap();
+        assert!(!is_global_alpha);
+        assert_eq!(items_alpha.len(), 2);
+
+        // Traversal instance ID is rejected
+        assert!(list_screenshots_in_base(&base, &db, Some("../evil"))
+            .await
+            .is_err());
+
+        // Missing screenshots directory yields empty list cleanly
+        let (_, empty_items, _) = list_screenshots_in_base(&base, &db, Some("NoSuchPack"))
+            .await
+            .unwrap();
+        assert!(empty_items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_delete_and_favorite_cleanup_flow() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join(".minecraft");
+        let db = ScreenshotsDb::new(tmp.path().join("screenshots.db"))
+            .await
+            .unwrap();
+        let p = base.join("versions/Pack/screenshots/shot.png");
+        write_test_png(&p, 16, 16);
+        db.set_favorite("Pack".to_string(), "shot.png".to_string(), true)
+            .await
+            .unwrap();
+        let thumbs_dir = get_thumbnail_cache_dir(&base);
+        let favorites = db.list_favorites(Some("Pack".to_string())).await.unwrap();
+        let (maybe_dir, scanned) =
+            scan_instance_screenshots_in_base(&base, &thumbs_dir, "Pack", &favorites)
+                .await
+                .unwrap();
+        assert!(maybe_dir.is_some());
+        assert_eq!(scanned.len(), 1);
+        assert!(scanned[0].is_favorite);
+        assert_eq!(scanned[0].width, Some(16));
+        assert_eq!(scanned[0].height, Some(16));
     }
 }

@@ -949,30 +949,13 @@ pub async fn install_vanilla_version(
     };
 
     let is_dep = is_dependency.unwrap_or(false);
-    if !is_dep {
-        if let Some(running_state) = app.try_state::<crate::core::launcher::RunningInstances>() {
-            if running_state.is_instance_running(&instance_id).await {
-                return Err("GAME_IS_RUNNING".to_string());
-            }
-        }
-    }
-
-    if task_manager.is_instance_busy(&instance_id).await {
-        return Err(format!("CONFLICTING_TASK:{}", instance_id));
-    }
-
-    if let Ok(all_tasks) = task_manager.load_history().await {
-        for t in all_tasks {
-            if t.status.is_active()
-                && t.task_type
-                    .instance_id()
-                    .as_deref()
-                    .is_some_and(|id| id.eq_ignore_ascii_case(&instance_id))
-            {
-                return Err(format!("CONFLICTING_TASK:{}", t.task_type.name()));
-            }
-        }
-    }
+    crate::core::mod_loader::ensure_instance_install_allowed(
+        &app,
+        &task_manager,
+        &instance_id,
+        !is_dep,
+    )
+    .await?;
 
     // Pre-create instance directory and dlml.json so frontend can detect it immediately
     let base_dir = crate::core::mojang::get_minecraft_base();

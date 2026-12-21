@@ -25,21 +25,43 @@ let listenerPromise: Promise<void> | null = null;
 
 async function ensureProgressListener(): Promise<void> {
   if (unlistenProgress) return;
-  if (!listenerPromise) {
-    listenerPromise = listen<StorageScanProgress>('storage-scan-progress', (event) => {
-      scanProgress.value = event.payload;
+  listenerPromise ??= listen<StorageScanProgress>('storage-scan-progress', (event) => {
+    scanProgress.value = event.payload;
+  })
+    .then((unlisten) => {
+      unlistenProgress = unlisten;
     })
-      .then((unlisten) => {
-        unlistenProgress = unlisten;
-      })
-      .catch((err) => {
-        logger.warn('Failed to register storage-scan-progress listener:', err);
-      })
-      .finally(() => {
-        listenerPromise = null;
-      });
-  }
+    .catch((err) => {
+      logger.warn('Failed to register storage-scan-progress listener:', err);
+    })
+    .finally(() => {
+      listenerPromise = null;
+    });
   await listenerPromise;
+}
+
+async function cleanCategories(categories: CleanableCategoryId[]): Promise<StorageCleanReport> {
+  const report = await invoke<StorageCleanReport>('clean_storage_categories', { categories });
+  logger.info(`Storage cleanup finished: freed=${report.freedBytes}, removed=${report.removedFiles}`);
+  return report;
+}
+
+async function deleteItem(target: DeleteStorageTarget): Promise<DeleteStorageItemResult> {
+  const result = await invoke<DeleteStorageItemResult>('delete_storage_item', { target });
+  logger.info(`Deleted storage item: freed=${result.freedBytes}`);
+  return result;
+}
+
+async function compactDatabases(clearFinishedTasks: boolean): Promise<DatabaseCompactReport> {
+  const report = await invoke<DatabaseCompactReport>('compact_storage_databases', {
+    clearFinishedTasks,
+  });
+  logger.info(`Database compaction finished: freed=${report.freedBytes}`);
+  return report;
+}
+
+async function openPath(path: string): Promise<void> {
+  await invoke<void>('open_storage_path', { path });
 }
 
 export function useStorageOverview() {
@@ -63,30 +85,6 @@ export function useStorageOverview() {
       isScanning.value = false;
       scanProgress.value = null;
     }
-  }
-
-  async function cleanCategories(categories: CleanableCategoryId[]): Promise<StorageCleanReport> {
-    const report = await invoke<StorageCleanReport>('clean_storage_categories', { categories });
-    logger.info(`Storage cleanup finished: freed=${report.freedBytes}, removed=${report.removedFiles}`);
-    return report;
-  }
-
-  async function deleteItem(target: DeleteStorageTarget): Promise<DeleteStorageItemResult> {
-    const result = await invoke<DeleteStorageItemResult>('delete_storage_item', { target });
-    logger.info(`Deleted storage item: freed=${result.freedBytes}`);
-    return result;
-  }
-
-  async function compactDatabases(clearFinishedTasks: boolean): Promise<DatabaseCompactReport> {
-    const report = await invoke<DatabaseCompactReport>('compact_storage_databases', {
-      clearFinishedTasks,
-    });
-    logger.info(`Database compaction finished: freed=${report.freedBytes}`);
-    return report;
-  }
-
-  async function openPath(path: string): Promise<void> {
-    await invoke<void>('open_storage_path', { path });
   }
 
   return {

@@ -473,184 +473,215 @@ async fn resolve_storage_roots(app: &AppHandle) -> StorageRoots {
     }
 }
 
-fn build_storage_overview_blocking(
-    roots: &StorageRoots,
-    running_instances: &HashSet<String>,
-    running_java_paths: &[PathBuf],
-    ai_engine_busy: bool,
-    on_stage: impl Fn(&str, u8, u8),
-) -> StorageOverview {
-    let total_stages = 6u8;
-    let mut ledger = PhysicalLedger::default();
+impl SizeBucket {
+    fn add_bucket(&mut self, other: &SizeBucket) {
+        self.logical = self.logical.saturating_add(other.logical);
+        self.physical = self.physical.saturating_add(other.physical);
+        self.files = self.files.saturating_add(other.files);
+    }
+}
 
-    let running_lower: HashSet<String> = running_instances
-        .iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
-    let running_java_canon: Vec<PathBuf> = running_java_paths
-        .iter()
-        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
-        .collect();
+struct InstanceScanBuckets {
+    instances: SizeBucket,
+    logs: SizeBucket,
+    crashes: SizeBucket,
+    natives: SizeBucket,
+}
 
-    // Stage 1: Instances (.minecraft/versions/*) + root .minecraft/logs & crash-reports
-    on_stage("instances", 1, total_stages);
-    let versions_dir = roots.minecraft_base.join("versions");
-    let mut instances_bucket = SizeBucket::default();
-    let mut instance_logs_bucket = SizeBucket::default();
-    let mut instance_crashes_bucket = SizeBucket::default();
-    let mut instance_natives_bucket = SizeBucket::default();
-    let mut instances = Vec::new();
+fn scan_single_instance_overview(
+    inst_dir: &Path,
+    id: String,
+    is_running: bool,
+    ledger: &mut PhysicalLedger,
+    buckets: &mut InstanceScanBuckets,
+) -> InstanceStorageItem {
+    let display_name = read_instance_display_name(inst_dir, &id);
+    let mut inst_logical = 0u64;
+    let mut inst_files = 0u64;
+    let mut inst_logs = 0u64;
+    let mut inst_crashes = 0u64;
+    let mut inst_natives = 0u64;
+    let mut inst_id_counts: HashMap<(u64, u64), (u64, u64, u64)> = HashMap::new();
+    let mut inst_unidentified_bytes = 0u64;
 
-    if versions_dir.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(&versions_dir) {
-            for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() || !ft.is_dir() {
-                    continue;
-                }
-                let id = entry.file_name().to_string_lossy().to_string();
-                let inst_dir = entry.path();
-                let display_name = read_instance_display_name(&inst_dir, &id);
-                let is_running = running_lower.contains(&id.to_ascii_lowercase());
+    for sub in WalkDir::new(inst_dir).follow_links(false).into_iter().flatten() {
+        if !sub.file_type().is_file() {
+            continue;
+        }
+        let path = sub.path();
+        let fallback = sub.metadata().map(|m| m.len()).unwrap_or(0);
+        let Ok(rel) = path.strip_prefix(inst_dir) else {
+            continue;
+        };
+        let top_comp = rel
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase());
 
-                let mut inst_logical = 0u64;
-                let mut inst_files = 0u64;
-                let mut inst_logs = 0u64;
-                let mut inst_crashes = 0u64;
-                let mut inst_natives = 0u64;
-                // (volume_id, file_id) -> (count_inside_instance, os_nlink, file_size)
-                let mut inst_id_counts: HashMap<(u64, u64), (u64, u64, u64)> = HashMap::new();
-                let mut inst_unidentified_bytes = 0u64;
-
-                for sub in WalkDir::new(&inst_dir).follow_links(false).into_iter().flatten() {
-                    if !sub.file_type().is_file() {
-                        continue;
+        match top_comp.as_deref() {
+            Some("logs") => {
+                let (logical, _) = buckets.logs.record(ledger, path, fallback);
+                inst_logs = inst_logs.saturating_add(logical);
+            }
+            Some("crash-reports") => {
+                let (logical, _) = buckets.crashes.record(ledger, path, fallback);
+                inst_crashes = inst_crashes.saturating_add(logical);
+            }
+            Some("natives") => {
+                let (logical, _) = buckets.natives.record(ledger, path, fallback);
+                inst_natives = inst_natives.saturating_add(logical);
+            }
+            _ => {
+                let (logical, _) = buckets.instances.record(ledger, path, fallback);
+                inst_logical = inst_logical.saturating_add(logical);
+                inst_files = inst_files.saturating_add(1);
+                match file_identity(path) {
+                    Ok(fid) if !(fid.volume_id == 0 && fid.file_id == 0) => {
+                        let entry = inst_id_counts
+                            .entry((fid.volume_id, fid.file_id))
+                            .or_insert((0, fid.nlink, fid.size));
+                        entry.0 = entry.0.saturating_add(1);
                     }
-                    let path = sub.path();
-                    let fallback = sub.metadata().map(|m| m.len()).unwrap_or(0);
-                    let rel = match path.strip_prefix(&inst_dir) {
-                        Ok(r) => r,
-                        Err(_) => continue,
-                    };
-                    let top_comp = rel
-                        .components()
-                        .next()
-                        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase());
-
-                    match top_comp.as_deref() {
-                        Some("logs") => {
-                            let (logical, _) = instance_logs_bucket.record(&mut ledger, path, fallback);
-                            inst_logs = inst_logs.saturating_add(logical);
-                        }
-                        Some("crash-reports") => {
-                            let (logical, _) = instance_crashes_bucket.record(&mut ledger, path, fallback);
-                            inst_crashes = inst_crashes.saturating_add(logical);
-                        }
-                        Some("natives") => {
-                            let (logical, _) = instance_natives_bucket.record(&mut ledger, path, fallback);
-                            inst_natives = inst_natives.saturating_add(logical);
-                        }
-                        _ => {
-                            let (logical, _) = instances_bucket.record(&mut ledger, path, fallback);
-                            inst_logical = inst_logical.saturating_add(logical);
-                            inst_files = inst_files.saturating_add(1);
-                            match file_identity(path) {
-                                Ok(fid) if !(fid.volume_id == 0 && fid.file_id == 0) => {
-                                    let entry = inst_id_counts
-                                        .entry((fid.volume_id, fid.file_id))
-                                        .or_insert((0, fid.nlink, fid.size));
-                                    entry.0 = entry.0.saturating_add(1);
-                                }
-                                _ => {
-                                    inst_unidentified_bytes = inst_unidentified_bytes.saturating_add(logical);
-                                }
-                            }
-                        }
+                    _ => {
+                        inst_unidentified_bytes = inst_unidentified_bytes.saturating_add(logical);
                     }
                 }
-
-                let mut exclusive_bytes = inst_unidentified_bytes;
-                for (count_in_inst, os_nlink, size) in inst_id_counts.values() {
-                    if *os_nlink <= 1 || *count_in_inst >= *os_nlink {
-                        exclusive_bytes = exclusive_bytes.saturating_add(*size);
-                    }
-                }
-                exclusive_bytes = exclusive_bytes.min(inst_logical);
-                let shared_bytes = inst_logical.saturating_sub(exclusive_bytes);
-                let cleanable = inst_logs
-                    .saturating_add(inst_crashes)
-                    .saturating_add(inst_natives);
-
-                instances.push(InstanceStorageItem {
-                    id,
-                    display_name,
-                    logical_bytes: inst_logical,
-                    exclusive_reclaimable_bytes: exclusive_bytes,
-                    shared_hardlink_bytes: shared_bytes,
-                    cleanable_bytes: cleanable,
-                    logs_bytes: inst_logs,
-                    crash_reports_bytes: inst_crashes,
-                    natives_bytes: inst_natives,
-                    file_count: inst_files,
-                    is_running,
-                    path: clean_display_path(&inst_dir),
-                });
             }
         }
     }
-    instances.sort_by(|a, b| b.logical_bytes.cmp(&a.logical_bytes).then_with(|| a.display_name.cmp(&b.display_name)));
 
-    // Root .minecraft/logs & .minecraft/crash-reports
-    scan_dir_into_bucket(&roots.minecraft_base.join("logs"), &mut ledger, &mut instance_logs_bucket);
-    scan_dir_into_bucket(
-        &roots.minecraft_base.join("crash-reports"),
-        &mut ledger,
-        &mut instance_crashes_bucket,
-    );
+    let exclusive_raw = inst_id_counts
+        .values()
+        .filter(|(count_in_inst, os_nlink, _)| *os_nlink <= 1 || *count_in_inst >= *os_nlink)
+        .fold(inst_unidentified_bytes, |acc, (_, _, size)| acc.saturating_add(*size));
+    let exclusive_bytes = exclusive_raw.min(inst_logical);
+    let shared_bytes = inst_logical.saturating_sub(exclusive_bytes);
+    let cleanable = inst_logs
+        .saturating_add(inst_crashes)
+        .saturating_add(inst_natives);
 
-    // Stage 2: Shared game files (.minecraft/assets, libraries) + global_assets
-    on_stage("shared_game_files", 2, total_stages);
-    let mut shared_game_bucket = SizeBucket::default();
-    let assets_dir = roots.minecraft_base.join("assets");
-    let libraries_dir = roots.minecraft_base.join("libraries");
-    scan_dir_into_bucket(&assets_dir, &mut ledger, &mut shared_game_bucket);
-    scan_dir_into_bucket(&libraries_dir, &mut ledger, &mut shared_game_bucket);
+    InstanceStorageItem {
+        id,
+        display_name,
+        logical_bytes: inst_logical,
+        exclusive_reclaimable_bytes: exclusive_bytes,
+        shared_hardlink_bytes: shared_bytes,
+        cleanable_bytes: cleanable,
+        logs_bytes: inst_logs,
+        crash_reports_bytes: inst_crashes,
+        natives_bytes: inst_natives,
+        file_count: inst_files,
+        is_running,
+        path: clean_display_path(inst_dir),
+    }
+}
 
-    let global_assets_dir = roots.minecraft_base.join("global_assets");
-    let mut global_assets_bucket = SizeBucket::default();
-    scan_dir_into_bucket(&global_assets_dir, &mut ledger, &mut global_assets_bucket);
-
-    // Stage 3: Global mod cache pool (.dawnland/pools/objects) + GC estimate
-    on_stage("mod_pool", 3, total_stages);
-    let pools_dir = roots.dawnland_dir.join("pools");
-    let mut mod_pool_bucket = SizeBucket::default();
-    scan_dir_into_bucket(&pools_dir, &mut ledger, &mut mod_pool_bucket);
-
-    let cache_paths = CachePaths {
-        dawnland_dir: roots.dawnland_dir.clone(),
-        minecraft_base: roots.minecraft_base.clone(),
+fn scan_all_instances_overview(
+    versions_dir: &Path,
+    running_lower: &HashSet<String>,
+    ledger: &mut PhysicalLedger,
+) -> (InstanceScanBuckets, Vec<InstanceStorageItem>) {
+    let mut buckets = InstanceScanBuckets {
+        instances: SizeBucket::default(),
+        logs: SizeBucket::default(),
+        crashes: SizeBucket::default(),
+        natives: SizeBucket::default(),
     };
-    let gc_estimate = estimate_reclaimable_gc(&cache_paths);
+    let mut instances = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(versions_dir) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().to_string();
+            let is_running = running_lower.contains(&id.to_ascii_lowercase());
+            instances.push(scan_single_instance_overview(
+                &entry.path(),
+                id,
+                is_running,
+                ledger,
+                &mut buckets,
+            ));
+        }
+    }
+    instances.sort_by(|a, b| {
+        b.logical_bytes
+            .cmp(&a.logical_bytes)
+            .then_with(|| a.display_name.cmp(&b.display_name))
+    });
+    (buckets, instances)
+}
 
-    // Stage 4: Caches, temp files, launcher logs, backgrounds
-    on_stage("caches_and_logs", 4, total_stages);
-    let mut temp_bucket = SizeBucket::default();
-    let temp_dir = roots.dawnland_dir.join("temp");
-    scan_dir_into_bucket(&temp_dir, &mut ledger, &mut temp_bucket);
+struct CachesAndLogsScan {
+    temp: SizeBucket,
+    caches: SizeBucket,
+    mod_cache: SizeBucket,
+    version_cache: SizeBucket,
+    screenshot_thumbs: SizeBucket,
+    launcher_logs: SizeBucket,
+    launcher_logs_reclaimable: u64,
+    active_bg: SizeBucket,
+    stale_bg: SizeBucket,
+}
 
-    let mut caches_bucket = SizeBucket::default();
-    let mut mod_cache_bucket = SizeBucket::default();
-    let mut version_cache_bucket = SizeBucket::default();
-    let mut screenshot_thumbs_bucket = SizeBucket::default();
+fn scan_backgrounds_overview(
+    app_data_dir: &Path,
+    ledger: &mut PhysicalLedger,
+    active_bg: &mut SizeBucket,
+    stale_bg: &mut SizeBucket,
+    caches: &mut SizeBucket,
+) {
+    let bg_config = read_active_background_config(app_data_dir);
+    let bg_config_unreadable = if let ActiveBackgroundConfig::Unreadable(ref reason) = bg_config {
+        tracing::warn!(
+            "Skipping stale background classification because background.json could not be read/parsed: {}",
+            reason
+        );
+        true
+    } else {
+        false
+    };
+    let bg_dir = backgrounds_dir_from_root(app_data_dir);
+    let Ok(entries) = std::fs::read_dir(&bg_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let fallback = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let fname = entry.file_name().to_string_lossy().to_string();
+        let is_protected = bg_config_unreadable
+            || matches!(&bg_config, ActiveBackgroundConfig::Active(active) if active == &fname);
+        if is_protected {
+            active_bg.record(ledger, &path, fallback);
+        } else {
+            let (l, p) = stale_bg.record(ledger, &path, fallback);
+            caches.logical = caches.logical.saturating_add(l);
+            caches.physical = caches.physical.saturating_add(p);
+            caches.files = caches.files.saturating_add(1);
+        }
+    }
+}
 
-    let mod_cache_dir = roots.minecraft_base.join(".mod_cache");
-    scan_dir_into_bucket(&mod_cache_dir, &mut ledger, &mut mod_cache_bucket);
-    caches_bucket.logical = caches_bucket.logical.saturating_add(mod_cache_bucket.logical);
-    caches_bucket.physical = caches_bucket.physical.saturating_add(mod_cache_bucket.physical);
-    caches_bucket.files = caches_bucket.files.saturating_add(mod_cache_bucket.files);
+fn scan_caches_and_logs_overview(roots: &StorageRoots, ledger: &mut PhysicalLedger) -> CachesAndLogsScan {
+    let mut temp = SizeBucket::default();
+    scan_dir_into_bucket(&roots.dawnland_dir.join("temp"), ledger, &mut temp);
 
+    let mut caches = SizeBucket::default();
+    let mut mod_cache = SizeBucket::default();
+    scan_dir_into_bucket(&roots.minecraft_base.join(".mod_cache"), ledger, &mut mod_cache);
+    caches.add_bucket(&mod_cache);
+
+    let mut version_cache = SizeBucket::default();
+    let mut screenshot_thumbs = SizeBucket::default();
     let thumb_dir = get_thumbnail_cache_dir(&roots.minecraft_base);
     let dawnland_cache_dir = roots.dawnland_dir.join("cache");
     if dawnland_cache_dir.is_dir() {
@@ -660,21 +691,19 @@ fn build_storage_overview_blocking(
             }
             let path = sub.path();
             let fallback = sub.metadata().map(|m| m.len()).unwrap_or(0);
-            if path_is_inside(path, &thumb_dir) {
-                let (l, p) = screenshot_thumbs_bucket.record(&mut ledger, path, fallback);
-                caches_bucket.logical = caches_bucket.logical.saturating_add(l);
-                caches_bucket.physical = caches_bucket.physical.saturating_add(p);
-                caches_bucket.files = caches_bucket.files.saturating_add(1);
+            let target = if path_is_inside(path, &thumb_dir) {
+                &mut screenshot_thumbs
             } else {
-                let (l, p) = version_cache_bucket.record(&mut ledger, path, fallback);
-                caches_bucket.logical = caches_bucket.logical.saturating_add(l);
-                caches_bucket.physical = caches_bucket.physical.saturating_add(p);
-                caches_bucket.files = caches_bucket.files.saturating_add(1);
-            }
+                &mut version_cache
+            };
+            let (l, p) = target.record(ledger, path, fallback);
+            caches.logical = caches.logical.saturating_add(l);
+            caches.physical = caches.physical.saturating_add(p);
+            caches.files = caches.files.saturating_add(1);
         }
     }
 
-    let mut launcher_logs_bucket = SizeBucket::default();
+    let mut launcher_logs = SizeBucket::default();
     let mut launcher_logs_reclaimable = 0u64;
     let launcher_logs_dir = roots.dawnland_dir.join("logs");
     if launcher_logs_dir.is_dir() {
@@ -684,83 +713,119 @@ fn build_storage_overview_blocking(
             }
             let path = sub.path();
             let fallback = sub.metadata().map(|m| m.len()).unwrap_or(0);
-            let (logical, _) = launcher_logs_bucket.record(&mut ledger, path, fallback);
-            let fname = sub.file_name().to_string_lossy();
-            if !is_today_active_launcher_log(&fname) {
+            let (logical, _) = launcher_logs.record(ledger, path, fallback);
+            if !is_today_active_launcher_log(&sub.file_name().to_string_lossy()) {
                 launcher_logs_reclaimable = launcher_logs_reclaimable.saturating_add(logical);
             }
         }
     }
 
-    // app_data_dir/backgrounds (active vs unreferenced)
-    let mut active_bg_bucket = SizeBucket::default();
-    let mut stale_bg_bucket = SizeBucket::default();
+    let mut active_bg = SizeBucket::default();
+    let mut stale_bg = SizeBucket::default();
     if let Some(ref app_data_dir) = roots.app_data_dir {
-        let bg_config = read_active_background_config(app_data_dir);
-        let bg_config_unreadable = match &bg_config {
-            ActiveBackgroundConfig::Unreadable(reason) => {
-                tracing::warn!(
-                    "Skipping stale background classification because background.json could not be read/parsed: {}",
-                    reason
-                );
-                true
-            }
-            _ => false,
-        };
-        let bg_dir = backgrounds_dir_from_root(app_data_dir);
-        if bg_dir.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&bg_dir) {
-                for entry in entries.flatten() {
-                    let Ok(ft) = entry.file_type() else {
-                        continue;
-                    };
-                    if ft.is_symlink() || !ft.is_file() {
-                        continue;
-                    }
-                    let path = entry.path();
-                    let fallback = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    let fname = entry.file_name().to_string_lossy().to_string();
-                    let is_protected = bg_config_unreadable
-                        || matches!(&bg_config, ActiveBackgroundConfig::Active(active) if active == &fname);
-                    if is_protected {
-                        active_bg_bucket.record(&mut ledger, &path, fallback);
-                    } else {
-                        let (l, p) = stale_bg_bucket.record(&mut ledger, &path, fallback);
-                        caches_bucket.logical = caches_bucket.logical.saturating_add(l);
-                        caches_bucket.physical = caches_bucket.physical.saturating_add(p);
-                        caches_bucket.files = caches_bucket.files.saturating_add(1);
-                    }
-                }
-            }
-        }
+        scan_backgrounds_overview(app_data_dir, ledger, &mut active_bg, &mut stale_bg, &mut caches);
     }
 
-    // Stage 5: Local AI models, AI engine, portable JDKs
-    on_stage("ai_and_java", 5, total_stages);
-    let models_dir = roots.dawnland_dir.join("models");
-    let mut ai_models_bucket = SizeBucket::default();
-    let mut ai_models = Vec::new();
-    if models_dir.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(&models_dir) {
-            for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() || !ft.is_file() {
-                    continue;
-                }
-                let path = entry.path();
-                let fallback = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                let (logical, _) = ai_models_bucket.record(&mut ledger, &path, fallback);
-                ai_models.push(AiModelStorageItem {
-                    filename: entry.file_name().to_string_lossy().to_string(),
-                    size_bytes: logical,
-                    path: clean_display_path(&path),
-                });
+    CachesAndLogsScan {
+        temp,
+        caches,
+        mod_cache,
+        version_cache,
+        screenshot_thumbs,
+        launcher_logs,
+        launcher_logs_reclaimable,
+        active_bg,
+        stale_bg,
+    }
+}
+
+struct AiAndJavaScan {
+    ai_models_bucket: SizeBucket,
+    ai_models: Vec<AiModelStorageItem>,
+    ai_engine_bucket: SizeBucket,
+    ai_engine_log_bucket: SizeBucket,
+    ai_engine: AiEngineStorageItem,
+    jdks_bucket: SizeBucket,
+    jdks: Vec<JdkStorageItem>,
+}
+
+fn scan_ai_models_overview(models_dir: &Path, ledger: &mut PhysicalLedger) -> (SizeBucket, Vec<AiModelStorageItem>) {
+    let mut bucket = SizeBucket::default();
+    let mut items = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(models_dir) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
             }
+            let path = entry.path();
+            let fallback = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let (logical, _) = bucket.record(ledger, &path, fallback);
+            items.push(AiModelStorageItem {
+                filename: entry.file_name().to_string_lossy().to_string(),
+                size_bytes: logical,
+                path: clean_display_path(&path),
+            });
         }
     }
-    ai_models.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes).then_with(|| a.filename.cmp(&b.filename)));
+    items.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes).then_with(|| a.filename.cmp(&b.filename)));
+    (bucket, items)
+}
+
+fn scan_portable_jdks_overview(
+    roots: &StorageRoots,
+    running_java_canon: &[PathBuf],
+    ledger: &mut PhysicalLedger,
+) -> (SizeBucket, Vec<JdkStorageItem>) {
+    let mut jdks_bucket = SizeBucket::default();
+    let mut jdks = Vec::new();
+    let mut jdk_roots: Vec<(&str, PathBuf)> = vec![("default", roots.dawnland_dir.join("runtimes"))];
+    if let Some(ref custom_dir) = roots.custom_java_dir {
+        jdk_roots.push(("custom", custom_dir.clone()));
+    }
+
+    for (source, jdk_root) in jdk_roots {
+        let Ok(entries) = std::fs::read_dir(&jdk_root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let dir_path = entry.path();
+            let mut item_bucket = SizeBucket::default();
+            scan_dir_into_bucket(&dir_path, ledger, &mut item_bucket);
+            jdks_bucket.add_bucket(&item_bucket);
+
+            let canon_dir = std::fs::canonicalize(&dir_path).unwrap_or_else(|_| dir_path.clone());
+            let is_in_use = running_java_canon
+                .iter()
+                .any(|exe| path_is_inside(exe, &canon_dir));
+            jdks.push(JdkStorageItem {
+                name: entry.file_name().to_string_lossy().to_string(),
+                path: clean_display_path(&dir_path),
+                source: source.to_string(),
+                size_bytes: item_bucket.logical,
+                is_in_use,
+            });
+        }
+    }
+    jdks.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes).then_with(|| a.name.cmp(&b.name)));
+    (jdks_bucket, jdks)
+}
+
+fn scan_ai_and_java_overview(
+    roots: &StorageRoots,
+    running_java_canon: &[PathBuf],
+    ai_engine_busy: bool,
+    ledger: &mut PhysicalLedger,
+) -> AiAndJavaScan {
+    let (ai_models_bucket, ai_models) = scan_ai_models_overview(&roots.dawnland_dir.join("models"), ledger);
 
     let engine_dir = roots.dawnland_dir.join("ai_engine");
     let mut ai_engine_bucket = SizeBucket::default();
@@ -773,11 +838,10 @@ fn build_storage_overview_blocking(
             }
             let path = sub.path();
             let fallback = sub.metadata().map(|m| m.len()).unwrap_or(0);
-            let fname = sub.file_name().to_string_lossy();
-            if fname == LLAMA_LOG_FILENAME {
-                ai_engine_log_bucket.record(&mut ledger, path, fallback);
+            if sub.file_name().to_string_lossy() == LLAMA_LOG_FILENAME {
+                ai_engine_log_bucket.record(ledger, path, fallback);
             } else {
-                ai_engine_bucket.record(&mut ledger, path, fallback);
+                ai_engine_bucket.record(ledger, path, fallback);
                 engine_installed = true;
             }
         }
@@ -789,81 +853,49 @@ fn build_storage_overview_blocking(
         is_busy: ai_engine_busy,
         path: clean_display_path(&engine_dir),
     };
+    let (jdks_bucket, jdks) = scan_portable_jdks_overview(roots, running_java_canon, ledger);
 
-    let mut jdks_bucket = SizeBucket::default();
-    let mut jdks = Vec::new();
-    let mut jdk_roots: Vec<(&str, PathBuf)> = vec![("default", roots.dawnland_dir.join("runtimes"))];
-    if let Some(ref custom_dir) = roots.custom_java_dir {
-        jdk_roots.push(("custom", custom_dir.clone()));
+    AiAndJavaScan {
+        ai_models_bucket,
+        ai_models,
+        ai_engine_bucket,
+        ai_engine_log_bucket,
+        ai_engine,
+        jdks_bucket,
+        jdks,
     }
+}
 
-    for (source, jdk_root) in jdk_roots {
-        if !jdk_root.is_dir() {
-            continue;
-        }
-        if let Ok(entries) = std::fs::read_dir(&jdk_root) {
-            for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() || !ft.is_dir() {
-                    continue;
-                }
-                let dir_path = entry.path();
-                let mut item_bucket = SizeBucket::default();
-                scan_dir_into_bucket(&dir_path, &mut ledger, &mut item_bucket);
-                jdks_bucket.logical = jdks_bucket.logical.saturating_add(item_bucket.logical);
-                jdks_bucket.physical = jdks_bucket.physical.saturating_add(item_bucket.physical);
-                jdks_bucket.files = jdks_bucket.files.saturating_add(item_bucket.files);
-
-                let canon_dir = std::fs::canonicalize(&dir_path).unwrap_or_else(|_| dir_path.clone());
-                let is_in_use = running_java_canon
-                    .iter()
-                    .any(|exe| path_is_inside(exe, &canon_dir));
-
-                jdks.push(JdkStorageItem {
-                    name: entry.file_name().to_string_lossy().to_string(),
-                    path: clean_display_path(&dir_path),
-                    source: source.to_string(),
-                    size_bytes: item_bucket.logical,
-                    is_in_use,
-                });
-            }
-        }
-    }
-    jdks.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes).then_with(|| a.name.cmp(&b.name)));
-
-    // Stage 6: Databases, configs, .dawnland/instances, and any remaining files
-    on_stage("databases_and_configs", 6, total_stages);
+fn scan_databases_and_configs_overview(
+    roots: &StorageRoots,
+    active_bg: &SizeBucket,
+    ledger: &mut PhysicalLedger,
+) -> (SizeBucket, Vec<DatabaseStorageItem>, u64, u64) {
     let mut db_config_bucket = SizeBucket::default();
     let mut databases = Vec::new();
-    let mut accounted_dawnland_db_files: HashSet<String> = HashSet::new();
+    let mut accounted: HashSet<String> = HashSet::new();
 
     for (db_id, filename) in SQLITE_DB_FILES {
         let db_path = roots.dawnland_dir.join(filename);
         let wal_path = roots.dawnland_dir.join(format!("{}-wal", filename));
         let shm_path = roots.dawnland_dir.join(format!("{}-shm", filename));
-
-        accounted_dawnland_db_files.insert(filename.to_string());
-        accounted_dawnland_db_files.insert(format!("{}-wal", filename));
-        accounted_dawnland_db_files.insert(format!("{}-shm", filename));
+        accounted.insert(filename.to_string());
+        accounted.insert(format!("{}-wal", filename));
+        accounted.insert(format!("{}-shm", filename));
 
         let mut db_bytes = 0u64;
         let mut wal_shm_bytes = 0u64;
         let exists = db_path.is_file();
         if exists {
             let fallback = std::fs::symlink_metadata(&db_path).map(|m| m.len()).unwrap_or(0);
-            let (l, _) = db_config_bucket.record(&mut ledger, &db_path, fallback);
-            db_bytes = l;
+            db_bytes = db_config_bucket.record(ledger, &db_path, fallback).0;
         }
         for sidecar in [&wal_path, &shm_path] {
             if sidecar.is_file() {
                 let fallback = std::fs::symlink_metadata(sidecar).map(|m| m.len()).unwrap_or(0);
-                let (l, _) = db_config_bucket.record(&mut ledger, sidecar, fallback);
-                wal_shm_bytes = wal_shm_bytes.saturating_add(l);
+                wal_shm_bytes = wal_shm_bytes.saturating_add(db_config_bucket.record(ledger, sidecar, fallback).0);
             }
         }
-
         databases.push(DatabaseStorageItem {
             id: db_id.to_string(),
             filename: filename.to_string(),
@@ -874,100 +906,150 @@ fn build_storage_overview_blocking(
         });
     }
 
-    let mut configs_bytes = active_bg_bucket.logical;
-    let mut configs_file_count = active_bg_bucket.files;
-    db_config_bucket.logical = db_config_bucket.logical.saturating_add(active_bg_bucket.logical);
-    db_config_bucket.physical = db_config_bucket.physical.saturating_add(active_bg_bucket.physical);
-    db_config_bucket.files = db_config_bucket.files.saturating_add(active_bg_bucket.files);
+    let mut configs_bytes = active_bg.logical;
+    let mut configs_file_count = active_bg.files;
+    db_config_bucket.add_bucket(active_bg);
 
-    // Top-level files under .dawnland (all known & custom configs)
-    if roots.dawnland_dir.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(&roots.dawnland_dir) {
-            for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() || !ft.is_file() {
-                    continue;
-                }
-                let fname = entry.file_name().to_string_lossy().to_string();
-                if accounted_dawnland_db_files.contains(&fname) {
-                    continue;
-                }
-                let path = entry.path();
-                let fallback = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                let (l, _) = db_config_bucket.record(&mut ledger, &path, fallback);
-                configs_bytes = configs_bytes.saturating_add(l);
-                configs_file_count = configs_file_count.saturating_add(1);
+    if let Ok(entries) = std::fs::read_dir(&roots.dawnland_dir) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
             }
-        }
-    }
-
-    // .dawnland/instances (server metadata)
-    let dawnland_instances_dir = roots.dawnland_dir.join("instances");
-    if dawnland_instances_dir.is_dir() {
-        let mut srv_bucket = SizeBucket::default();
-        scan_dir_into_bucket(&dawnland_instances_dir, &mut ledger, &mut srv_bucket);
-        db_config_bucket.logical = db_config_bucket.logical.saturating_add(srv_bucket.logical);
-        db_config_bucket.physical = db_config_bucket.physical.saturating_add(srv_bucket.physical);
-        db_config_bucket.files = db_config_bucket.files.saturating_add(srv_bucket.files);
-        configs_bytes = configs_bytes.saturating_add(srv_bucket.logical);
-        configs_file_count = configs_file_count.saturating_add(srv_bucket.files);
-    }
-
-    // app_data_dir/background.json
-    if let Some(ref app_data_dir) = roots.app_data_dir {
-        let bg_cfg = app_data_dir.join(BACKGROUND_CONFIG_FILENAME);
-        if bg_cfg.is_file() {
-            let fallback = std::fs::symlink_metadata(&bg_cfg).map(|m| m.len()).unwrap_or(0);
-            let (l, _) = db_config_bucket.record(&mut ledger, &bg_cfg, fallback);
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if accounted.contains(&fname) {
+                continue;
+            }
+            let fallback = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let (l, _) = db_config_bucket.record(ledger, &entry.path(), fallback);
             configs_bytes = configs_bytes.saturating_add(l);
             configs_file_count = configs_file_count.saturating_add(1);
         }
     }
 
-    // Aggregate Tier 1 cleanable items
-    let logs_and_crashes_logical = launcher_logs_bucket
-        .logical
-        .saturating_add(instance_logs_bucket.logical)
-        .saturating_add(instance_crashes_bucket.logical)
-        .saturating_add(ai_engine_log_bucket.logical);
-    let logs_and_crashes_physical = launcher_logs_bucket
-        .physical
-        .saturating_add(instance_logs_bucket.physical)
-        .saturating_add(instance_crashes_bucket.physical)
-        .saturating_add(ai_engine_log_bucket.physical);
-    let logs_and_crashes_files = launcher_logs_bucket
-        .files
-        .saturating_add(instance_logs_bucket.files)
-        .saturating_add(instance_crashes_bucket.files)
-        .saturating_add(ai_engine_log_bucket.files);
-    let logs_and_crashes_reclaimable = launcher_logs_reclaimable
-        .saturating_add(instance_logs_bucket.logical)
-        .saturating_add(instance_crashes_bucket.logical)
-        .saturating_add(if ai_engine_busy { 0 } else { ai_engine_log_bucket.logical });
+    let dawnland_instances_dir = roots.dawnland_dir.join("instances");
+    if dawnland_instances_dir.is_dir() {
+        let mut srv_bucket = SizeBucket::default();
+        scan_dir_into_bucket(&dawnland_instances_dir, ledger, &mut srv_bucket);
+        db_config_bucket.add_bucket(&srv_bucket);
+        configs_bytes = configs_bytes.saturating_add(srv_bucket.logical);
+        configs_file_count = configs_file_count.saturating_add(srv_bucket.files);
+    }
+
+    if let Some(ref app_data_dir) = roots.app_data_dir {
+        let bg_cfg = app_data_dir.join(BACKGROUND_CONFIG_FILENAME);
+        if bg_cfg.is_file() {
+            let fallback = std::fs::symlink_metadata(&bg_cfg).map(|m| m.len()).unwrap_or(0);
+            let (l, _) = db_config_bucket.record(ledger, &bg_cfg, fallback);
+            configs_bytes = configs_bytes.saturating_add(l);
+            configs_file_count = configs_file_count.saturating_add(1);
+        }
+    }
+
+    (db_config_bucket, databases, configs_bytes, configs_file_count)
+}
+
+fn build_storage_overview_blocking(
+    roots: &StorageRoots,
+    running_instances: &HashSet<String>,
+    running_java_paths: &[PathBuf],
+    ai_engine_busy: bool,
+    on_stage: impl Fn(&str, u8, u8),
+) -> StorageOverview {
+    let total_stages = 6u8;
+    let mut ledger = PhysicalLedger::default();
+    let running_lower: HashSet<String> = running_instances
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let running_java_canon: Vec<PathBuf> = running_java_paths
+        .iter()
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+
+    on_stage("instances", 1, total_stages);
+    let versions_dir = roots.minecraft_base.join("versions");
+    let (mut inst_buckets, instances) =
+        scan_all_instances_overview(&versions_dir, &running_lower, &mut ledger);
+    scan_dir_into_bucket(&roots.minecraft_base.join("logs"), &mut ledger, &mut inst_buckets.logs);
+    scan_dir_into_bucket(
+        &roots.minecraft_base.join("crash-reports"),
+        &mut ledger,
+        &mut inst_buckets.crashes,
+    );
+
+    on_stage("shared_game_files", 2, total_stages);
+    let assets_dir = roots.minecraft_base.join("assets");
+    let mut shared_game_bucket = SizeBucket::default();
+    scan_dir_into_bucket(&assets_dir, &mut ledger, &mut shared_game_bucket);
+    scan_dir_into_bucket(&roots.minecraft_base.join("libraries"), &mut ledger, &mut shared_game_bucket);
+    let global_assets_dir = roots.minecraft_base.join("global_assets");
+    let mut global_assets_bucket = SizeBucket::default();
+    scan_dir_into_bucket(&global_assets_dir, &mut ledger, &mut global_assets_bucket);
+
+    on_stage("mod_pool", 3, total_stages);
+    let pools_dir = roots.dawnland_dir.join("pools");
+    let mut mod_pool_bucket = SizeBucket::default();
+    scan_dir_into_bucket(&pools_dir, &mut ledger, &mut mod_pool_bucket);
+    let gc_estimate = estimate_reclaimable_gc(&CachePaths {
+        dawnland_dir: roots.dawnland_dir.clone(),
+        minecraft_base: roots.minecraft_base.clone(),
+    });
+
+    on_stage("caches_and_logs", 4, total_stages);
+    let cl = scan_caches_and_logs_overview(roots, &mut ledger);
+
+    on_stage("ai_and_java", 5, total_stages);
+    let aj = scan_ai_and_java_overview(roots, &running_java_canon, ai_engine_busy, &mut ledger);
+
+    on_stage("databases_and_configs", 6, total_stages);
+    let (db_config_bucket, databases, configs_bytes, configs_file_count) =
+        scan_databases_and_configs_overview(roots, &cl.active_bg, &mut ledger);
+
+    let logs_and_crashes_logical = cl.launcher_logs.logical
+        .saturating_add(inst_buckets.logs.logical)
+        .saturating_add(inst_buckets.crashes.logical)
+        .saturating_add(aj.ai_engine_log_bucket.logical);
+    let logs_and_crashes_physical = cl.launcher_logs.physical
+        .saturating_add(inst_buckets.logs.physical)
+        .saturating_add(inst_buckets.crashes.physical)
+        .saturating_add(aj.ai_engine_log_bucket.physical);
+    let logs_and_crashes_files = cl.launcher_logs.files
+        .saturating_add(inst_buckets.logs.files)
+        .saturating_add(inst_buckets.crashes.files)
+        .saturating_add(aj.ai_engine_log_bucket.files);
+    let logs_and_crashes_reclaimable = cl.launcher_logs_reclaimable
+        .saturating_add(inst_buckets.logs.logical)
+        .saturating_add(inst_buckets.crashes.logical)
+        .saturating_add(if ai_engine_busy { 0 } else { aj.ai_engine_log_bucket.logical });
 
     let caches_reclaimable = gc_estimate
         .mod_cache_bytes
         .saturating_add(gc_estimate.version_cache_bytes)
-        .saturating_add(screenshot_thumbs_bucket.logical)
-        .saturating_add(stale_bg_bucket.logical)
-        .min(caches_bucket.logical);
-
+        .saturating_add(cl.screenshot_thumbs.logical)
+        .saturating_add(cl.stale_bg.logical)
+        .min(cl.caches.logical);
     let shared_reclaimable = gc_estimate
         .shared_assets_orphan_bytes
         .saturating_add(gc_estimate.shared_libraries_orphan_bytes)
         .min(shared_game_bucket.logical);
-
     let pool_reclaimable = gc_estimate.pool_orphan_bytes.min(mod_pool_bucket.logical);
+
+    let models_dir = roots.dawnland_dir.join("models");
+    let engine_dir = roots.dawnland_dir.join("ai_engine");
+    let dawnland_cache_dir = roots.dawnland_dir.join("cache");
+    let temp_dir = roots.dawnland_dir.join("temp");
+    let launcher_logs_dir = roots.dawnland_dir.join("logs");
 
     let categories = vec![
         StorageCategorySummary {
             id: "instances".to_string(),
-            logical_bytes: instances_bucket.logical,
-            physical_bytes: instances_bucket.physical,
+            logical_bytes: inst_buckets.instances.logical,
+            physical_bytes: inst_buckets.instances.physical,
             reclaimable_bytes: 0,
-            file_count: instances_bucket.files,
+            file_count: inst_buckets.instances.files,
             tier: 3,
             path: clean_display_path(&versions_dir),
             cleanable_id: None,
@@ -994,50 +1076,50 @@ fn build_storage_overview_blocking(
         },
         StorageCategorySummary {
             id: "ai_models".to_string(),
-            logical_bytes: ai_models_bucket.logical,
-            physical_bytes: ai_models_bucket.physical,
-            reclaimable_bytes: ai_models_bucket.logical,
-            file_count: ai_models_bucket.files,
+            logical_bytes: aj.ai_models_bucket.logical,
+            physical_bytes: aj.ai_models_bucket.physical,
+            reclaimable_bytes: aj.ai_models_bucket.logical,
+            file_count: aj.ai_models_bucket.files,
             tier: 2,
             path: clean_display_path(&models_dir),
             cleanable_id: None,
         },
         StorageCategorySummary {
             id: "ai_engine".to_string(),
-            logical_bytes: ai_engine_bucket.logical,
-            physical_bytes: ai_engine_bucket.physical,
-            reclaimable_bytes: ai_engine_bucket.logical,
-            file_count: ai_engine_bucket.files,
+            logical_bytes: aj.ai_engine_bucket.logical,
+            physical_bytes: aj.ai_engine_bucket.physical,
+            reclaimable_bytes: aj.ai_engine_bucket.logical,
+            file_count: aj.ai_engine_bucket.files,
             tier: 2,
             path: clean_display_path(&engine_dir),
             cleanable_id: None,
         },
         StorageCategorySummary {
             id: "portable_jdks".to_string(),
-            logical_bytes: jdks_bucket.logical,
-            physical_bytes: jdks_bucket.physical,
-            reclaimable_bytes: jdks_bucket.logical,
-            file_count: jdks_bucket.files,
+            logical_bytes: aj.jdks_bucket.logical,
+            physical_bytes: aj.jdks_bucket.physical,
+            reclaimable_bytes: aj.jdks_bucket.logical,
+            file_count: aj.jdks_bucket.files,
             tier: 2,
             path: clean_display_path(&roots.dawnland_dir.join("runtimes")),
             cleanable_id: None,
         },
         StorageCategorySummary {
             id: "caches".to_string(),
-            logical_bytes: caches_bucket.logical,
-            physical_bytes: caches_bucket.physical,
+            logical_bytes: cl.caches.logical,
+            physical_bytes: cl.caches.physical,
             reclaimable_bytes: caches_reclaimable,
-            file_count: caches_bucket.files,
+            file_count: cl.caches.files,
             tier: 1,
             path: clean_display_path(&dawnland_cache_dir),
             cleanable_id: Some("caches".to_string()),
         },
         StorageCategorySummary {
             id: "temp_files".to_string(),
-            logical_bytes: temp_bucket.logical,
-            physical_bytes: temp_bucket.physical,
-            reclaimable_bytes: temp_bucket.logical,
-            file_count: temp_bucket.files,
+            logical_bytes: cl.temp.logical,
+            physical_bytes: cl.temp.physical,
+            reclaimable_bytes: cl.temp.logical,
+            file_count: cl.temp.files,
             tier: 1,
             path: clean_display_path(&temp_dir),
             cleanable_id: Some("temp_files".to_string()),
@@ -1054,10 +1136,10 @@ fn build_storage_overview_blocking(
         },
         StorageCategorySummary {
             id: "instance_natives".to_string(),
-            logical_bytes: instance_natives_bucket.logical,
-            physical_bytes: instance_natives_bucket.physical,
-            reclaimable_bytes: instance_natives_bucket.logical,
-            file_count: instance_natives_bucket.files,
+            logical_bytes: inst_buckets.natives.logical,
+            physical_bytes: inst_buckets.natives.physical,
+            reclaimable_bytes: inst_buckets.natives.logical,
+            file_count: inst_buckets.natives.files,
             tier: 1,
             path: clean_display_path(&versions_dir),
             cleanable_id: Some("instance_natives".to_string()),
@@ -1107,20 +1189,20 @@ fn build_storage_overview_blocking(
         },
         StorageCategorySummary {
             id: "temp_files".to_string(),
-            logical_bytes: temp_bucket.logical,
-            physical_bytes: temp_bucket.physical,
-            reclaimable_bytes: temp_bucket.logical,
-            file_count: temp_bucket.files,
+            logical_bytes: cl.temp.logical,
+            physical_bytes: cl.temp.physical,
+            reclaimable_bytes: cl.temp.logical,
+            file_count: cl.temp.files,
             tier: 1,
             path: clean_display_path(&temp_dir),
             cleanable_id: Some("temp_files".to_string()),
         },
         StorageCategorySummary {
             id: "caches".to_string(),
-            logical_bytes: caches_bucket.logical,
-            physical_bytes: caches_bucket.physical,
+            logical_bytes: cl.caches.logical,
+            physical_bytes: cl.caches.physical,
             reclaimable_bytes: caches_reclaimable,
-            file_count: caches_bucket.files,
+            file_count: cl.caches.files,
             tier: 1,
             path: clean_display_path(&dawnland_cache_dir),
             cleanable_id: Some("caches".to_string()),
@@ -1137,21 +1219,20 @@ fn build_storage_overview_blocking(
         },
         StorageCategorySummary {
             id: "instance_natives".to_string(),
-            logical_bytes: instance_natives_bucket.logical,
-            physical_bytes: instance_natives_bucket.physical,
-            reclaimable_bytes: instance_natives_bucket.logical,
-            file_count: instance_natives_bucket.files,
+            logical_bytes: inst_buckets.natives.logical,
+            physical_bytes: inst_buckets.natives.physical,
+            reclaimable_bytes: inst_buckets.natives.logical,
+            file_count: inst_buckets.natives.files,
             tier: 1,
             path: clean_display_path(&versions_dir),
             cleanable_id: Some("instance_natives".to_string()),
         },
     ];
 
-    let total_reclaimable_bytes: u64 = cleanable_items
+    let total_reclaimable_bytes = cleanable_items
         .iter()
         .map(|c| c.reclaimable_bytes)
         .fold(0u64, u64::saturating_add);
-
     let volumes = resolve_disk_volumes(roots);
     let hardlink_saved_bytes = ledger.total_logical.saturating_sub(ledger.total_physical);
 
@@ -1169,24 +1250,24 @@ fn build_storage_overview_blocking(
         categories,
         cleanable_items,
         instances,
-        ai_models,
-        ai_engine,
-        jdks,
+        ai_models: aj.ai_models,
+        ai_engine: aj.ai_engine,
+        jdks: aj.jdks,
         databases,
         configs_bytes,
         configs_file_count,
-        active_background_bytes: active_bg_bucket.logical,
-        stale_backgrounds_bytes: stale_bg_bucket.logical,
-        screenshot_thumbs_bytes: screenshot_thumbs_bucket.logical,
-        mod_cache_bytes: mod_cache_bucket.logical,
-        version_cache_bytes: version_cache_bucket.logical,
-        temp_bytes: temp_bucket.logical,
-        launcher_logs_bytes: launcher_logs_bucket.logical,
-        launcher_logs_reclaimable_bytes: launcher_logs_reclaimable,
-        instance_logs_bytes: instance_logs_bucket.logical,
-        instance_crash_reports_bytes: instance_crashes_bucket.logical,
-        instance_natives_bytes: instance_natives_bucket.logical,
-        ai_engine_log_bytes: ai_engine_log_bucket.logical,
+        active_background_bytes: cl.active_bg.logical,
+        stale_backgrounds_bytes: cl.stale_bg.logical,
+        screenshot_thumbs_bytes: cl.screenshot_thumbs.logical,
+        mod_cache_bytes: cl.mod_cache.logical,
+        version_cache_bytes: cl.version_cache.logical,
+        temp_bytes: cl.temp.logical,
+        launcher_logs_bytes: cl.launcher_logs.logical,
+        launcher_logs_reclaimable_bytes: cl.launcher_logs_reclaimable,
+        instance_logs_bytes: inst_buckets.logs.logical,
+        instance_crash_reports_bytes: inst_buckets.crashes.logical,
+        instance_natives_bytes: inst_buckets.natives.logical,
+        ai_engine_log_bytes: aj.ai_engine_log_bucket.logical,
     }
 }
 
@@ -1428,6 +1509,263 @@ pub async fn scan_storage_overview(app: AppHandle) -> Result<StorageOverview, Ap
     Ok(overview)
 }
 
+async fn clean_targeted_gc_category(
+    app: &AppHandle,
+    selected: &HashSet<String>,
+    report: &mut StorageCleanReport,
+) {
+    let gc_flags = TargetedGcFlags {
+        pool_orphans: selected.contains("pool_orphans"),
+        mod_cache: selected.contains("caches"),
+        version_cache: selected.contains("caches"),
+        shared_assets_libraries: selected.contains("shared_assets_libraries"),
+    };
+    if !(gc_flags.pool_orphans
+        || gc_flags.mod_cache
+        || gc_flags.version_cache
+        || gc_flags.shared_assets_libraries)
+    {
+        return;
+    }
+
+    match run_targeted_gc(app, gc_flags).await {
+        Ok(gc_report) => {
+            if let Some(reason) = gc_report.skipped_reason {
+                for cat in ["pool_orphans", "shared_assets_libraries", "caches"] {
+                    if selected.contains(cat) {
+                        report.skipped_items.push(SkippedCleanupItem {
+                            category: cat.to_string(),
+                            target: cat.to_string(),
+                            reason: reason.clone(),
+                        });
+                    }
+                }
+                return;
+            }
+            report.freed_bytes = report.freed_bytes.saturating_add(gc_report.freed_bytes);
+            let removed = gc_report
+                .removed_pool_objects
+                .saturating_add(gc_report.removed_tmp_files)
+                .saturating_add(gc_report.removed_mod_cache_entries)
+                .saturating_add(gc_report.removed_mod_icons)
+                .saturating_add(gc_report.removed_version_caches)
+                .saturating_add(gc_report.removed_assets)
+                .saturating_add(gc_report.removed_libraries);
+            report.removed_files = report.removed_files.saturating_add(removed);
+            if gc_flags.pool_orphans {
+                report
+                    .category_freed_bytes
+                    .insert("pool_orphans".to_string(), gc_report.freed_bytes);
+            }
+        }
+        Err(err) => {
+            tracing::warn!("Targeted GC failed during storage cleanup: {}", err);
+            report.skipped_items.push(SkippedCleanupItem {
+                category: "caches".to_string(),
+                target: "cache_gc".to_string(),
+                reason: err,
+            });
+        }
+    }
+}
+
+async fn clean_temp_files_category(
+    app: &AppHandle,
+    roots: &StorageRoots,
+    report: &mut StorageCleanReport,
+) -> Result<(), AppError> {
+    if let Some(reason) = check_storage_gc_barrier(Some(app)).await {
+        report.skipped_items.push(SkippedCleanupItem {
+            category: "temp_files".to_string(),
+            target: "temp".to_string(),
+            reason,
+        });
+        return Ok(());
+    }
+    let temp_dir = roots.dawnland_dir.join("temp");
+    let (freed, removed) = tokio::task::spawn_blocking(move || {
+        remove_dir_contents_counting(&temp_dir, &|_| false)
+    })
+    .await
+    .map_err(|e| AppError::from(format!("Temp cleanup task failed: {}", e)))?;
+    report.freed_bytes = report.freed_bytes.saturating_add(freed);
+    report.removed_files = report.removed_files.saturating_add(removed);
+    report
+        .category_freed_bytes
+        .insert("temp_files".to_string(), freed);
+    Ok(())
+}
+
+async fn clean_extra_caches_category(
+    roots: &StorageRoots,
+    report: &mut StorageCleanReport,
+) -> Result<(), AppError> {
+    let thumb_dir = get_thumbnail_cache_dir(&roots.minecraft_base);
+    let app_data_dir = roots.app_data_dir.clone();
+    let (freed, removed, skipped_bg) = tokio::task::spawn_blocking(move || {
+        let (f1, r1) = remove_dir_contents_counting(&thumb_dir, &|_| false);
+        let (f2, r2, skip) = app_data_dir
+            .as_deref()
+            .map(clean_stale_backgrounds)
+            .unwrap_or((0, 0, None));
+        (f1.saturating_add(f2), r1.saturating_add(r2), skip)
+    })
+    .await
+    .map_err(|e| AppError::from(format!("Extra cache cleanup task failed: {}", e)))?;
+    report.freed_bytes = report.freed_bytes.saturating_add(freed);
+    report.removed_files = report.removed_files.saturating_add(removed);
+    *report
+        .category_freed_bytes
+        .entry("caches".to_string())
+        .or_insert(0) += freed;
+    if let Some(skip) = skipped_bg {
+        report.skipped_items.push(skip);
+    }
+    Ok(())
+}
+
+fn clean_llama_log_blocking(dawnland_dir: &Path, ai_busy: bool) -> (u64, u64, Option<SkippedCleanupItem>) {
+    let llama_log = dawnland_dir.join("ai_engine").join(LLAMA_LOG_FILENAME);
+    if !llama_log.is_file() {
+        return (0, 0, None);
+    }
+    if ai_busy {
+        return (
+            0,
+            0,
+            Some(SkippedCleanupItem {
+                category: "logs_and_crashes".to_string(),
+                target: LLAMA_LOG_FILENAME.to_string(),
+                reason: "ai_engine_busy".to_string(),
+            }),
+        );
+    }
+    let len = std::fs::symlink_metadata(&llama_log)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if std::fs::remove_file(&llama_log).is_ok() {
+        (len, 1, None)
+    } else {
+        (0, 0, None)
+    }
+}
+
+async fn clean_instances_subdirs_category(
+    instance_dirs: Vec<(String, PathBuf)>,
+    category: &str,
+    subdirs: &'static [&'static str],
+    running_instances_state: Option<&RunningInstances>,
+    task_manager_state: Option<&TaskManager>,
+) -> Result<(u64, u64, Vec<SkippedCleanupItem>), AppError> {
+    let mut total_freed = 0u64;
+    let mut total_removed = 0u64;
+    let mut skipped_list = Vec::new();
+
+    for (id, inst_path) in instance_dirs {
+        let (f, r, skip) = clean_single_instance_dirs(
+            &id,
+            &inst_path,
+            category,
+            subdirs,
+            running_instances_state,
+            task_manager_state,
+        )
+        .await
+        .map_err(AppError::from)?;
+        total_freed = total_freed.saturating_add(f);
+        total_removed = total_removed.saturating_add(r);
+        if let Some(s) = skip {
+            skipped_list.push(s);
+        }
+    }
+
+    Ok((total_freed, total_removed, skipped_list))
+}
+
+async fn clean_logs_and_crashes_category(
+    roots: &StorageRoots,
+    running_instances_state: Option<&RunningInstances>,
+    task_manager_state: Option<&TaskManager>,
+    report: &mut StorageCleanReport,
+) -> Result<(), AppError> {
+    let ai_busy = is_llama_engine_busy().await;
+    let dawnland_dir = roots.dawnland_dir.clone();
+    let minecraft_base = roots.minecraft_base.clone();
+
+    let (base_freed, base_removed, mut skipped_list, instance_dirs) =
+        tokio::task::spawn_blocking(move || {
+            let (f_l, r_l) = clean_launcher_logs_preserving_today(&dawnland_dir);
+            let (f_ai, r_ai, skip_ai) = clean_llama_log_blocking(&dawnland_dir, ai_busy);
+            let (f_rl, r_rl) =
+                remove_dir_contents_counting(&minecraft_base.join("logs"), &|_| false);
+            let (f_rc, r_rc) =
+                remove_dir_contents_counting(&minecraft_base.join("crash-reports"), &|_| false);
+            let total_freed = f_l
+                .saturating_add(f_ai)
+                .saturating_add(f_rl)
+                .saturating_add(f_rc);
+            let total_removed = r_l
+                .saturating_add(r_ai)
+                .saturating_add(r_rl)
+                .saturating_add(r_rc);
+            let skipped = skip_ai.into_iter().collect::<Vec<_>>();
+            let instance_dirs = list_instance_dirs_blocking(&minecraft_base.join("versions"));
+            (total_freed, total_removed, skipped, instance_dirs)
+        })
+        .await
+        .map_err(|e| AppError::from(format!("Log cleanup task failed: {}", e)))?;
+
+    let (inst_freed, inst_removed, inst_skipped) = clean_instances_subdirs_category(
+        instance_dirs,
+        "logs_and_crashes",
+        &["logs", "crash-reports"],
+        running_instances_state,
+        task_manager_state,
+    )
+    .await?;
+    let total_freed = base_freed.saturating_add(inst_freed);
+    let total_removed = base_removed.saturating_add(inst_removed);
+    skipped_list.extend(inst_skipped);
+
+    report.freed_bytes = report.freed_bytes.saturating_add(total_freed);
+    report.removed_files = report.removed_files.saturating_add(total_removed);
+    report
+        .category_freed_bytes
+        .insert("logs_and_crashes".to_string(), total_freed);
+    report.skipped_items.extend(skipped_list);
+    Ok(())
+}
+
+async fn clean_instance_natives_category(
+    roots: &StorageRoots,
+    running_instances_state: Option<&RunningInstances>,
+    task_manager_state: Option<&TaskManager>,
+    report: &mut StorageCleanReport,
+) -> Result<(), AppError> {
+    let versions_dir = roots.minecraft_base.join("versions");
+    let instance_dirs =
+        tokio::task::spawn_blocking(move || list_instance_dirs_blocking(&versions_dir))
+            .await
+            .map_err(|e| AppError::from(format!("Natives cleanup scan failed: {}", e)))?;
+
+    let (total_freed, total_removed, skipped_list) = clean_instances_subdirs_category(
+        instance_dirs,
+        "instance_natives",
+        &["natives"],
+        running_instances_state,
+        task_manager_state,
+    )
+    .await?;
+
+    report.freed_bytes = report.freed_bytes.saturating_add(total_freed);
+    report.removed_files = report.removed_files.saturating_add(total_removed);
+    report
+        .category_freed_bytes
+        .insert("instance_natives".to_string(), total_freed);
+    report.skipped_items.extend(skipped_list);
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn clean_storage_categories(
     app: AppHandle,
@@ -1440,225 +1778,40 @@ pub async fn clean_storage_categories(
         category_freed_bytes: HashMap::new(),
         skipped_items: Vec::new(),
     };
-
     if selected.is_empty() {
         return Ok(report);
     }
 
     let roots = resolve_storage_roots(&app).await;
-    let gc_flags = TargetedGcFlags {
-        pool_orphans: selected.contains("pool_orphans"),
-        mod_cache: selected.contains("caches"),
-        version_cache: selected.contains("caches"),
-        shared_assets_libraries: selected.contains("shared_assets_libraries"),
-    };
+    clean_targeted_gc_category(&app, &selected, &mut report).await;
 
-    // 1. Run targeted GC via cache.rs (enforces GcOperationPermit & active task barriers)
-    if gc_flags.pool_orphans
-        || gc_flags.mod_cache
-        || gc_flags.version_cache
-        || gc_flags.shared_assets_libraries
-    {
-        match run_targeted_gc(&app, gc_flags).await {
-            Ok(gc_report) => {
-                if let Some(reason) = gc_report.skipped_reason {
-                    for cat in ["pool_orphans", "shared_assets_libraries", "caches"] {
-                        if selected.contains(cat) {
-                            report.skipped_items.push(SkippedCleanupItem {
-                                category: cat.to_string(),
-                                target: cat.to_string(),
-                                reason: reason.clone(),
-                            });
-                        }
-                    }
-                } else {
-                    report.freed_bytes = report.freed_bytes.saturating_add(gc_report.freed_bytes);
-                    let removed = gc_report
-                        .removed_pool_objects
-                        .saturating_add(gc_report.removed_tmp_files)
-                        .saturating_add(gc_report.removed_mod_cache_entries)
-                        .saturating_add(gc_report.removed_mod_icons)
-                        .saturating_add(gc_report.removed_version_caches)
-                        .saturating_add(gc_report.removed_assets)
-                        .saturating_add(gc_report.removed_libraries);
-                    report.removed_files = report.removed_files.saturating_add(removed);
-                    if gc_flags.pool_orphans {
-                        report
-                            .category_freed_bytes
-                            .insert("pool_orphans".to_string(), gc_report.freed_bytes);
-                    }
-                }
-            }
-            Err(err) => {
-                tracing::warn!("Targeted GC failed during storage cleanup: {}", err);
-                report.skipped_items.push(SkippedCleanupItem {
-                    category: "caches".to_string(),
-                    target: "cache_gc".to_string(),
-                    reason: err,
-                });
-            }
-        }
-    }
-
-    // 2. Temp files (.dawnland/temp) — guarded by active task barrier
     if selected.contains("temp_files") {
-        if let Some(reason) = check_storage_gc_barrier(Some(&app)).await {
-            report.skipped_items.push(SkippedCleanupItem {
-                category: "temp_files".to_string(),
-                target: "temp".to_string(),
-                reason,
-            });
-        } else {
-            let temp_dir = roots.dawnland_dir.join("temp");
-            let (freed, removed) = tokio::task::spawn_blocking(move || {
-                remove_dir_contents_counting(&temp_dir, &|_| false)
-            })
-            .await
-            .map_err(|e| AppError::from(format!("Temp cleanup task failed: {}", e)))?;
-            report.freed_bytes = report.freed_bytes.saturating_add(freed);
-            report.removed_files = report.removed_files.saturating_add(removed);
-            report.category_freed_bytes.insert("temp_files".to_string(), freed);
-        }
+        clean_temp_files_category(&app, &roots, &mut report).await?;
     }
-
-    // 3. Screenshot thumbnails & stale backgrounds (part of `caches`)
     if selected.contains("caches") {
-        let thumb_dir = get_thumbnail_cache_dir(&roots.minecraft_base);
-        let app_data_dir = roots.app_data_dir.clone();
-        let (freed, removed, skipped_bg) = tokio::task::spawn_blocking(move || {
-            let (f1, r1) = remove_dir_contents_counting(&thumb_dir, &|_| false);
-            let (f2, r2, skip) = app_data_dir
-                .as_deref()
-                .map(clean_stale_backgrounds)
-                .unwrap_or((0, 0, None));
-            (f1.saturating_add(f2), r1.saturating_add(r2), skip)
-        })
-        .await
-        .map_err(|e| AppError::from(format!("Extra cache cleanup task failed: {}", e)))?;
-        report.freed_bytes = report.freed_bytes.saturating_add(freed);
-        report.removed_files = report.removed_files.saturating_add(removed);
-        *report
-            .category_freed_bytes
-            .entry("caches".to_string())
-            .or_insert(0) += freed;
-        if let Some(skip) = skipped_bg {
-            report.skipped_items.push(skip);
-        }
+        clean_extra_caches_category(&roots, &mut report).await?;
     }
 
     let running_instances_state = app.try_state::<RunningInstances>();
     let task_manager_state = app.try_state::<TaskManager>();
 
-    // 4. Logs & crash reports (protect today's active launcher log, skip busy/running instances & busy llama log)
     if selected.contains("logs_and_crashes") {
-        let ai_busy = is_llama_engine_busy().await;
-        let dawnland_dir = roots.dawnland_dir.clone();
-        let minecraft_base = roots.minecraft_base.clone();
-
-        let (mut total_freed, mut total_removed, mut skipped_list, instance_dirs) =
-            tokio::task::spawn_blocking(move || {
-                let mut total_freed = 0u64;
-                let mut total_removed = 0u64;
-                let mut skipped_list = Vec::new();
-
-                let (f_l, r_l) = clean_launcher_logs_preserving_today(&dawnland_dir);
-                total_freed = total_freed.saturating_add(f_l);
-                total_removed = total_removed.saturating_add(r_l);
-
-                let llama_log = dawnland_dir.join("ai_engine").join(LLAMA_LOG_FILENAME);
-                if llama_log.is_file() {
-                    if ai_busy {
-                        skipped_list.push(SkippedCleanupItem {
-                            category: "logs_and_crashes".to_string(),
-                            target: LLAMA_LOG_FILENAME.to_string(),
-                            reason: "ai_engine_busy".to_string(),
-                        });
-                    } else {
-                        let len = std::fs::symlink_metadata(&llama_log)
-                            .map(|m| m.len())
-                            .unwrap_or(0);
-                        if std::fs::remove_file(&llama_log).is_ok() {
-                            total_freed = total_freed.saturating_add(len);
-                            total_removed = total_removed.saturating_add(1);
-                        }
-                    }
-                }
-
-                let (f_rl, r_rl) =
-                    remove_dir_contents_counting(&minecraft_base.join("logs"), &|_| false);
-                let (f_rc, r_rc) =
-                    remove_dir_contents_counting(&minecraft_base.join("crash-reports"), &|_| false);
-                total_freed = total_freed.saturating_add(f_rl).saturating_add(f_rc);
-                total_removed = total_removed.saturating_add(r_rl).saturating_add(r_rc);
-
-                let instance_dirs = list_instance_dirs_blocking(&minecraft_base.join("versions"));
-                (total_freed, total_removed, skipped_list, instance_dirs)
-            })
-            .await
-            .map_err(|e| AppError::from(format!("Log cleanup task failed: {}", e)))?;
-
-        for (id, inst_path) in instance_dirs {
-            let (f, r, skip) = clean_single_instance_dirs(
-                &id,
-                &inst_path,
-                "logs_and_crashes",
-                &["logs", "crash-reports"],
-                running_instances_state.as_deref(),
-                task_manager_state.as_deref(),
-            )
-            .await
-            .map_err(AppError::from)?;
-            total_freed = total_freed.saturating_add(f);
-            total_removed = total_removed.saturating_add(r);
-            if let Some(s) = skip {
-                skipped_list.push(s);
-            }
-        }
-
-        report.freed_bytes = report.freed_bytes.saturating_add(total_freed);
-        report.removed_files = report.removed_files.saturating_add(total_removed);
-        report
-            .category_freed_bytes
-            .insert("logs_and_crashes".to_string(), total_freed);
-        report.skipped_items.extend(skipped_list);
+        clean_logs_and_crashes_category(
+            &roots,
+            running_instances_state.as_deref(),
+            task_manager_state.as_deref(),
+            &mut report,
+        )
+        .await?;
     }
-
-    // 5. Instance natives (skip busy/running instances using per-instance lock & live re-check)
     if selected.contains("instance_natives") {
-        let versions_dir = roots.minecraft_base.join("versions");
-        let instance_dirs =
-            tokio::task::spawn_blocking(move || list_instance_dirs_blocking(&versions_dir))
-                .await
-                .map_err(|e| AppError::from(format!("Natives cleanup scan failed: {}", e)))?;
-
-        let mut total_freed = 0u64;
-        let mut total_removed = 0u64;
-        let mut skipped_list = Vec::new();
-
-        for (id, inst_path) in instance_dirs {
-            let (f, r, skip) = clean_single_instance_dirs(
-                &id,
-                &inst_path,
-                "instance_natives",
-                &["natives"],
-                running_instances_state.as_deref(),
-                task_manager_state.as_deref(),
-            )
-            .await
-            .map_err(AppError::from)?;
-            total_freed = total_freed.saturating_add(f);
-            total_removed = total_removed.saturating_add(r);
-            if let Some(s) = skip {
-                skipped_list.push(s);
-            }
-        }
-
-        report.freed_bytes = report.freed_bytes.saturating_add(total_freed);
-        report.removed_files = report.removed_files.saturating_add(total_removed);
-        report
-            .category_freed_bytes
-            .insert("instance_natives".to_string(), total_freed);
-        report.skipped_items.extend(skipped_list);
+        clean_instance_natives_category(
+            &roots,
+            running_instances_state.as_deref(),
+            task_manager_state.as_deref(),
+            &mut report,
+        )
+        .await?;
     }
 
     tracing::info!(
@@ -1701,122 +1854,162 @@ fn validate_jdk_deletion_path(
     Ok(canon_target)
 }
 
+async fn delete_ai_model_item(filename: String) -> Result<DeleteStorageItemResult, AppError> {
+    if !is_safe_single_name(&filename) {
+        return Err(AppError::from(format!("Invalid model filename: {}", filename)));
+    }
+    if is_llama_engine_busy().await {
+        return Err(AppError::from("AI_ENGINE_BUSY".to_string()));
+    }
+    let models_dir = get_models_dir();
+    let file_path = models_dir.join(&filename);
+    let freed = tokio::task::spawn_blocking(move || -> Result<u64, String> {
+        if !file_path.exists() {
+            return Err("Model file not found".to_string());
+        }
+        let canon_models = std::fs::canonicalize(&models_dir)
+            .map_err(|e| format!("Failed to resolve models dir: {}", e))?;
+        let canon_file = std::fs::canonicalize(&file_path)
+            .map_err(|e| format!("Failed to resolve model path: {}", e))?;
+        if !path_is_strictly_inside(&canon_file, &canon_models) {
+            return Err("Model path escapes models directory".to_string());
+        }
+        let meta = std::fs::symlink_metadata(&canon_file)
+            .map_err(|e| format!("Failed to stat model file: {}", e))?;
+        if !meta.is_file() {
+            return Err("Target is not a regular file".to_string());
+        }
+        let len = meta.len();
+        std::fs::remove_file(&canon_file)
+            .map_err(|e| format!("Failed to remove model file: {}", e))?;
+        Ok(len)
+    })
+    .await
+    .map_err(|e| AppError::from(format!("Model delete task failed: {}", e)))?
+    .map_err(AppError::from)?;
+
+    tracing::info!("Deleted local AI model {} ({} bytes)", filename, freed);
+    Ok(DeleteStorageItemResult {
+        freed_bytes: freed,
+        removed_path: clean_display_path(&get_models_dir().join(&filename)),
+    })
+}
+
+async fn delete_ai_engine_item() -> Result<DeleteStorageItemResult, AppError> {
+    if is_llama_engine_busy().await {
+        return Err(AppError::from("AI_ENGINE_BUSY".to_string()));
+    }
+    let engine_dir = get_engine_dir();
+    let freed = tokio::task::spawn_blocking(move || -> Result<u64, String> {
+        if !engine_dir.exists() {
+            return Ok(0);
+        }
+        let size = measure_dir_bytes(&engine_dir);
+        std::fs::remove_dir_all(&engine_dir)
+            .map_err(|e| format!("Failed to remove AI engine directory: {}", e))?;
+        Ok(size)
+    })
+    .await
+    .map_err(|e| AppError::from(format!("AI engine delete task failed: {}", e)))?
+    .map_err(AppError::from)?;
+
+    tracing::info!("Deleted local AI engine ({} bytes)", freed);
+    Ok(DeleteStorageItemResult {
+        freed_bytes: freed,
+        removed_path: clean_display_path(&get_engine_dir()),
+    })
+}
+
+async fn delete_portable_jdk_item(
+    app: &AppHandle,
+    path: String,
+) -> Result<DeleteStorageItemResult, AppError> {
+    let roots = resolve_storage_roots(app).await;
+    let mut allowed_roots = vec![roots.dawnland_dir.join("runtimes")];
+    if let Some(custom) = roots.custom_java_dir {
+        allowed_roots.push(custom);
+    }
+    let _launch_startup_guard = crate::core::launcher::LAUNCH_STARTUP_LOCK.write().await;
+    let running_java_paths = if let Some(ri) = app.try_state::<RunningInstances>() {
+        ri.get_running_java_paths().await
+    } else {
+        Vec::new()
+    };
+
+    let target_buf = PathBuf::from(&path);
+    let (removed_path, freed) =
+        tokio::task::spawn_blocking(move || -> Result<(PathBuf, u64), String> {
+            let canon_target = validate_jdk_deletion_path(&target_buf, &allowed_roots)?;
+            for exe in &running_java_paths {
+                let canon_exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.clone());
+                if path_is_inside(&canon_exe, &canon_target) {
+                    return Err("JDK_IN_USE".to_string());
+                }
+            }
+            let size = measure_dir_bytes(&canon_target);
+            std::fs::remove_dir_all(&canon_target)
+                .map_err(|e| format!("Failed to remove portable JDK directory: {}", e))?;
+            Ok((canon_target, size))
+        })
+        .await
+        .map_err(|e| AppError::from(format!("JDK delete task failed: {}", e)))?
+        .map_err(AppError::from)?;
+    drop(_launch_startup_guard);
+
+    let _ = clear_java_cache().await;
+    tracing::info!(
+        "Deleted portable JDK {} ({} bytes)",
+        crate::logger::redact::redact_user_paths(&clean_display_path(&removed_path)),
+        freed
+    );
+    Ok(DeleteStorageItemResult {
+        freed_bytes: freed,
+        removed_path: clean_display_path(&removed_path),
+    })
+}
+
 #[tauri::command]
 pub async fn delete_storage_item(
     app: AppHandle,
     target: DeleteStorageTarget,
 ) -> Result<DeleteStorageItemResult, AppError> {
     match target {
-        DeleteStorageTarget::AiModel { filename } => {
-            if !is_safe_single_name(&filename) {
-                return Err(AppError::from(format!("Invalid model filename: {}", filename)));
-            }
-            if is_llama_engine_busy().await {
-                return Err(AppError::from("AI_ENGINE_BUSY".to_string()));
-            }
-            let models_dir = get_models_dir();
-            let file_path = models_dir.join(&filename);
-            let freed = tokio::task::spawn_blocking(move || -> Result<u64, String> {
-                if !file_path.exists() {
-                    return Err("Model file not found".to_string());
-                }
-                let canon_models = std::fs::canonicalize(&models_dir)
-                    .map_err(|e| format!("Failed to resolve models dir: {}", e))?;
-                let canon_file = std::fs::canonicalize(&file_path)
-                    .map_err(|e| format!("Failed to resolve model path: {}", e))?;
-                if !path_is_strictly_inside(&canon_file, &canon_models) {
-                    return Err("Model path escapes models directory".to_string());
-                }
-                let meta = std::fs::symlink_metadata(&canon_file)
-                    .map_err(|e| format!("Failed to stat model file: {}", e))?;
-                if !meta.is_file() {
-                    return Err("Target is not a regular file".to_string());
-                }
-                let len = meta.len();
-                std::fs::remove_file(&canon_file)
-                    .map_err(|e| format!("Failed to remove model file: {}", e))?;
-                Ok(len)
-            })
-            .await
-            .map_err(|e| AppError::from(format!("Model delete task failed: {}", e)))?
-            .map_err(AppError::from)?;
+        DeleteStorageTarget::AiModel { filename } => delete_ai_model_item(filename).await,
+        DeleteStorageTarget::AiEngine => delete_ai_engine_item().await,
+        DeleteStorageTarget::PortableJdk { path } => delete_portable_jdk_item(&app, path).await,
+    }
+}
 
-            tracing::info!("Deleted local AI model {} ({} bytes)", filename, freed);
-            Ok(DeleteStorageItemResult {
-                freed_bytes: freed,
-                removed_path: clean_display_path(&get_models_dir().join(&filename)),
-            })
-        }
-        DeleteStorageTarget::AiEngine => {
-            if is_llama_engine_busy().await {
-                return Err(AppError::from("AI_ENGINE_BUSY".to_string()));
-            }
-            let engine_dir = get_engine_dir();
-            let freed = tokio::task::spawn_blocking(move || -> Result<u64, String> {
-                if !engine_dir.exists() {
-                    return Ok(0);
-                }
-                let size = measure_dir_bytes(&engine_dir);
-                std::fs::remove_dir_all(&engine_dir)
-                    .map_err(|e| format!("Failed to remove AI engine directory: {}", e))?;
-                Ok(size)
-            })
-            .await
-            .map_err(|e| AppError::from(format!("AI engine delete task failed: {}", e)))?
-            .map_err(AppError::from)?;
-
-            tracing::info!("Deleted local AI engine ({} bytes)", freed);
-            Ok(DeleteStorageItemResult {
-                freed_bytes: freed,
-                removed_path: clean_display_path(&get_engine_dir()),
-            })
-        }
-        DeleteStorageTarget::PortableJdk { path } => {
-            let roots = resolve_storage_roots(&app).await;
-            let mut allowed_roots = vec![roots.dawnland_dir.join("runtimes")];
-            if let Some(custom) = roots.custom_java_dir {
-                allowed_roots.push(custom);
-            }
-            // Exclude concurrent launch startup until the JDK deletion completes so a launch
-            // cannot resolve or spawn a game from a JDK being removed.
-            let _launch_startup_guard = crate::core::launcher::LAUNCH_STARTUP_LOCK.write().await;
-            let running_java_paths = if let Some(ri) = app.try_state::<RunningInstances>() {
-                ri.get_running_java_paths().await
-            } else {
-                Vec::new()
-            };
-
-            let target_buf = PathBuf::from(&path);
-            let (removed_path, freed) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, u64), String> {
-                let canon_target = validate_jdk_deletion_path(&target_buf, &allowed_roots)?;
-                for exe in &running_java_paths {
-                    let canon_exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.clone());
-                    if path_is_inside(&canon_exe, &canon_target) {
-                        return Err("JDK_IN_USE".to_string());
-                    }
-                }
-                let size = measure_dir_bytes(&canon_target);
-                std::fs::remove_dir_all(&canon_target)
-                    .map_err(|e| format!("Failed to remove portable JDK directory: {}", e))?;
-                Ok((canon_target, size))
-            })
-            .await
-            .map_err(|e| AppError::from(format!("JDK delete task failed: {}", e)))?
-            .map_err(AppError::from)?;
-            drop(_launch_startup_guard);
-
-            let _ = clear_java_cache().await;
-            tracing::info!(
-                "Deleted portable JDK {} ({} bytes)",
-                crate::logger::redact::redact_user_paths(&clean_display_path(&removed_path)),
-                freed
-            );
-            Ok(DeleteStorageItemResult {
-                freed_bytes: freed,
-                removed_path: clean_display_path(&removed_path),
-            })
+fn record_vacuum_outcome<E: std::fmt::Display>(
+    db_name: &str,
+    result: Result<(), E>,
+    compacted: &mut Vec<String>,
+    failed: &mut Vec<String>,
+) {
+    match result {
+        Ok(()) => compacted.push(db_name.to_string()),
+        Err(e) => {
+            tracing::warn!("Failed to vacuum {}: {}", db_name, e);
+            failed.push(db_name.to_string());
         }
     }
+}
+
+async fn compact_tasks_database(
+    tm: &TaskManager,
+    clear_finished_tasks: bool,
+    compacted: &mut Vec<String>,
+    failed: &mut Vec<String>,
+) -> bool {
+    let mut cleared = false;
+    if clear_finished_tasks {
+        match tm.clear_history().await {
+            Ok(_) => cleared = true,
+            Err(e) => tracing::warn!("Failed to clear finished task history before vacuum: {}", e),
+        }
+    }
+    record_vacuum_outcome("tasks.db", tm.vacuum_db().await, compacted, failed);
+    cleared
 }
 
 #[tauri::command]
@@ -1835,60 +2028,30 @@ pub async fn compact_storage_databases(
     let mut cleared_tasks = false;
 
     if let Some(tm) = app.try_state::<TaskManager>() {
-        if clear_finished_tasks {
-            if let Err(e) = tm.clear_history().await {
-                tracing::warn!("Failed to clear finished task history before vacuum: {}", e);
-            } else {
-                cleared_tasks = true;
-            }
-        }
-        match tm.vacuum_db().await {
-            Ok(()) => compacted.push("tasks.db".to_string()),
-            Err(e) => {
-                tracing::warn!("Failed to vacuum tasks.db: {}", e);
-                failed.push("tasks.db".to_string());
-            }
-        }
+        cleared_tasks =
+            compact_tasks_database(&tm, clear_finished_tasks, &mut compacted, &mut failed).await;
     }
-
     if let Some(crash_db) = app.try_state::<CrashHistoryDb>() {
-        match crash_db.vacuum().await {
-            Ok(()) => compacted.push("crash_history.db".to_string()),
-            Err(e) => {
-                tracing::warn!("Failed to vacuum crash_history.db: {}", e);
-                failed.push("crash_history.db".to_string());
-            }
-        }
+        record_vacuum_outcome("crash_history.db", crash_db.vacuum().await, &mut compacted, &mut failed);
     }
-
     if let Some(stats_db) = app.try_state::<StatisticsDb>() {
-        match stats_db.vacuum().await {
-            Ok(()) => compacted.push("statistics.db".to_string()),
-            Err(e) => {
-                tracing::warn!("Failed to vacuum statistics.db: {}", e);
-                failed.push("statistics.db".to_string());
-            }
-        }
+        record_vacuum_outcome("statistics.db", stats_db.vacuum().await, &mut compacted, &mut failed);
     }
-
     if let Some(screenshots_db) = app.try_state::<ScreenshotsDb>() {
-        match screenshots_db.vacuum().await {
-            Ok(()) => compacted.push("screenshots.db".to_string()),
-            Err(e) => {
-                tracing::warn!("Failed to vacuum screenshots.db: {}", e);
-                failed.push("screenshots.db".to_string());
-            }
-        }
+        record_vacuum_outcome(
+            "screenshots.db",
+            screenshots_db.vacuum().await,
+            &mut compacted,
+            &mut failed,
+        );
     }
-
     if get_translations_db_path().is_file() {
-        match vacuum_default_db().await {
-            Ok(()) => compacted.push("translations.db".to_string()),
-            Err(e) => {
-                tracing::warn!("Failed to vacuum translations.db: {}", e);
-                failed.push("translations.db".to_string());
-            }
-        }
+        record_vacuum_outcome(
+            "translations.db",
+            vacuum_default_db().await,
+            &mut compacted,
+            &mut failed,
+        );
     }
 
     let d_after = dawnland_dir;
@@ -2287,5 +2450,116 @@ mod tests {
             .find(|c| c.id == "caches")
             .unwrap();
         assert_eq!(caches.reclaimable_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn test_clean_llama_log_and_instance_subdirs_helpers() {
+        let tmp = TempDir::new().unwrap();
+        let dawnland = tmp.path().join(".dawnland");
+        let ai_dir = dawnland.join("ai_engine");
+        std::fs::create_dir_all(&ai_dir).unwrap();
+        let llama_log = ai_dir.join(LLAMA_LOG_FILENAME);
+        std::fs::write(&llama_log, b"llama log content").unwrap();
+
+        // When AI engine is busy, llama log is preserved and skipped
+        let (f_busy, r_busy, skip_busy) = clean_llama_log_blocking(&dawnland, true);
+        assert_eq!(f_busy, 0);
+        assert_eq!(r_busy, 0);
+        assert_eq!(skip_busy.unwrap().reason, "ai_engine_busy");
+        assert!(llama_log.exists());
+
+        // When idle, llama log is deleted
+        let (f_idle, r_idle, skip_idle) = clean_llama_log_blocking(&dawnland, false);
+        assert_eq!(f_idle, b"llama log content".len() as u64);
+        assert_eq!(r_idle, 1);
+        assert!(skip_idle.is_none());
+        assert!(!llama_log.exists());
+
+        // Missing file returns zeros
+        let (f_none, r_none, skip_none) = clean_llama_log_blocking(&dawnland, false);
+        assert_eq!((f_none, r_none), (0, 0));
+        assert!(skip_none.is_none());
+
+        // clean_instances_subdirs_category cleans idle instances
+        let inst_a = tmp.path().join("IdleA");
+        let inst_b = tmp.path().join("IdleB");
+        std::fs::create_dir_all(inst_a.join("logs")).unwrap();
+        std::fs::create_dir_all(inst_b.join("crash-reports")).unwrap();
+        std::fs::write(inst_a.join("logs").join("a.log"), b"1234").unwrap();
+        std::fs::write(inst_b.join("crash-reports").join("b.txt"), b"56789").unwrap();
+
+        let (freed, removed, skipped) = clean_instances_subdirs_category(
+            vec![("IdleA".to_string(), inst_a.clone()), ("IdleB".to_string(), inst_b.clone())],
+            "logs_and_crashes",
+            &["logs", "crash-reports"],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(freed, 9);
+        assert_eq!(removed, 2);
+        assert!(skipped.is_empty());
+        assert!(!inst_a.join("logs").join("a.log").exists());
+        assert!(!inst_b.join("crash-reports").join("b.txt").exists());
+    }
+
+    #[test]
+    fn test_storage_overview_counts_temp_logs_thumbs_and_unreferenced_cache() {
+        let tmp = TempDir::new().unwrap();
+        let mc_base = tmp.path().join(".minecraft");
+        let dawnland = tmp.path().join(".dawnland");
+        std::fs::create_dir_all(dawnland.join("temp").join("sub")).unwrap();
+        std::fs::write(dawnland.join("temp").join("sub").join("part.tmp"), vec![1u8; 256]).unwrap();
+        std::fs::create_dir_all(dawnland.join("logs")).unwrap();
+        std::fs::write(dawnland.join("logs").join("dawnland.log.2020-01-01"), vec![2u8; 128]).unwrap();
+        std::fs::create_dir_all(dawnland.join("cache").join("old-ver")).unwrap();
+        std::fs::write(dawnland.join("cache").join("old-ver").join("old.jar"), vec![3u8; 512]).unwrap();
+        let thumbs = get_thumbnail_cache_dir(&mc_base);
+        std::fs::create_dir_all(&thumbs).unwrap();
+        std::fs::write(thumbs.join("thumb.jpg"), vec![4u8; 64]).unwrap();
+        std::fs::create_dir_all(mc_base.join("logs")).unwrap();
+        std::fs::write(mc_base.join("logs").join("latest.log"), vec![5u8; 32]).unwrap();
+        std::fs::create_dir_all(mc_base.join("crash-reports")).unwrap();
+        std::fs::write(mc_base.join("crash-reports").join("crash.txt"), vec![6u8; 48]).unwrap();
+
+        let roots = StorageRoots {
+            minecraft_base: mc_base,
+            dawnland_dir: dawnland,
+            app_data_dir: None,
+            custom_java_dir: None,
+        };
+        let stages = std::sync::Mutex::new(Vec::new());
+        let overview = build_storage_overview_blocking(
+            &roots,
+            &HashSet::new(),
+            &[],
+            false,
+            |stage, _, _| {
+                if let Ok(mut list) = stages.lock() {
+                    list.push(stage.to_string());
+                }
+            },
+        );
+        assert!(!stages.lock().unwrap().is_empty());
+        assert!(overview.total_logical_bytes >= 256 + 128 + 512 + 64 + 32 + 48);
+        assert!(overview.total_reclaimable_bytes >= 256 + 128 + 64 + 32 + 48);
+        assert!(overview.cleanable_items.iter().any(|c| c.id == "temp_files" && c.reclaimable_bytes >= 256));
+        assert!(overview.cleanable_items.iter().any(|c| c.id == "logs_and_crashes" && c.reclaimable_bytes >= 128 + 32 + 48));
+    }
+
+    #[test]
+    fn test_validate_open_path_and_delete_storage_validation() {
+        let tmp = TempDir::new().unwrap();
+        let dawnland = tmp.path().join(".dawnland");
+        let models = dawnland.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let model_file = models.join("demo.gguf");
+        std::fs::write(&model_file, b"gguf").unwrap();
+        let outside = tmp.path().join("outside.gguf");
+        std::fs::write(&outside, b"bad").unwrap();
+
+        assert!(validate_open_path(&model_file, std::slice::from_ref(&models)).is_ok());
+        assert!(validate_open_path(&outside, &[models]).is_err());
     }
 }

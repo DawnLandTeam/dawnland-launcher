@@ -585,25 +585,14 @@ pub fn effective_ai_provider(settings: &LauncherSettings) -> AiProviderType {
     }
 }
 
-#[tauri::command]
-pub async fn analyze_crash(crash_log: String, language: Option<String>, context_type: Option<String>, app: AppHandle) -> Result<String, AppError> {
-    let settings = get_launcher_settings_sync();
-    let provider = effective_ai_provider(&settings);
-    let ai_config = settings.ai_config;
-    
-    let mut _local_ai_guard: Option<LocalAiJobGuard> = None;
-    let (base_url, api_key, model) = match provider {
+async fn resolve_ai_connection(
+    provider: &AiProviderType,
+    ai_config: crate::core::settings::AiConfig,
+) -> Result<(String, String, String, Option<LocalAiJobGuard>), AppError> {
+    match provider {
         AiProviderType::RemoteApi => {
-            let trimmed_url = ai_config
-                .remote_base_url
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("");
-            let trimmed_key = ai_config
-                .remote_api_key
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("");
+            let trimmed_url = ai_config.remote_base_url.as_deref().map(str::trim).unwrap_or("");
+            let trimmed_key = ai_config.remote_api_key.as_deref().map(str::trim).unwrap_or("");
             if trimmed_url.is_empty() && trimmed_key.is_empty() {
                 return Err(AppError::from("AI_REMOTE_NOT_CONFIGURED".to_string()));
             }
@@ -612,93 +601,146 @@ pub async fn analyze_crash(crash_log: String, language: Option<String>, context_
             } else {
                 trimmed_url.to_string()
             };
-            let key = trimmed_key.to_string();
-            let model_name = ai_config.remote_model.unwrap_or_else(|| "gpt-3.5-turbo".to_string());
-            (url, key, model_name)
+            let model_name = ai_config
+                .remote_model
+                .unwrap_or_else(|| "gpt-3.5-turbo".to_string());
+            Ok((url, trimmed_key.to_string(), model_name, None))
         }
         AiProviderType::EmbeddedLlm => {
-            _local_ai_guard = Some(LocalAiJobGuard::enter());
-            let model_name = ai_config.active_embedded_model
-                .ok_or_else(|| AppError::from("No active embedded model selected. Please select one in settings.".to_string()))?;
-            
+            let guard = LocalAiJobGuard::enter();
+            let model_name = ai_config.active_embedded_model.ok_or_else(|| {
+                AppError::from(
+                    "No active embedded model selected. Please select one in settings.".to_string(),
+                )
+            })?;
             let port = start_llama_engine(&model_name)
                 .await
                 .map_err(|e| AppError::from(e.to_string()))?;
-                
-            (format!("http://localhost:{}/v1", port), "".to_string(), model_name)
+            Ok((
+                format!("http://localhost:{}/v1", port),
+                String::new(),
+                model_name,
+                Some(guard),
+            ))
         }
-    };
-    
-    let lang_str = match language.as_deref() {
-        Some("zh-CN") | Some("zh") | Some("zh-Hans") => "Simplified Chinese (简体中文)",
-        Some("zh-TW") | Some("zh-HK") | Some("zh-Hant") => "Traditional Chinese (繁体中文)",
-        Some("en-US") | Some("en") => "English",
+    }
+}
+
+fn build_analysis_prompts(
+    language: Option<&str>,
+    context_type: Option<&str>,
+    crash_log: &str,
+) -> (String, String, String) {
+    let lang_str = match language {
+        Some("zh-CN" | "zh" | "zh-Hans") => "Simplified Chinese (简体中文)",
+        Some("zh-TW" | "zh-HK" | "zh-Hant") => "Traditional Chinese (繁体中文)",
+        Some("en-US" | "en") => "English",
         Some("ja") => "Japanese (日本語)",
         Some("ko") => "Korean (한국어)",
         Some(other) => other,
-        None => "English", // Default
+        None => "English",
     };
-    
-    let (role_prompt, rules_prompt) = match context_type.as_deref() {
-        Some("task") => {
-            (
-                "You are an expert software diagnostic analyzer.\n\
-                You must diagnose why a launcher background task (e.g. downloading, extracting, installing) failed based on the provided error logs.",
-                "RULES FOR 'actions' ARRAY (This is a JSON array of objects):\n\
-                - If the failure seems temporary (e.g. network timeout or file lock), provide a retry action. Example: [{{ \"type\": \"retry-task\", \"payload\": \"\" }}]\n\
-                - If the issue is related to Java configuration, you can provide a goto action. Example: [{{ \"type\": \"goto\", \"payload\": \"settings-java\" }}]\n\
-                - If no specific action is needed, return an empty array: []"
-            )
-        },
-        _ => { // "crash" or None
-            (
-                "You are an expert Minecraft crash log analyzer.\n\
-                You must diagnose why the game crashed based on the provided crash logs.",
-                "RULES FOR 'actions' ARRAY (This is a JSON array of objects):\n\
-                - If a mod is missing, you MUST provide a search action. Example: [{{ \"type\": \"search-mod\", \"payload\": \"example_mod_name\" }}]\n\
-                - If two mods are conflicting, you MUST provide a disable-mod action with the mod name (mod_id or filename) to disable. Example: [{{ \"type\": \"disable-mod\", \"payload\": \"create\" }}]\n\
-                - If there is a Java version mismatch, you MUST provide a goto action. Example: [{{ \"type\": \"goto\", \"payload\": \"settings-java\" }}]\n\
-                - If no specific action is needed, return an empty array: []"
-            )
-        }
+
+    let (role_prompt, rules_prompt) = match context_type {
+        Some("task") => (
+            "You are an expert software diagnostic analyzer.\n\
+            You must diagnose why a launcher background task (e.g. downloading, extracting, installing) failed based on the provided error logs.",
+            "RULES FOR 'actions' ARRAY (This is a JSON array of objects):\n\
+            - If the failure seems temporary (e.g. network timeout or file lock), provide a retry action. Example: [{{ \"type\": \"retry-task\", \"payload\": \"\" }}]\n\
+            - If the issue is related to Java configuration, you can provide a goto action. Example: [{{ \"type\": \"goto\", \"payload\": \"settings-java\" }}]\n\
+            - If no specific action is needed, return an empty array: []",
+        ),
+        _ => (
+            "You are an expert Minecraft crash log analyzer.\n\
+            You must diagnose why the game crashed based on the provided crash logs.",
+            "RULES FOR 'actions' ARRAY (This is a JSON array of objects):\n\
+            - If a mod is missing, you MUST provide a search action. Example: [{{ \"type\": \"search-mod\", \"payload\": \"example_mod_name\" }}]\n\
+            - If two mods are conflicting, you MUST provide a disable-mod action with the mod name (mod_id or filename) to disable. Example: [{{ \"type\": \"disable-mod\", \"payload\": \"create\" }}]\n\
+            - If there is a Java version mismatch, you MUST provide a goto action. Example: [{{ \"type\": \"goto\", \"payload\": \"settings-java\" }}]\n\
+            - If no specific action is needed, return an empty array: []",
+        ),
     };
 
     let system_prompt = format!(
-        "{}\n\
-        CRITICAL REQUIREMENT: You MUST reply entirely in {}. The cause and solution fields MUST be written in {}!\n\n\
+        "{role_prompt}\n\
+        CRITICAL REQUIREMENT: You MUST reply entirely in {lang_str}. The cause and solution fields MUST be written in {lang_str}!\n\n\
         You MUST return your analysis strictly in the following JSON format, and NOTHING ELSE:\n\
         {{\n\
-            \"cause\": \"Brief explanation of the cause in {}\",\n\
-            \"solution\": \"Proposed solution in {}\",\n\
+            \"cause\": \"Brief explanation of the cause in {lang_str}\",\n\
+            \"solution\": \"Proposed solution in {lang_str}\",\n\
             \"actions\": []\n\
         }}\n\n\
-        {}\n\n\
-        Do NOT wrap the JSON in Markdown code blocks. Output pure JSON only.",
-        role_prompt,
-        lang_str,
-        lang_str,
-        lang_str,
-        lang_str,
-        rules_prompt
+        {rules_prompt}\n\n\
+        Do NOT wrap the JSON in Markdown code blocks. Output pure JSON only."
     );
-    
-    let mut final_log = denoise_crash_log(&crash_log);
+
+    let mut final_log = denoise_crash_log(crash_log);
     if final_log.len() > 8000 {
-        let truncate_msg = "\n...[truncated for length]...\n";
         let mut start_idx = final_log.len() - 8000;
         while start_idx < final_log.len() && !final_log.is_char_boundary(start_idx) {
             start_idx += 1;
         }
-        final_log = format!("{}{}", truncate_msg, &final_log[start_idx..]);
+        final_log = format!("\n...[truncated for length]...\n{}", &final_log[start_idx..]);
     }
-    
+
     let user_prompt = format!(
         "Review the following crash log and explain the cause and solution. Limit your response to 150 words.\n\
-        CRITICAL: The values in your JSON response MUST be written in {0}! If {0} is Chinese, you MUST reply in 中文!\n\n\
-        Crash Log:\n{1}",
-        lang_str, final_log
+        CRITICAL: The values in your JSON response MUST be written in {lang_str}! If {lang_str} is Chinese, you MUST reply in 中文!\n\n\
+        Crash Log:\n{final_log}"
     );
-    
+
+    (system_prompt, user_prompt, final_log)
+}
+
+async fn stream_sse_analysis(
+    response: reqwest::Response,
+    app: &AppHandle,
+) -> Result<String, AppError> {
+    use futures_util::StreamExt;
+    let mut stream = response.bytes_stream();
+    let mut full_content = String::new();
+    let mut buffer = String::new();
+
+    while let Some(chunk_result) = stream.next().await {
+        let chunk = chunk_result.map_err(|e| {
+            let msg = format!("Stream error: {}", e);
+            let _ = app.emit("ai-analysis-error", &msg);
+            AppError::from(msg)
+        })?;
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(newline_pos) = buffer.find('\n') {
+            let line = buffer[..newline_pos].trim().to_string();
+            buffer = buffer[newline_pos + 1..].to_string();
+            match parse_stream_line(&line) {
+                StreamParseResult::Content(content) => {
+                    full_content.push_str(&content);
+                    let _ = app.emit("ai-analysis-chunk", content);
+                }
+                StreamParseResult::Done => return Ok(full_content),
+                StreamParseResult::None => {}
+            }
+        }
+    }
+
+    Ok(full_content)
+}
+
+#[tauri::command]
+pub async fn analyze_crash(
+    crash_log: String,
+    language: Option<String>,
+    context_type: Option<String>,
+    app: AppHandle,
+) -> Result<String, AppError> {
+    let settings = get_launcher_settings_sync();
+    let provider = effective_ai_provider(&settings);
+    let (base_url, api_key, model, _local_ai_guard) =
+        resolve_ai_connection(&provider, settings.ai_config).await?;
+
+    let (system_prompt, user_prompt, final_log) =
+        build_analysis_prompts(language.as_deref(), context_type.as_deref(), &crash_log);
+
     tracing::debug!(
         "AI crash analysis started: original_len={}, denoised_len={}",
         crash_log.len(),
@@ -708,7 +750,7 @@ pub async fn analyze_crash(crash_log: String, language: Option<String>, context_
         "AI crash prompt preview: {}",
         crate::logger::redact::truncate_for_log(&final_log, 512)
     );
-    
+
     let request = ChatRequest {
         model,
         messages: vec![
@@ -719,7 +761,7 @@ pub async fn analyze_crash(crash_log: String, language: Option<String>, context_
             ChatMessage {
                 role: "user".to_string(),
                 content: user_prompt,
-            }
+            },
         ],
         temperature: 0.1,
         max_tokens: Some(2048),
@@ -727,7 +769,6 @@ pub async fn analyze_crash(crash_log: String, language: Option<String>, context_
         stream: Some(true),
     };
 
-    // Notify frontend that streaming analysis has started.
     let _ = app.emit("ai-analysis-started", ());
 
     let client = crate::core::utils::http_client_builder()
@@ -735,19 +776,18 @@ pub async fn analyze_crash(crash_log: String, language: Option<String>, context_
         .build()
         .map_err(|e| AppError::from(format!("Failed to build client: {}", e)))?;
 
-    let mut req = client.post(format!("{}/chat/completions", base_url)).json(&request);
-
+    let mut req = client
+        .post(format!("{}/chat/completions", base_url))
+        .json(&request);
     if !api_key.is_empty() {
         req = req.bearer_auth(api_key);
     }
 
-    let response = req.send()
-        .await
-        .map_err(|e| {
-            let msg = format!("API request failed: {}", e);
-            let _ = app.emit("ai-analysis-error", &msg);
-            AppError::from(msg)
-        })?;
+    let response = req.send().await.map_err(|e| {
+        let msg = format!("API request failed: {}", e);
+        let _ = app.emit("ai-analysis-error", &msg);
+        AppError::from(msg)
+    })?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -757,50 +797,8 @@ pub async fn analyze_crash(crash_log: String, language: Option<String>, context_
         return Err(AppError::from(msg));
     }
 
-    // Stream the response body as SSE and forward each content delta to the frontend.
-    use futures_util::StreamExt;
-    let mut stream = response.bytes_stream();
-    let mut full_content = String::new();
-    let mut buffer = String::new();
-    let mut stream_done = false;
+    let full_content = stream_sse_analysis(response, &app).await?;
 
-    while let Some(chunk_result) = stream.next().await {
-        let chunk = match chunk_result {
-            Ok(c) => c,
-            Err(e) => {
-                let msg = format!("Stream error: {}", e);
-                let _ = app.emit("ai-analysis-error", &msg);
-                return Err(AppError::from(msg));
-            }
-        };
-
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-        // Process complete lines from the buffer (SSE is line-delimited).
-        while let Some(newline_pos) = buffer.find('\n') {
-            let line = buffer[..newline_pos].trim().to_string();
-            // Retain the remainder (may be a partial line continued in the next chunk).
-            buffer = buffer[newline_pos + 1..].to_string();
-
-            match parse_stream_line(&line) {
-                StreamParseResult::Content(content) => {
-                    full_content.push_str(&content);
-                    let _ = app.emit("ai-analysis-chunk", content);
-                }
-                StreamParseResult::Done => {
-                    stream_done = true;
-                    break;
-                }
-                StreamParseResult::None => {}
-            }
-        }
-
-        if stream_done {
-            break;
-        }
-    }
-
-    // For embedded, stop the engine after analysis completes.
     if provider == AiProviderType::EmbeddedLlm {
         stop_llama_engine().await;
     }
@@ -811,9 +809,7 @@ pub async fn analyze_crash(crash_log: String, language: Option<String>, context_
         return Err(AppError::from(msg));
     }
 
-    // Notify frontend that streaming has completed with the full text.
     let _ = app.emit("ai-analysis-completed", &full_content);
-
     Ok(full_content)
 }
 

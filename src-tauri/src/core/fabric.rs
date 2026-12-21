@@ -884,38 +884,14 @@ pub async fn install_fabric_instance(
     };
 
     let is_dep = is_dependency.unwrap_or(false);
-    if !is_dep {
-        if let Some(running_state) = app.try_state::<crate::core::launcher::RunningInstances>() {
-            if running_state.is_instance_running(&custom_instance_name).await {
-                return Err(crate::error::DawnlandError::Unknown("GAME_IS_RUNNING".to_string()).into());
-            }
-        }
-    }
-
-    if task_manager.is_instance_busy(&custom_instance_name).await {
-        return Err(crate::error::DawnlandError::Unknown(format!(
-            "CONFLICTING_TASK:{}",
-            custom_instance_name
-        ))
-        .into());
-    }
-
-    if let Ok(all_tasks) = task_manager.load_history().await {
-        for t in all_tasks {
-            if t.status.is_active()
-                && t.task_type
-                    .instance_id()
-                    .as_deref()
-                    .is_some_and(|id| id.eq_ignore_ascii_case(&custom_instance_name))
-            {
-                return Err(crate::error::DawnlandError::Unknown(format!(
-                    "CONFLICTING_TASK:{}",
-                    t.task_type.name()
-                ))
-                .into());
-            }
-        }
-    }
+    crate::core::mod_loader::ensure_instance_install_allowed(
+        &app,
+        &task_manager,
+        &custom_instance_name,
+        !is_dep,
+    )
+    .await
+    .map_err(crate::error::DawnlandError::Unknown)?;
 
     // Pre-create instance directory and dlml.json synchronously so frontend can detect it immediately
     let base_dir = crate::core::mojang::get_minecraft_base();

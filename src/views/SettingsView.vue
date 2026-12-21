@@ -1309,17 +1309,21 @@ watch(selectedLogFile, (name) => {
           <!-- Concurrent Downloads -->
           <div class="space-y-2">
             <div class="flex items-center justify-between">
-              <span class="text-sm font-medium flex items-center gap-1.5 text-foreground">
+              <label
+                for="settings-max-concurrent-downloads"
+                class="text-sm font-medium flex items-center gap-1.5 text-foreground"
+              >
                 {{ $t('settings.general.concurrentDownloadsTitle') }}
                 <DTooltip :content="$t('settings.general.concurrentDownloadsDesc')">
                   <span class="inline-flex p-0.5 rounded-full text-muted-foreground/60 hover:text-foreground hover:bg-neutral-200/50 dark:hover:bg-zinc-800/50 cursor-help transition-colors">
                     <CircleHelp :size="14" />
                   </span>
                 </DTooltip>
-              </span>
+              </label>
               <span class="text-sm font-mono text-primary font-semibold">{{ maxConcurrentDownloads }}</span>
             </div>
             <input
+              id="settings-max-concurrent-downloads"
               v-model.number="maxConcurrentDownloads"
               @change="saveLauncherSettings"
               type="range"
