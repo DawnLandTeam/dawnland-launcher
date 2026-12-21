@@ -369,13 +369,14 @@ pub fn run() {
 
             setup_main_window(app);
             Ok(())
-        })
+        });
+
+    let builder = apply_single_instance_plugin(builder)
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init());
 
-    let builder = apply_single_instance_plugin(builder);
     let builder = apply_aptabase_plugin(builder);
 
     builder
