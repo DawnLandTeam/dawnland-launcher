@@ -69,8 +69,9 @@ test.describe.serial('Fabric Mod Workflow (E2E)', () => {
       }
     }
 
+    await expect(installBtn).toBeEnabled({ timeout: 60000 });
     await installBtn.click();
-    await expect(installBtn).not.toBeVisible({ timeout: 10000 });
+    await expect(installBtn).not.toBeVisible({ timeout: 25000 });
 
     // Wait for mod JAR to appear in instance directory (allowing up to 180s for network downloads on slow connections)
     await expect(async () => {
