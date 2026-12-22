@@ -140,7 +140,7 @@ test.describe.serial('Instance Launch, Prelaunch Warnings & Crash Capture (E2E)'
     await playBtn.click();
 
     // Game log output modal should appear because showGameLog is true
-    await expect(page.getByText(/游戏输出|Game Output/)).toBeVisible({ timeout: 15000 });
+    await expect(page.getByRole('heading', { name: /游戏输出|Game Output/ })).toBeVisible({ timeout: 15000 });
 
     // Verify process logs from our compiled Main class
     await expect(page.getByText('Backend library: LWJGL 3.3.3')).toBeVisible({ timeout: 15000 });
