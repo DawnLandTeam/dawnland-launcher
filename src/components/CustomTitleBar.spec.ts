@@ -64,11 +64,46 @@ describe('CustomTitleBar', () => {
     expect(wrapper.text()).toContain('Dawnland Launcher');
   });
 
-  it('wraps all four action buttons with DTooltip', () => {
+  it('wraps all four action buttons with DTooltip and disables drag region interference', () => {
     const wrapper = mountTitleBar();
+    const controlsContainer = wrapper.find('div.region-no-drag');
+    expect(controlsContainer.exists()).toBe(true);
+
     const tooltips = wrapper.findAllComponents(DTooltip);
     expect(tooltips).toHaveLength(4);
     expect(tooltips.every((t) => t.props('placement') === 'bottom')).toBe(true);
+    expect(tooltips.every((t) => t.props('delay') === 50)).toBe(true);
+
+    const buttons = controlsContainer.findAll('button');
+    expect(buttons).toHaveLength(4);
+    buttons.forEach((btn, index) => {
+      const classes = btn.classes();
+      expect(classes).toContain('cursor-pointer');
+      expect(classes).toContain('group');
+      expect(classes).toContain(index === 3 ? 'active:bg-red-700' : 'active:bg-black/30');
+      const icon = btn.find('svg');
+      expect(icon.exists()).toBe(true);
+      expect(icon.classes()).toContain('group-active:scale-90');
+    });
+  });
+
+  it('disables the corresponding tooltip while its panel is open', async () => {
+    vi.mocked(invoke).mockResolvedValue([]);
+    const wrapper = mountTitleBar();
+    const tooltips = wrapper.findAllComponents(DTooltip);
+    const announcementTooltip = tooltips[0];
+    const notificationTooltip = tooltips[1];
+
+    expect(announcementTooltip.props('disabled')).toBe(false);
+    expect(notificationTooltip.props('disabled')).toBe(false);
+
+    await wrapper.find('button.announcement-toggle').trigger('click');
+    expect(announcementTooltip.props('disabled')).toBe(true);
+    expect(notificationTooltip.props('disabled')).toBe(false);
+
+    await wrapper.find('button.notification-toggle').trigger('click');
+    expect(announcementTooltip.props('disabled')).toBe(false);
+    expect(notificationTooltip.props('disabled')).toBe(true);
   });
 
   it('shows red unread dot on announcement button and opens center mutually exclusively with notifications', async () => {

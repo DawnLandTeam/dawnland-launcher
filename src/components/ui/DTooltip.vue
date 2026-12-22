@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, nextTick } from 'vue';
+import { ref, watch, onMounted, onUnmounted, nextTick } from 'vue';
 
 export interface TooltipProps {
   content?: string;
@@ -104,6 +104,15 @@ const hide = () => {
   isVisible.value = false;
   isPositioned.value = false;
 };
+
+watch(
+  () => props.disabled,
+  (disabled) => {
+    if (disabled) {
+      hide();
+    }
+  },
+);
 
 const handleFocusIn = (event: FocusEvent) => {
   const target = event.target as HTMLElement | null;
