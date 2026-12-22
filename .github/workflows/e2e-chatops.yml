@@ -145,11 +145,147 @@ jobs:
         with:
           node-version: lts/*
 
-      - name: Setup Java 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '21'
+      - name: Ensure Java 21 is available
+        shell: powershell
+        run: |
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          function Test-Java21Home {
+            param([string]$CandidateHome)
+            if ([string]::IsNullOrWhiteSpace($CandidateHome)) { return $null }
+            $javaExe = Join-Path $CandidateHome "bin\java.exe"
+            if (-not (Test-Path $javaExe)) { return $null }
+            $out = cmd.exe /c "`"$javaExe`" -version 2>&1"
+            if ($LASTEXITCODE -ne 0) { return $null }
+            $text = ($out -join "`n")
+            if ($text -match 'version\s+"21(?:\.|")') {
+              return (Resolve-Path $CandidateHome).Path
+            }
+            return $null
+          }
+
+          $cacheRoot = Join-Path $env:USERPROFILE ".dawnland-e2e-java21"
+          $candidates = New-Object System.Collections.Generic.List[string]
+          if (-not [string]::IsNullOrWhiteSpace($env:JAVA_HOME)) {
+            $candidates.Add($env:JAVA_HOME)
+          }
+          if (Test-Path $cacheRoot) {
+            $candidates.Add($cacheRoot)
+            Get-ChildItem -Path $cacheRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+              $candidates.Add($_.FullName)
+            }
+          }
+
+          $searchRoots = @(
+            "C:\Program Files\Microsoft",
+            "C:\Program Files\Eclipse Adoptium",
+            "C:\Program Files\Java",
+            "C:\Program Files\Zulu",
+            (Join-Path $env:USERPROFILE ".dawnland\runtimes"),
+            (Join-Path $env:LOCALAPPDATA "Programs\Java"),
+            (Join-Path $env:LOCALAPPDATA "Programs\Eclipse Adoptium")
+          )
+          foreach ($root in $searchRoots) {
+            if ($root -and (Test-Path $root)) {
+              Get-ChildItem -Path $root -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                $candidates.Add($_.FullName)
+              }
+            }
+          }
+
+          $whereOutput = cmd.exe /c "where.exe java 2>nul"
+          if ($LASTEXITCODE -eq 0 -and $whereOutput) {
+            foreach ($line in $whereOutput) {
+              $trimmed = $line.Trim()
+              if ($trimmed -and (Test-Path $trimmed)) {
+                $binDir = Split-Path -Parent $trimmed
+                $homeDir = Split-Path -Parent $binDir
+                if ($homeDir) { $candidates.Add($homeDir) }
+              }
+            }
+          }
+
+          $java21Home = $null
+          $seen = @{}
+          foreach ($cand in $candidates) {
+            if (-not $cand -or $seen.ContainsKey($cand)) { continue }
+            $seen[$cand] = $true
+            $found = Test-Java21Home $cand
+            if ($found) {
+              $java21Home = $found
+              Write-Host "Found existing Java 21 at: $java21Home"
+              break
+            }
+          }
+
+          if (-not $java21Home) {
+            $jdkUrl = "https://aka.ms/download-jdk/microsoft-jdk-21-windows-x64.zip"
+            $shaUrl = "https://aka.ms/download-jdk/microsoft-jdk-21-windows-x64.zip.sha256sum.txt"
+            $tmpZip = Join-Path $env:TEMP ("microsoft-jdk-21-" + [guid]::NewGuid().ToString("N") + ".zip")
+            $tmpExtract = Join-Path $env:TEMP ("microsoft-jdk-21-extract-" + [guid]::NewGuid().ToString("N"))
+
+            try {
+              Write-Host "No local Java 21 found. Downloading Microsoft OpenJDK 21 from $jdkUrl ..."
+              & curl.exe -fSL --retry 3 --retry-delay 5 --connect-timeout 30 --max-time 300 -o $tmpZip $jdkUrl
+              if ($LASTEXITCODE -ne 0) {
+                throw "Failed to download Microsoft OpenJDK 21 (curl exit code $LASTEXITCODE)."
+              }
+
+              $expectedRaw = (& curl.exe -fSL --retry 3 --retry-delay 5 --connect-timeout 30 --max-time 60 $shaUrl)
+              if ($LASTEXITCODE -ne 0 -or -not $expectedRaw) {
+                throw "Failed to download Microsoft OpenJDK 21 SHA-256 checksum."
+              }
+              $expectedHash = (($expectedRaw -join " ").Trim() -split '\s+')[0].ToLowerInvariant()
+              if ($expectedHash -notmatch '^[0-9a-f]{64}$') {
+                throw "Invalid SHA-256 checksum received: $expectedHash"
+              }
+
+              $actualHash = (Get-FileHash -Path $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actualHash -ne $expectedHash) {
+                throw "SHA-256 checksum mismatch: expected $expectedHash, got $actualHash"
+              }
+              Write-Host "SHA-256 verified: $actualHash"
+
+              New-Item -ItemType Directory -Force -Path $tmpExtract | Out-Null
+              if (Get-Command tar.exe -ErrorAction SilentlyContinue) {
+                & tar.exe -xf $tmpZip -C $tmpExtract
+                if ($LASTEXITCODE -ne 0) {
+                  throw "tar.exe extraction failed (exit code $LASTEXITCODE)."
+                }
+              } else {
+                Expand-Archive -Path $tmpZip -DestinationPath $tmpExtract -Force
+              }
+
+              $extractedRoot = Get-ChildItem -Path $tmpExtract -Directory | Select-Object -First 1
+              if (-not $extractedRoot) {
+                throw "Extracted JDK archive did not contain a top-level directory."
+              }
+
+              $tmpCache = "$cacheRoot.tmp-" + [guid]::NewGuid().ToString("N")
+              New-Item -ItemType Directory -Force -Path $tmpCache | Out-Null
+              Move-Item -Path $extractedRoot.FullName -Destination (Join-Path $tmpCache $extractedRoot.Name)
+              if (Test-Path $cacheRoot) {
+                Remove-Item -Recurse -Force $cacheRoot
+              }
+              Move-Item -Path $tmpCache -Destination $cacheRoot
+
+              $java21Home = Test-Java21Home (Join-Path $cacheRoot $extractedRoot.Name)
+              if (-not $java21Home) {
+                throw "Extracted archive does not contain a valid Java 21 runtime."
+              }
+              Write-Host "Installed Microsoft OpenJDK 21 to: $java21Home"
+            } finally {
+              if (Test-Path $tmpZip) { Remove-Item -Force -ErrorAction SilentlyContinue $tmpZip }
+              if (Test-Path $tmpExtract) { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpExtract }
+              if ($tmpCache -and (Test-Path $tmpCache)) { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpCache }
+            }
+          }
+
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "JAVA_HOME=$java21Home`n", $utf8NoBom)
+          [System.IO.File]::AppendAllText($env:GITHUB_PATH, "$(Join-Path $java21Home 'bin')`n", $utf8NoBom)
+          Write-Host "Exported JAVA_HOME=$java21Home"
+          $javaExeFinal = Join-Path $java21Home "bin\java.exe"
+          cmd.exe /c "`"$javaExeFinal`" -version 2>&1" | ForEach-Object { Write-Host $_ }
 
       - name: Ensure pnpm store dir
         run: pnpm config set store-dir ~/.pnpm-store
@@ -226,13 +362,9 @@ jobs:
             exit 1
           }
           Write-Host "JAVA_HOME: $env:JAVA_HOME"
-          $prevErrorAction = $ErrorActionPreference
-          $ErrorActionPreference = 'Continue'
-          $javaVersionOutput = & $javaExe -version 2>&1
-          $javaExitCode = $LASTEXITCODE
-          $ErrorActionPreference = $prevErrorAction
-          if ($javaExitCode -ne 0) {
-            Write-Host "::error::Failed to run '$javaExe -version' (exit code $javaExitCode)."
+          $javaVersionOutput = cmd.exe /c "`"$javaExe`" -version 2>&1"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::Failed to run '$javaExe -version' (exit code $LASTEXITCODE)."
             exit 1
           }
           $javaVersionOutput | ForEach-Object { Write-Host $_ }
