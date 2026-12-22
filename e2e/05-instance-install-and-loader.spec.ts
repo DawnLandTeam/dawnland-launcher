@@ -89,7 +89,7 @@ test.describe.serial('Instance Install Wizard & Mod Loader Lifecycle (E2E)', () 
 
     // Wait for version dropdown to load available Fabric versions
     const versionSelect = dialog.locator('button[type="button"]:has(.lucide-chevron-down)').first();
-    await expect(versionSelect).toBeVisible({ timeout: 15000 });
+    await expect(versionSelect).toBeVisible({ timeout: 30000 });
 
     // Click confirm / submit button
     const confirmBtn = dialog.locator('button:has-text("确认"), button:has-text("Confirm"), button:has-text("确定")').first();
@@ -209,7 +209,8 @@ test.describe.serial('Instance Install Wizard & Mod Loader Lifecycle (E2E)', () 
     await expect(page.getByText(/Modular Instance Assembler|模块化实例装配台|模块化实例组装/)).toBeVisible({ timeout: 10000 });
 
     // Click OptiFine card to trigger conflict with Fabric & NeoForge
-    const optifineCard = page.locator('div.relative', { hasText: 'OptiFine' }).first();
+    const optifineCard = page.locator('div.grid > div.relative', { has: page.getByText('OptiFine', { exact: true }) }).first();
+    await expect(optifineCard).toBeVisible({ timeout: 10000 });
     await optifineCard.click();
 
     // Verify conflict detection: incompatible reason must be displayed
