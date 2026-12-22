@@ -429,6 +429,25 @@ impl ModParser {
         Ok(())
     }
 
+    fn metadata_from_cache_row(row: &rusqlite::Row<'_>) -> Option<(String, ModMetadata)> {
+        let key = row.get::<_, String>(0).ok()?;
+        let depends_str: String = row.get(5).unwrap_or_else(|_| "[]".to_string());
+        let provides_str: String = row.get(6).unwrap_or_else(|_| "[]".to_string());
+        Some((
+            key,
+            ModMetadata {
+                mod_id: row.get(1).ok(),
+                name: row.get(2).ok(),
+                version: row.get(3).ok(),
+                has_icon: row.get::<_, i32>(4).unwrap_or(0) == 1,
+                depends: serde_json::from_str(&depends_str).unwrap_or_default(),
+                provides: serde_json::from_str(&provides_str).unwrap_or_default(),
+                detected_loader: row.get(7).ok(),
+                zh_name_embedded: row.get(8).ok(),
+            },
+        ))
+    }
+
     pub fn load_all_cache(&self) -> HashMap<String, ModMetadata> {
         let mut map = HashMap::new();
         if let Ok(conn) = open_db_with_timeout(&self.db_path) {
@@ -437,25 +456,8 @@ impl ModParser {
             ) {
                 if let Ok(mut rows) = stmt.query([]) {
                     while let Ok(Some(row)) = rows.next() {
-                        if let Ok(key) = row.get::<_, String>(0) {
-                            let depends_str: String =
-                                row.get(5).unwrap_or_else(|_| "[]".to_string());
-                            let provides_str: String =
-                                row.get(6).unwrap_or_else(|_| "[]".to_string());
-                            map.insert(
-                                key,
-                                ModMetadata {
-                                    mod_id: row.get(1).ok(),
-                                    name: row.get(2).ok(),
-                                    version: row.get(3).ok(),
-                                    has_icon: row.get::<_, i32>(4).unwrap_or(0) == 1,
-                                    depends: serde_json::from_str(&depends_str).unwrap_or_default(),
-                                    provides: serde_json::from_str(&provides_str)
-                                        .unwrap_or_default(),
-                                    detected_loader: row.get(7).ok(),
-                                    zh_name_embedded: row.get(8).ok(),
-                                },
-                            );
+                        if let Some((key, meta)) = Self::metadata_from_cache_row(row) {
+                            map.insert(key, meta);
                         }
                     }
                 }
@@ -464,43 +466,107 @@ impl ModParser {
         map
     }
 
+    fn load_cache_entries_chunk(
+        conn: &rusqlite::Connection,
+        chunk: &[String],
+        map: &mut HashMap<String, ModMetadata>,
+    ) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT cache_key, mod_id, name, version, has_icon, depends, provides, detected_loader, zh_name_embedded
+             FROM mod_cache WHERE cache_key IN ({})",
+            placeholders
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return;
+        };
+        let params_iter = chunk.iter().map(|k| k as &dyn rusqlite::ToSql);
+        let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(params_iter)) else {
+            return;
+        };
+        while let Ok(Some(row)) = rows.next() {
+            if let Some((key, meta)) = Self::metadata_from_cache_row(row) {
+                map.insert(key, meta);
+            }
+        }
+    }
+
+    /// Load cached metadata only for the requested `cache_key`s in chunked queries
+    /// to avoid reading unrelated instances' entries into memory.
+    pub fn load_cache_entries_for_keys(&self, keys: &[String]) -> HashMap<String, ModMetadata> {
+        let mut map = HashMap::new();
+        if keys.is_empty() {
+            return map;
+        }
+        let Ok(conn) = open_db_with_timeout(&self.db_path) else {
+            return map;
+        };
+        for chunk in keys.chunks(500) {
+            Self::load_cache_entries_chunk(&conn, chunk, &mut map);
+        }
+        map
+    }
+
     pub fn set_cache_entry(&self, key: &str, meta: &ModMetadata) {
+        self.set_cache_entries_batch(&[(key.to_string(), meta.clone())]);
+    }
+
+    /// Persist multiple `mod_cache` entries in a single SQLite transaction.
+    pub fn set_cache_entries_batch(&self, entries: &[(String, ModMetadata)]) {
+        if entries.is_empty() {
+            return;
+        }
         let _lock = MOD_CACHE_WRITE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Ok(conn) = open_db_with_timeout(&self.db_path) {
+        let Ok(mut conn) = open_db_with_timeout(&self.db_path) else {
+            return;
+        };
+        let Ok(tx) = conn.transaction() else {
+            return;
+        };
+
+        for (key, meta) in entries {
             let depends_str =
                 serde_json::to_string(&meta.depends).unwrap_or_else(|_| "[]".to_string());
             let provides_str =
                 serde_json::to_string(&meta.provides).unwrap_or_else(|_| "[]".to_string());
-            if let Err(e) = conn.execute(
-                "INSERT OR REPLACE INTO mod_cache (cache_key, mod_id, name, version, has_icon, depends, provides, detected_loader, zh_name_embedded) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                rusqlite::params![
-                    key,
-                    meta.mod_id,
-                    meta.name,
-                    meta.version,
-                    if meta.has_icon { 1 } else { 0 },
-                    depends_str,
-                    provides_str,
-                    meta.detected_loader,
-                    meta.zh_name_embedded
-                ],
-            ) {
-                tracing::warn!("Failed to insert cache entry for {}: {}", key, e);
+            let full_res = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO mod_cache (cache_key, mod_id, name, version, has_icon, depends, provides, detected_loader, zh_name_embedded) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .and_then(|mut stmt| {
+                    stmt.execute(rusqlite::params![
+                        key,
+                        meta.mod_id,
+                        meta.name,
+                        meta.version,
+                        if meta.has_icon { 1 } else { 0 },
+                        depends_str,
+                        provides_str,
+                        meta.detected_loader,
+                        meta.zh_name_embedded
+                    ])
+                });
 
-                // Fallback for missing columns if migration failed
-                let _ = conn.execute(
+            if let Err(e) = full_res {
+                tracing::warn!("Failed to insert cache entry for {}: {}", key, e);
+                if let Ok(mut fallback_stmt) = tx.prepare_cached(
                     "INSERT OR REPLACE INTO mod_cache (cache_key, mod_id, name, version, has_icon) VALUES (?, ?, ?, ?, ?)",
-                    rusqlite::params![
+                ) {
+                    let _ = fallback_stmt.execute(rusqlite::params![
                         key,
                         meta.mod_id,
                         meta.name,
                         meta.version,
                         if meta.has_icon { 1 } else { 0 }
-                    ],
-                );
+                    ]);
+                }
             }
+        }
+
+        if let Err(e) = tx.commit() {
+            tracing::warn!("Failed to commit mod_cache batch transaction: {}", e);
         }
     }
 
@@ -595,8 +661,150 @@ impl ModParser {
         Ok(prefixes)
     }
 
-    /// Prune unreferenced `cache.db` entries and orphaned icon PNGs under `<base_dir>/.mod_cache`.
-    /// Prune unreferenced `cache.db` entries and orphaned icon PNGs under `<base_dir>/.mod_cache`.
+    /// Estimate bytes occupied by orphaned icon PNGs under `<base_dir>/.mod_cache/icons`
+    /// without mutating the database or deleting any files.
+    pub fn estimate_unreferenced_icon_bytes(base_dir: &Path) -> Result<u64, String> {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Self::estimate_unreferenced_icon_bytes_at(base_dir, now_secs)
+    }
+
+    fn ensure_regular_dir(path: &Path, label: &str) -> Result<bool, String> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(format!(
+                    "Failed to inspect {} {}: {}",
+                    label,
+                    path.display(),
+                    e
+                ));
+            }
+        };
+        Ok(!meta.file_type().is_symlink() && meta.file_type().is_dir())
+    }
+
+    fn collect_live_icon_names_from_db(
+        db_path: &Path,
+        live_prefixes: &HashSet<String>,
+    ) -> HashSet<String> {
+        let mut live_icon_names = HashSet::new();
+        let Ok(db_meta) = fs::symlink_metadata(db_path) else {
+            return live_icon_names;
+        };
+        if db_meta.file_type().is_symlink() || !db_meta.file_type().is_file() {
+            return live_icon_names;
+        }
+        let Ok(conn) = open_db_with_timeout(db_path) else {
+            return live_icon_names;
+        };
+        let Ok(mut stmt) = conn.prepare("SELECT cache_key, mod_id FROM mod_cache") else {
+            return live_icon_names;
+        };
+        let Ok(mapped) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        }) else {
+            return live_icon_names;
+        };
+        for (key, mod_id_opt) in mapped.flatten() {
+            if live_prefixes.iter().any(|prefix| key.starts_with(prefix)) {
+                live_icon_names.insert(icon_match_key(&format!(
+                    "{}.png",
+                    sanitize_icon_stem(&key)
+                )));
+                let resolved_stem = resolve_icon_stem(mod_id_opt.as_deref(), &key);
+                live_icon_names.insert(icon_match_key(&format!(
+                    "{}.png",
+                    sanitize_icon_stem(resolved_stem)
+                )));
+            }
+        }
+        live_icon_names
+    }
+
+    fn is_recent_tmp_icon(file_name: &str, metadata: &fs::Metadata, now_secs: u64) -> bool {
+        if !file_name.starts_with(".tmp_") || !file_name.ends_with(".png") {
+            return false;
+        }
+        metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| now_secs.saturating_sub(d.as_secs()) < TMP_ICON_ORPHAN_GRACE_SECS)
+            .unwrap_or(true)
+    }
+
+    fn reclaimable_icon_file_bytes(
+        entry: &fs::DirEntry,
+        now_secs: u64,
+        live_icon_names: &HashSet<String>,
+        sanitized_prefixes: &[String],
+    ) -> u64 {
+        let Ok(ft) = entry.file_type() else {
+            return 0;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            return 0;
+        }
+        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+            return 0;
+        };
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return 0;
+        }
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        if Self::is_recent_tmp_icon(&file_name, &metadata, now_secs) {
+            return 0;
+        }
+        let stem = Path::new(&file_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let match_name = icon_match_key(&file_name);
+        let match_stem = icon_match_key(stem);
+        if live_icon_names.contains(&match_name)
+            || sanitized_prefixes.iter().any(|p| match_stem.starts_with(p))
+        {
+            return 0;
+        }
+        metadata.len()
+    }
+
+    fn estimate_unreferenced_icon_bytes_at(base_dir: &Path, now_secs: u64) -> Result<u64, String> {
+        let cache_dir = base_dir.join(".mod_cache");
+        if !Self::ensure_regular_dir(&cache_dir, "mod cache directory")? {
+            return Ok(0);
+        }
+        let icons_dir = cache_dir.join("icons");
+        if !Self::ensure_regular_dir(&icons_dir, "mod icon directory")? {
+            return Ok(0);
+        }
+
+        let live_prefixes = Self::collect_live_mod_key_prefixes(base_dir)?;
+        let sanitized_prefixes: Vec<String> = live_prefixes
+            .iter()
+            .map(|p| icon_match_key(&sanitize_icon_stem(p)))
+            .collect();
+        let live_icon_names =
+            Self::collect_live_icon_names_from_db(&cache_dir.join("cache.db"), &live_prefixes);
+
+        let entries = fs::read_dir(&icons_dir)
+            .map_err(|e| format!("Failed to read icons dir {}: {}", icons_dir.display(), e))?;
+        let reclaimable_bytes = entries.flatten().fold(0u64, |acc, entry| {
+            acc.saturating_add(Self::reclaimable_icon_file_bytes(
+                &entry,
+                now_secs,
+                &live_icon_names,
+                &sanitized_prefixes,
+            ))
+        });
+
+        Ok(reclaimable_bytes)
+    }
+
     pub fn prune_unreferenced(
         base_dir: &Path,
         retention_secs: u64,
@@ -2275,5 +2483,93 @@ logoFile="./icon.png"
             assert_eq!(stats.removed_icons, 1);
             assert!(!mixed_case_icon.exists());
         }
+    }
+
+    #[test]
+    fn test_batch_cache_write_and_chunked_key_lookup() {
+        let dir = tempdir().unwrap();
+        let parser = ModParser::new(dir.path());
+
+        assert!(parser.load_cache_entries_for_keys(&[]).is_empty());
+
+        let batch: Vec<(String, ModMetadata)> = (0..620)
+            .map(|i| {
+                (
+                    format!("v4_mod_{}", i),
+                    ModMetadata {
+                        mod_id: Some(format!("mod_{}", i)),
+                        name: Some(format!("Mod {}", i)),
+                        version: Some("1.0.0".to_string()),
+                        has_icon: i % 2 == 0,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        parser.set_cache_entries_batch(&batch);
+
+        let requested: Vec<String> = (0..620)
+            .step_by(2)
+            .map(|i| format!("v4_mod_{}", i))
+            .chain(std::iter::once("non_existent_key".to_string()))
+            .collect();
+        let loaded = parser.load_cache_entries_for_keys(&requested);
+        assert_eq!(loaded.len(), 310);
+        assert_eq!(loaded.get("v4_mod_0").unwrap().mod_id.as_deref(), Some("mod_0"));
+        assert_eq!(loaded.get("v4_mod_618").unwrap().mod_id.as_deref(), Some("mod_618"));
+        assert!(!loaded.contains_key("v4_mod_1"));
+    }
+
+    #[test]
+    fn test_estimate_unreferenced_icon_bytes_excludes_live_mod_icons() {
+        let temp = tempfile::tempdir().unwrap();
+        let base_dir = temp.path();
+        let mods_dir = base_dir.join("versions").join("Inst1").join("mods");
+        let icons_dir = base_dir.join(".mod_cache").join("icons");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::create_dir_all(&icons_dir).unwrap();
+
+        let jar_path = mods_dir.join("live-mod.jar");
+        let jar_bytes = b"live-jar-content";
+        fs::write(&jar_path, jar_bytes).unwrap();
+        let meta = fs::metadata(&jar_path).unwrap();
+        let mtime = meta
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let live_icon_key = format!(
+            "{}_{}_{}_{}_hash",
+            MOD_PARSER_CACHE_VERSION,
+            "live-mod.jar",
+            meta.len(),
+            mtime
+        );
+
+        let parser = ModParser::new(base_dir);
+        parser.set_cache_entry(
+            &live_icon_key,
+            &ModMetadata {
+                mod_id: Some("live_mod".to_string()),
+                name: Some("Live Mod".to_string()),
+                has_icon: true,
+                ..Default::default()
+            },
+        );
+
+        let live_icon = icons_dir.join("live_mod.png");
+        let orphan_icon = icons_dir.join("orphan_mod.png");
+        let recent_tmp = icons_dir.join(".tmp_recent.png");
+        fs::write(&live_icon, vec![1u8; 400]).unwrap();
+        fs::write(&orphan_icon, vec![2u8; 750]).unwrap();
+        fs::write(&recent_tmp, vec![3u8; 200]).unwrap();
+
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let est = ModParser::estimate_unreferenced_icon_bytes_at(base_dir, now_secs).unwrap();
+        assert_eq!(est, 750);
     }
 }

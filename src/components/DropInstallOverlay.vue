@@ -140,7 +140,7 @@ function summarizeFileKinds(files: InspectedDropFile[]): string {
       parts.push(`${count} ${getKindLabel(kind)}`);
     }
   }
-  return parts.join('、');
+  return parts.join(', ');
 }
 
 const dragSummaryText = computed(() => {
@@ -358,6 +358,90 @@ function describeIncompatReason(issue: ModIncompatIssue, reason: ModIncompatReas
   }
 }
 
+async function resolveIncompatibleFiles(
+  files: InspectedDropFile[],
+  targetInstance: (typeof instances.value)[number] | undefined,
+): Promise<InspectedDropFile[] | null> {
+  if (!targetInstance) return files;
+  const issues = findIncompatibleMods(files, {
+    loaderType: targetInstance.loaderType,
+    mcVersion: targetInstance.mcVersion,
+  });
+  if (issues.length === 0) return files;
+
+  const decision = await requestIncompatConfirm(issues, targetInstance);
+  if (decision === 'cancel') return null;
+  if (decision === 'skip') {
+    const skipPaths = new Set(issues.map((i) => i.file.path));
+    const filtered = files.filter((f) => !skipPaths.has(f.path));
+    return filtered.length > 0 ? filtered : null;
+  }
+  return files;
+}
+
+async function handleOverwriteConflicts(
+  report: Awaited<ReturnType<typeof importFilesToInstance>>,
+  filesToImport: InspectedDropFile[],
+  instanceId: string,
+  instanceLabel: string,
+  targetWorld?: string,
+): Promise<void> {
+  const fileExistsSkips = report.skipped.filter((sk) => sk.reason === 'FILE_EXISTS');
+  if (fileExistsSkips.length === 0) return;
+
+  const conflictFiles = filesToImport.filter((f) =>
+    fileExistsSkips.some((sk) => sk.filename === f.filename),
+  );
+  const shouldOverwrite = await requestOverwriteConfirm(
+    conflictFiles.map((f) => ({ filename: f.filename, kind: f.kind })),
+    instanceLabel,
+  );
+  if (!shouldOverwrite) return;
+
+  const overwriteReport = await importFilesToInstance(instanceId, conflictFiles, targetWorld, true);
+  report.skipped = report.skipped.filter(
+    (sk) => !conflictFiles.some((cf) => cf.filename === sk.filename),
+  );
+  report.succeeded.push(...overwriteReport.succeeded);
+  report.failed.push(...overwriteReport.failed);
+}
+
+function notifyImportReport(
+  report: Awaited<ReturnType<typeof importFilesToInstance>>,
+  instanceId: string,
+): void {
+  if (report.succeeded.length > 0) {
+    const counts = new Map<DetectedFileKind, number>();
+    for (const s of report.succeeded) {
+      counts.set(s.kind, (counts.get(s.kind) || 0) + 1);
+    }
+    const summary = Array.from(counts.entries())
+      .map(([k, c]) => `${c} ${getKindLabel(k)}`)
+      .join(', ');
+
+    toast.success(
+      t('dropInstall.importSuccessTitle', 'Import successful'),
+      t('dropInstall.importSuccessDesc', { summary, instance: instanceId }),
+    );
+  }
+
+  for (const sk of report.skipped) {
+    if (sk.reason === 'NO_WORLD_FOUND') {
+      toast.error(
+        t('dropInstall.noWorldForDatapackTitle', 'Cannot import datapack'),
+        t('dropInstall.noWorldForDatapackDesc', { instance: instanceId }),
+      );
+    }
+  }
+
+  if (report.failed.length > 0) {
+    toast.error(
+      t('dropInstall.importFailedTitle', 'Failed to import some files'),
+      report.failed.map((f) => `${f.filename}: ${f.error}`).join('; '),
+    );
+  }
+}
+
 async function executeImportAndNotify(
   instanceId: string,
   files: InspectedDropFile[],
@@ -367,6 +451,7 @@ async function executeImportAndNotify(
     await fetchInstances();
   }
   const targetInstance = instances.value.find((i) => i.id === instanceId);
+  const instanceLabel = targetInstance?.name || instanceId;
   if (targetInstance && isInstanceBusy(targetInstance)) {
     toast.error(
       t('dropInstall.instanceBusyTitle', 'Instance is busy'),
@@ -377,94 +462,24 @@ async function executeImportAndNotify(
   if (isInstanceActive(instanceId)) {
     toast.error(
       t('dropInstall.instanceRunningTitle', 'Game is running'),
-      t('dropInstall.instanceRunningDesc', { instance: targetInstance?.name || instanceId }),
+      t('dropInstall.instanceRunningDesc', { instance: instanceLabel }),
     );
     return;
   }
 
-  // Ask for confirmation before importing incompatible mods
-  let filesToImport = files;
-  if (targetInstance) {
-    const issues = findIncompatibleMods(files, {
-      loaderType: targetInstance.loaderType,
-      mcVersion: targetInstance.mcVersion,
-    });
-    if (issues.length > 0) {
-      const decision = await requestIncompatConfirm(issues, targetInstance);
-      if (decision === 'cancel') return;
-      if (decision === 'skip') {
-        const skipPaths = new Set(issues.map((i) => i.file.path));
-        filesToImport = files.filter((f) => !skipPaths.has(f.path));
-        if (filesToImport.length === 0) return;
-      }
-    }
-  }
+  const filesToImport = await resolveIncompatibleFiles(files, targetInstance);
+  if (!filesToImport) return;
 
   try {
     const report = await importFilesToInstance(instanceId, filesToImport, targetWorld, false);
-
-    const fileExistsSkips = report.skipped.filter((sk) => sk.reason === 'FILE_EXISTS');
-    if (fileExistsSkips.length > 0) {
-      const conflictFiles = filesToImport.filter((f) =>
-        fileExistsSkips.some((sk) => sk.filename === f.filename),
-      );
-      const shouldOverwrite = await requestOverwriteConfirm(
-        conflictFiles.map((f) => ({ filename: f.filename, kind: f.kind })),
-        targetInstance?.name || instanceId,
-      );
-      if (shouldOverwrite) {
-        const overwriteReport = await importFilesToInstance(
-          instanceId,
-          conflictFiles,
-          targetWorld,
-          true,
-        );
-        report.skipped = report.skipped.filter(
-          (sk) => !conflictFiles.some((cf) => cf.filename === sk.filename),
-        );
-        report.succeeded.push(...overwriteReport.succeeded);
-        report.failed.push(...overwriteReport.failed);
-      }
-    }
-
-    if (report.succeeded.length > 0) {
-      const counts = new Map<DetectedFileKind, number>();
-      for (const s of report.succeeded) {
-        counts.set(s.kind, (counts.get(s.kind) || 0) + 1);
-      }
-      const summaryParts: string[] = [];
-      for (const [k, c] of counts.entries()) {
-        summaryParts.push(`${c} ${getKindLabel(k)}`);
-      }
-      const summary = summaryParts.join(', ');
-
-      toast.success(
-        t('dropInstall.importSuccessTitle', 'Import successful'),
-        t('dropInstall.importSuccessDesc', { summary, instance: instanceId }),
-      );
-    }
-
-    for (const sk of report.skipped) {
-      if (sk.reason === 'NO_WORLD_FOUND') {
-        toast.error(
-          t('dropInstall.noWorldForDatapackTitle', 'Cannot import datapack'),
-          t('dropInstall.noWorldForDatapackDesc', { instance: instanceId }),
-        );
-      }
-    }
-
-    if (report.failed.length > 0) {
-      toast.error(
-        t('dropInstall.importFailedTitle', 'Failed to import some files'),
-        report.failed.map((f) => `${f.filename}: ${f.error}`).join('; '),
-      );
-    }
+    await handleOverwriteConflicts(report, filesToImport, instanceId, instanceLabel, targetWorld);
+    notifyImportReport(report, instanceId);
   } catch (err: unknown) {
     const errorMsg = getErrorMessage(err);
-    if (errorMsg.includes('GAME_IS_RUNNING') || errorMsg.includes('正在运行')) {
+    if (errorMsg.includes('GAME_IS_RUNNING')) {
       toast.error(
         t('dropInstall.instanceRunningTitle', 'Game is running'),
-        t('dropInstall.instanceRunningDesc', { instance: targetInstance?.name || instanceId }),
+        t('dropInstall.instanceRunningDesc', { instance: instanceLabel }),
       );
     } else {
       toast.error(t('dropInstall.importFailedTitle', 'Import failed'), errorMsg);
@@ -805,9 +820,9 @@ onUnmounted(() => {
 
       <!-- Instance Selector -->
       <div v-if="!requireWorldSelectionOnly" class="space-y-1.5">
-        <label class="text-xs font-medium text-neutral-700 dark:text-zinc-300">
+        <span class="block text-xs font-medium text-neutral-700 dark:text-zinc-300">
           {{ t('dropInstall.targetInstanceLabel', 'Target Instance') }}
-        </label>
+        </span>
         <DSelect
           v-model="selectedTargetInstanceId"
           :options="availableInstanceOptions"
@@ -821,9 +836,9 @@ onUnmounted(() => {
 
       <!-- World Selector (when Datapack is included) -->
       <div v-if="pendingNeedsWorldSelection" class="space-y-1.5">
-        <label class="text-xs font-medium text-neutral-700 dark:text-zinc-300">
+        <span class="block text-xs font-medium text-neutral-700 dark:text-zinc-300">
           {{ t('dropInstall.targetWorldLabel', 'Target World (Datapack)') }}
-        </label>
+        </span>
         <DSelect
           v-model="selectedTargetWorld"
           :options="worldOptions"
@@ -874,10 +889,11 @@ onUnmounted(() => {
       </div>
 
       <div class="space-y-1.5">
-        <label class="text-xs font-medium text-neutral-700 dark:text-zinc-300">
+        <label for="drop-modpack-instance-name" class="block text-xs font-medium text-neutral-700 dark:text-zinc-300">
           {{ t('install.instanceName', 'Instance Name') }}
         </label>
         <DInput
+          id="drop-modpack-instance-name"
           v-model="modpackInstanceName"
           :placeholder="t('modpacks.defaultInstanceName', 'Enter instance name')"
           @update:model-value="modpackNameError = null"

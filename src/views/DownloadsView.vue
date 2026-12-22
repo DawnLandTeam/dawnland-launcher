@@ -143,12 +143,6 @@ onMounted(() => {
         <WorldInstallTab v-else-if="activeTab === 'world'" />
         <DatapackInstallTab v-else-if="activeTab === 'datapack'" />
       </keep-alive>
-      
-      <div v-if="!['instance', 'modpack', 'mod', 'resourcepack', 'shader', 'world', 'datapack'].includes(activeTab)" class="flex-1 flex flex-col items-center justify-center text-neutral-400">
-        <component :is="tabs.find(t => t.id === activeTab)?.icon" class="w-12 h-12 mb-4 opacity-30" />
-        <p class="text-lg font-medium text-neutral-500 dark:text-neutral-400">{{ t(tabs.find(t => t.id === activeTab)?.name || '') }} 下载模块</p>
-        <p class="text-sm mt-2">施工中...</p>
-      </div>
     </div>
   </div>
 </template>

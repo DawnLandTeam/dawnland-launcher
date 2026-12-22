@@ -16,6 +16,10 @@ const instanceUpdateTaskIds = ref<Record<string, string>>({});
 // Set of task IDs that the user has acknowledged or dismissed via "Finish" or "Back"
 const dismissedTaskIds = ref<Set<string>>(new Set());
 
+function isTaskDismissed(taskId: string): boolean {
+  return dismissedTaskIds.value.has(taskId);
+}
+
 export function useModpackInstallState() {
   function setDownloadsModpackTaskId(taskId: string | null) {
     downloadsModpackTaskId.value = taskId;
@@ -48,10 +52,6 @@ export function useModpackInstallState() {
     }
   }
 
-  function isTaskDismissed(taskId: string): boolean {
-    return dismissedTaskIds.value.has(taskId);
-  }
-
   function clearState() {
     downloadsModpackTaskId.value = null;
     instanceUpdateTaskIds.value = {};
@@ -68,7 +68,7 @@ export function useModpackInstallState() {
         !isTaskDismissed(t.id) &&
         isTaskActive(t.status)
     );
-    return found || null;
+    return found ?? null;
   }
 
   function findActiveUntrackedInstanceUpdateTask<T extends { id: string; status: any; task_type: any }>(
@@ -83,7 +83,7 @@ export function useModpackInstallState() {
         !isTaskDismissed(t.id) &&
         isTaskActive(t.status)
     );
-    return found || null;
+    return found ?? null;
   }
 
   function findRestorableDownloadsModpackTask<T extends { id: string; status: any; task_type: any }>(

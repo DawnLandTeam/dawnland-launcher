@@ -69,7 +69,9 @@ async function initViewer() {
     let capeUrl = props.account.textures.capeUrl;
     try {
       capeUrl = await getProxiedImageBase64(invoke, capeUrl);
-    } catch(e) {}
+    } catch (e) {
+      logger.debug("Failed to proxy initial cape URL, falling back to raw URL:", e);
+    }
     viewer.loadCape(capeUrl).catch(e => logger.warn("Failed to load cape:", e));
   }
   
@@ -81,6 +83,51 @@ async function initViewer() {
   skinContainer.value.appendChild(viewer.canvas);
 }
 
+async function resolveProxiedTextureUrl(url: string, label: string): Promise<string> {
+  try {
+    return await getProxiedImageBase64(invoke, url, true);
+  } catch (e) {
+    logger.debug(`Failed to proxy updated ${label} URL, falling back to raw URL:`, e);
+    return url;
+  }
+}
+
+async function loadViewerSkinWithFallback(target: SkinViewer, skinUrl: string): Promise<void> {
+  try {
+    await target.loadSkin(skinUrl);
+  } catch (e) {
+    logger.warn("Failed to load updated skin:", e);
+    if (skinUrl !== STEVE_SKIN_BASE64) {
+      try {
+        await target.loadSkin(STEVE_SKIN_BASE64);
+      } catch {
+        // Ignore fallback skin failure
+      }
+    }
+  }
+}
+
+async function applyTexturesToViewer(textures: AccountTextures) {
+  if (!viewer) return;
+  const skinUrl = textures.skinUrl
+    ? await resolveProxiedTextureUrl(textures.skinUrl, 'skin')
+    : STEVE_SKIN_BASE64;
+
+  void loadViewerSkinWithFallback(viewer, skinUrl);
+
+  if (textures.capeUrl) {
+    const capeUrl = await resolveProxiedTextureUrl(textures.capeUrl, 'cape');
+    viewer.loadCape(capeUrl).catch((e) => logger.warn("Failed to load updated cape:", e));
+  } else {
+    viewer.resetCape();
+  }
+}
+
+function isMicrosoftReauthError(err: unknown): boolean {
+  if (err === 'MICROSOFT_REAUTH_REQUIRED') return true;
+  return typeof err === 'object' && err !== null && 'code' in err && (err as { code?: unknown }).code === 'MICROSOFT_REAUTH_REQUIRED';
+}
+
 async function fetchTextures() {
   if (!props.account) return;
   isLoading.value = true;
@@ -89,33 +136,9 @@ async function fetchTextures() {
   try {
     const textures = await invoke<AccountTextures>('fetch_account_textures', { accountId: props.account.id });
     emit('textures-updated', { ...props.account, textures });
-    if (viewer) {
-      let skinUrl = textures.skinUrl || STEVE_SKIN_BASE64;
-      if (textures.skinUrl) {
-        try {
-          skinUrl = await getProxiedImageBase64(invoke, skinUrl, true);
-        } catch(e) {}
-      }
-
-      viewer.loadSkin(skinUrl).catch(e => {
-        logger.warn("Failed to load updated skin:", e);
-        if (skinUrl !== STEVE_SKIN_BASE64) {
-          viewer?.loadSkin(STEVE_SKIN_BASE64).catch(() => {});
-        }
-      });
-      
-      if (textures.capeUrl) {
-        let capeUrl = textures.capeUrl;
-        try {
-          capeUrl = await getProxiedImageBase64(invoke, capeUrl, true);
-        } catch(e) {}
-        viewer.loadCape(capeUrl).catch(e => logger.warn("Failed to load updated cape:", e));
-      } else {
-        viewer.resetCape();
-      }
-    }
-  } catch (e: any) {
-    if (typeof e === 'object' && e?.code === 'MICROSOFT_REAUTH_REQUIRED' || e === 'MICROSOFT_REAUTH_REQUIRED') {
+    await applyTexturesToViewer(textures);
+  } catch (e: unknown) {
+    if (isMicrosoftReauthError(e)) {
       isReauthRequired.value = true;
     }
     errorMsg.value = getErrorMessage(e);
@@ -184,6 +207,7 @@ async function uploadSkin() {
           openSafe(props.account.authlibUrl);
         }
       } catch (e) {
+        logger.debug("Failed to resolve authlib metadata homepage, using server URL:", e);
         openSafe(props.account.authlibUrl);
       }
     }
@@ -195,11 +219,9 @@ watch(() => props.show, (newVal) => {
     nextTick(() => {
       initViewer();
     });
-  } else {
-    if (viewer) {
-      viewer.dispose();
-      viewer = null;
-    }
+  } else if (viewer) {
+    viewer.dispose();
+    viewer = null;
   }
 });
 </script>
@@ -220,8 +242,8 @@ watch(() => props.show, (newVal) => {
         v-if="account?.accountType === 'microsoft'"
         v-model="skinVariant"
         :options="[
-          { label: 'Steve (经典)', value: 'classic' },
-          { label: 'Alex (纤细)', value: 'slim' }
+          { label: t('accounts.skinClassic'), value: 'classic' },
+          { label: t('accounts.skinSlim'), value: 'slim' }
         ]"
         class="w-full justify-center"
       />
@@ -235,7 +257,7 @@ watch(() => props.show, (newVal) => {
           @click="reLogin"
         >
           <RefreshCw :size="16" :class="{ 'animate-spin': isLoading }" />
-          {{ t('accounts.reLogin', '重新登录') }}
+          {{ t('accounts.reLogin') }}
         </DButton>
 
         <template v-else>
@@ -246,7 +268,7 @@ watch(() => props.show, (newVal) => {
             @click="fetchTextures"
           >
             <RefreshCw :size="16" :class="{ 'animate-spin': isLoading }" />
-            {{ t('accounts.refreshSkin', '刷新外观') }}
+            {{ t('accounts.refreshSkin') }}
           </DButton>
 
           <DButton
@@ -259,7 +281,7 @@ watch(() => props.show, (newVal) => {
             <Loader2 v-if="isUploading" :size="16" class="animate-spin" />
             <Upload v-else-if="account?.accountType === 'microsoft'" :size="16" />
             <ExternalLink v-else :size="16" />
-            {{ account?.accountType === 'microsoft' ? t('accounts.changeSkin', '更换皮肤') : t('accounts.website', '前往官网') }}
+            {{ account?.accountType === 'microsoft' ? t('accounts.changeSkin') : t('accounts.website') }}
           </DButton>
         </template>
       </div>

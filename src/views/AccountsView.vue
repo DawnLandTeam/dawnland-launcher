@@ -4,23 +4,27 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { 
-  User, Trash2, Plus, UserPlus, Loader2, WifiOff, Globe, MonitorCheck, AlertCircle
+  User, Trash2, Plus, UserPlus, Loader2, WifiOff, Globe, MonitorCheck, AlertCircle, Server
 } from "@lucide/vue";
+import { useI18n } from "vue-i18n";
 import { DialogContent, DialogTitle } from "../components/ui/dialog";
 import { useRouter, useRoute } from "vue-router";
 import { AlertDialog, AlertDialogTitle, AlertDialogDescription } from "../components/ui/alert-dialog";
 import QrcodeVue from 'qrcode.vue';
 import { getErrorType, trackEvent, sanitizeTrackingUrl } from "../utils/analytics";
+import DButton from "../components/ui/DButton.vue";
 import DInput from "../components/ui/DInput.vue";
 import DSelect from "../components/ui/DSelect.vue";
 import MinecraftAvatar from "../components/MinecraftAvatar.vue";
 import { getErrorMessage } from "../utils/error";
+import { toast } from "../composables/useToast";
 import AccountDetailModal from "../components/AccountDetailModal.vue";
 import { createLogger } from "../utils/logger";
 
 const logger = createLogger("AccountsView");
+const { t } = useI18n();
 
-import { Account, LoginInitResponse } from "../types";
+import { Account, AuthlibAuthResult, LoginInitResponse, YggdrasilProfile } from "../types";
 
 interface YggdrasilMetaLinks {
   homepage?: string;
@@ -39,18 +43,6 @@ interface YggdrasilRootResponse {
 interface AuthlibServer {
   url: string;
   name: string;
-}
-
-interface YggdrasilProfile {
-  id: string;
-  name: string;
-}
-
-interface AuthlibAuthResult {
-  accessToken: string;
-  clientToken: string;
-  availableProfiles: YggdrasilProfile[];
-  authlibServerName?: string;
 }
 
 type AccountType = "offline" | "microsoft" | "authlib";
@@ -105,6 +97,67 @@ const deletingAccountName = ref("");
 const showAccountDetailModal = ref(false);
 const selectedAccount = ref<Account | null>(null);
 
+// Authlib server management modal state
+const showAuthlibServersModal = ref(false);
+const isFetchingAuthlibServers = ref(false);
+const newAuthlibServerUrl = ref("");
+const isAddingAuthlibServer = ref(false);
+const confirmingRemoveServerUrl = ref<string | null>(null);
+
+async function openAuthlibServersModal(): Promise<void> {
+  showAuthlibServersModal.value = true;
+  confirmingRemoveServerUrl.value = null;
+  await loadAuthlibServers();
+}
+
+async function addAuthlibServer(): Promise<void> {
+  const url = newAuthlibServerUrl.value.trim();
+  if (!url) return;
+  isAddingAuthlibServer.value = true;
+  try {
+    const server = await invoke<AuthlibServer>("add_authlib_server", { url });
+    authlibServers.value = authlibServers.value.filter(s => s.url !== server.url);
+    authlibServers.value.push(server);
+    if (!authlibUrl.value) {
+      authlibUrl.value = server.url;
+      void fetchAuthlibMeta();
+    }
+    trackEvent("Authlib Added", { type: "manual_authlib", api: sanitizeTrackingUrl(url) });
+    newAuthlibServerUrl.value = "";
+    toast.success(t("accounts.authlibServerAdded"));
+  } catch (err) {
+    logger.error("Failed to add authlib server:", err);
+    trackEvent("Error Occurred", {
+      context: "manual_authlib",
+      error_type: getErrorType(err),
+      api: sanitizeTrackingUrl(url),
+    });
+    toast.error(t("common.operationFailed"), getErrorMessage(err));
+  } finally {
+    isAddingAuthlibServer.value = false;
+  }
+}
+
+async function removeAuthlibServer(url: string): Promise<void> {
+  try {
+    await invoke("remove_authlib_server", { url });
+    authlibServers.value = authlibServers.value.filter(s => s.url !== url);
+    confirmingRemoveServerUrl.value = null;
+    if (authlibUrl.value === url) {
+      authlibUrl.value = authlibServers.value[0]?.url || "";
+      if (authlibUrl.value) {
+        void fetchAuthlibMeta();
+      } else {
+        authlibMeta.value = null;
+      }
+    }
+    toast.success(t("accounts.authlibServerRemoved"));
+  } catch (err) {
+    logger.error("Failed to remove authlib server:", err);
+    toast.error(t("common.operationFailed"), getErrorMessage(err));
+  }
+}
+
 function openAccountDetail(account: Account) {
   selectedAccount.value = account;
   showAccountDetailModal.value = true;
@@ -155,7 +208,8 @@ function getFaviconUrl(url: string | undefined): string | null {
   try {
     const urlObj = new URL(url);
     return `${urlObj.protocol}//${urlObj.host}/favicon.ico`;
-  } catch (e) {
+  } catch {
+    // Invalid URL format; omit favicon
     return null;
   }
 }
@@ -253,13 +307,15 @@ async function saveAuthlibAccounts(): Promise<void> {
   try {
     const profilesToSave = authlibProfiles.value.filter(p => selectedAuthlibProfiles.value.includes(p.id));
     
-    await invoke("save_authlib_accounts", { 
+    await invoke("save_authlib_accounts", {
       url: authlibUrl.value.trim(),
       selectedProfiles: profilesToSave,
       accessToken: tempAuthData.value.accessToken,
       clientToken: tempAuthData.value.clientToken,
       authlibServerName: tempAuthData.value.authlibServerName,
-      authlibEmail: authlibUsername.value.trim()
+      authlibEmail: authlibUsername.value.trim(),
+      initialSelectedProfile: tempAuthData.value.selectedProfile ?? null,
+      authlibPassword: authlibPassword.value,
     });
     
     authlibUsername.value = "";
@@ -301,6 +357,7 @@ async function fetchAuthlibMeta(): Promise<void> {
 }
 
 async function loadAuthlibServers(): Promise<void> {
+  isFetchingAuthlibServers.value = true;
   try {
     const res = await invoke<AuthlibServer[]>("fetch_authlib_servers");
     authlibServers.value = res || [];
@@ -316,6 +373,8 @@ async function loadAuthlibServers(): Promise<void> {
   } catch (err) {
     logger.error("Failed to load authlib servers:", err);
     authlibServers.value = [];
+  } finally {
+    isFetchingAuthlibServers.value = false;
   }
 }
 
@@ -447,11 +506,11 @@ function isAuthlibAccount(account: Account): boolean {
 onMounted(async () => {
   trackEvent("Accounts Viewed");
   await loadAccounts();
-  window.addEventListener('authlib-servers-updated', loadAuthlibServers);
+  globalThis.addEventListener('authlib-servers-updated', loadAuthlibServers);
 });
 
 onUnmounted(() => {
-  window.removeEventListener('authlib-servers-updated', loadAuthlibServers);
+  globalThis.removeEventListener('authlib-servers-updated', loadAuthlibServers);
 });
 
 watch(
@@ -501,15 +560,18 @@ watch(
     </div>
 
     <!-- Accounts Grid Header -->
-    <div class="flex items-center justify-between">
+    <div class="flex items-center justify-between gap-2">
       <h2 class="text-lg font-semibold text-neutral-900 dark:text-white">{{ $t('accounts.saved', { count: accounts?.length || 0 }) }}</h2>
-      <button
-        class="flex items-center gap-2 rounded-lg bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:bg-primary/90"
-        @click="openAddAccountModal('microsoft')"
-      >
-        <Plus :size="16" />
-        {{ $t('accounts.add') }}
-      </button>
+      <div class="flex items-center gap-2">
+        <DButton variant="outline" size="sm" @click="openAuthlibServersModal">
+          <Server :size="15" class="mr-1.5" />
+          {{ $t('accounts.manageAuthlibServers') }}
+        </DButton>
+        <DButton size="sm" @click="openAddAccountModal('microsoft')">
+          <Plus :size="16" class="mr-1.5" />
+          {{ $t('accounts.add') }}
+        </DButton>
+      </div>
     </div>
 
     <!-- Accounts Grid -->
@@ -554,6 +616,7 @@ watch(
                 <img 
                   v-if="!faviconErrors[account.id] && getFaviconUrl(account.authlibUrl)" 
                   :src="getFaviconUrl(account.authlibUrl)!" 
+                  :alt="account.authlibServerName || account.username"
                   class="w-3 h-3 shrink-0 mt-[2px] rounded-sm object-cover" 
                   @error="handleFaviconError(account.id)" 
                 />
@@ -578,7 +641,7 @@ watch(
 
           <!-- Account Type Selection -->
           <div class="space-y-3">
-            <label class="text-sm font-medium">{{ $t('accounts.type') }}</label>
+            <span class="block text-sm font-medium">{{ $t('accounts.type') }}</span>
             <div class="flex gap-3">
               <button
                 class="flex-1 flex flex-col items-center gap-2 rounded-lg border-2 p-4 transition-all"
@@ -618,8 +681,9 @@ watch(
 
           <!-- Offline Account Form -->
           <div v-if="selectedAccountType === 'offline'" class="mt-4 space-y-3">
-            <label class="text-sm font-medium">{{ $t('accounts.username') }}</label>
+            <label for="accounts-offline-username" class="block text-sm font-medium">{{ $t('accounts.username') }}</label>
             <DInput
+              id="accounts-offline-username"
               v-model="newUsername"
               :placeholder="$t('accounts.enterUsername')"
               @keyup.enter="addOfflineAccount"
@@ -683,11 +747,11 @@ watch(
             <!-- Logging in with Device Code - show QR code -->
             <div v-else-if="microsoftLoginData" class="flex flex-col items-center space-y-4 py-2">
               <p class="text-sm text-center text-neutral-600 dark:text-zinc-400">
-                {{ $t('accounts.scanQrCode') }}<a :href="microsoftLoginData.verificationUri + '?otc=' + microsoftLoginData.userCode" target="_blank" class="text-indigo-600 hover:underline">{{ $t('accounts.verificationLink') }}</a>
+                {{ $t('accounts.scanQrCode') }}<a :href="isSafeHttpUrl(microsoftLoginData.verificationUri) ? microsoftLoginData.verificationUri : '#'" class="text-indigo-600 hover:underline" @click.prevent="openExternalSafe(microsoftLoginData.verificationUri)">{{ $t('accounts.verificationLink') }}</a>
               </p>
               
               <div class="bg-white p-2 rounded-xl">
-                <qrcode-vue :value="microsoftLoginData.verificationUri + '?otc=' + microsoftLoginData.userCode" :size="180" level="M" />
+                <qrcode-vue :value="microsoftLoginData.verificationUri" :size="180" level="M" />
               </div>
 
               <div class="flex flex-col items-center">
@@ -698,7 +762,7 @@ watch(
                   </span>
                   <button
                     class="rounded p-1 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-zinc-800"
-                    title="复制验证码"
+                    :title="$t('accounts.copyCode')"
                     @click="copyCode"
                   >
                     <User :size="16" />
@@ -724,12 +788,10 @@ watch(
           <div v-else-if="selectedAccountType === 'authlib'" class="mt-4 space-y-3">
             <div v-if="!authlibServers || authlibServers.length === 0" class="flex flex-col items-center justify-center p-6 border-2 border-dashed border-neutral-300 dark:border-zinc-700 rounded-lg bg-neutral-50 dark:bg-zinc-800/50">
               <p class="text-sm text-neutral-500 mb-4 text-center whitespace-pre-wrap">{{ $t('accounts.noAuthlibServers') }}</p>
-              <button 
-                class="bg-primary text-primary-foreground text-sm font-medium px-4 py-2 rounded-lg hover:bg-primary/90 transition-colors" 
-                @click="closeAddAccountModal(); router.push({ path: '/settings', query: { tab: 'authlib' } })"
-              >
-                {{ $t('accounts.goToSettings') }}
-              </button>
+              <DButton @click="openAuthlibServersModal">
+                <Server :size="15" class="mr-1.5" />
+                {{ $t('accounts.manageAuthlibServers') }}
+              </DButton>
             </div>
             
             <template v-else>
@@ -748,7 +810,16 @@ watch(
               </div>
               
               <div class="space-y-1">
-                <label class="text-sm font-medium">{{ $t('accounts.authServer') }}</label>
+                <div class="flex items-center justify-between">
+                  <span class="block text-sm font-medium">{{ $t('accounts.authServer') }}</span>
+                  <button
+                    type="button"
+                    class="text-xs text-primary hover:underline"
+                    @click="openAuthlibServersModal"
+                  >
+                    {{ $t('accounts.manageAuthlibServers') }}
+                  </button>
+                </div>
                 <DSelect
                   v-model="authlibUrl"
                   :options="authlibServerOptions"
@@ -759,14 +830,16 @@ watch(
               <!-- Login Form -->
               <div v-if="!authlibProfiles" class="space-y-3">
                 <div class="space-y-1">
-                  <label class="text-sm font-medium">{{ $t('accounts.emailOrUsername') }}</label>
+                  <label for="accounts-authlib-username" class="block text-sm font-medium">{{ $t('accounts.emailOrUsername') }}</label>
                   <DInput
+                    id="accounts-authlib-username"
                     v-model="authlibUsername"
                   />
                 </div>
                 <div class="space-y-1">
-                  <label class="text-sm font-medium">{{ $t('accounts.password') }}</label>
+                  <label for="accounts-authlib-password" class="block text-sm font-medium">{{ $t('accounts.password') }}</label>
                   <DInput
+                    id="accounts-authlib-password"
                     v-model="authlibPassword"
                     type="password"
                     @keyup.enter="addAuthlibAccount"
@@ -878,5 +951,88 @@ watch(
       :account="selectedAccount"
       @textures-updated="handleTexturesUpdated"
     />
+
+    <!-- Authlib Servers Management Modal -->
+    <DialogContent :open="showAuthlibServersModal" @update:open="showAuthlibServersModal = $event" class="max-w-lg p-5">
+      <div class="flex items-center justify-between mb-4">
+        <DialogTitle class="flex items-center gap-2">
+          <Server :size="18" class="text-primary" />
+          {{ $t('accounts.authlibServersTitle') }}
+        </DialogTitle>
+      </div>
+
+      <div class="space-y-4">
+        <div class="space-y-1.5">
+          <label for="accounts-add-authlib-url" class="block text-sm font-medium">{{ $t('settings.authlib.addServer') }}</label>
+          <div class="flex gap-2">
+            <DInput
+              id="accounts-add-authlib-url"
+              v-model="newAuthlibServerUrl"
+              :placeholder="$t('settings.authlib.addServerPlaceholder')"
+              class="flex-1"
+              @keyup.enter="addAuthlibServer"
+            />
+            <DButton
+              :disabled="isAddingAuthlibServer || !newAuthlibServerUrl.trim()"
+              @click="addAuthlibServer"
+            >
+              <Loader2 v-if="isAddingAuthlibServer" :size="14" class="animate-spin mr-1.5" />
+              <Plus v-else :size="14" class="mr-1.5" />
+              {{ $t('settings.authlib.addBtn') }}
+            </DButton>
+          </div>
+        </div>
+
+        <div class="space-y-2">
+          <p class="text-sm font-medium">{{ $t('settings.authlib.addedServers') }} ({{ authlibServers.length }})</p>
+          <div v-if="isFetchingAuthlibServers" class="py-6 flex justify-center">
+            <Loader2 class="animate-spin text-muted-foreground" :size="22" />
+          </div>
+          <div v-else-if="authlibServers.length === 0" class="text-sm text-muted-foreground py-4 text-center rounded-lg border border-dashed">
+            {{ $t('settings.authlib.noServers') }}
+          </div>
+          <div v-else class="max-h-60 overflow-y-auto space-y-2 pr-1">
+            <div
+              v-for="server in authlibServers"
+              :key="server.url"
+              class="flex items-center justify-between p-3 border rounded-lg bg-muted/20 gap-2"
+            >
+              <div class="min-w-0">
+                <p class="text-sm font-medium truncate">{{ server.name }}</p>
+                <p class="text-xs text-muted-foreground truncate mt-0.5" :title="server.url">{{ server.url }}</p>
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <template v-if="confirmingRemoveServerUrl === server.url">
+                  <DButton
+                    variant="danger"
+                    size="sm"
+                    @click="removeAuthlibServer(server.url)"
+                  >
+                    {{ $t('accounts.delete') }}
+                  </DButton>
+                  <DButton
+                    variant="ghost"
+                    size="sm"
+                    @click="confirmingRemoveServerUrl = null"
+                  >
+                    {{ $t('accounts.cancel') }}
+                  </DButton>
+                </template>
+                <DButton
+                  v-else
+                  variant="ghost"
+                  size="sm"
+                  class="text-muted-foreground hover:text-red-500"
+                  :title="$t('accounts.delete')"
+                  @click="confirmingRemoveServerUrl = server.url"
+                >
+                  <Trash2 :size="15" />
+                </DButton>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </DialogContent>
   </div>
 </template>

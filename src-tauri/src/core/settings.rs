@@ -13,14 +13,24 @@ pub enum DownloadSource {
     Bmclapi,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
-#[derive(Default)]
 pub enum AiProviderType {
-    RemoteApi,
     #[default]
+    RemoteApi,
     EmbeddedLlm,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ExperimentalSettings {
+    #[serde(default)]
+    pub enable_embedded_llm: bool,
+    #[serde(default)]
+    pub enable_auto_rename_resources: bool,
+}
+
+pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -225,6 +235,10 @@ pub struct LauncherSettings {
     pub log_level: Option<LogLevelSetting>,
     #[serde(default = "default_log_retention_days")]
     pub log_retention_days: u32,
+    #[serde(default)]
+    pub experimental: ExperimentalSettings,
+    #[serde(default)]
+    pub settings_schema_version: u32,
 }
 
 fn default_max_concurrent_downloads() -> u32 {
@@ -266,8 +280,34 @@ impl Default for LauncherSettings {
             resource_naming: ResourceNamingSettings::default(),
             log_level: None,
             log_retention_days: default_log_retention_days(),
+            experimental: ExperimentalSettings::default(),
+            settings_schema_version: CURRENT_SETTINGS_SCHEMA_VERSION,
         }
     }
+}
+
+/// Migrates legacy launcher settings (schema version < `CURRENT_SETTINGS_SCHEMA_VERSION`)
+/// to the new experimental-gating and remote-first AI defaults without losing existing user data.
+pub fn migrate_launcher_settings(settings: &mut LauncherSettings) -> bool {
+    if settings.settings_schema_version >= CURRENT_SETTINGS_SCHEMA_VERSION {
+        return false;
+    }
+
+    let has_active_embedded_model = settings
+        .ai_config
+        .active_embedded_model
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
+    if has_active_embedded_model {
+        settings.experimental.enable_embedded_llm = true;
+    } else if settings.ai_config.provider_type == AiProviderType::EmbeddedLlm {
+        settings.ai_config.provider_type = AiProviderType::RemoteApi;
+    }
+
+    settings.settings_schema_version = CURRENT_SETTINGS_SCHEMA_VERSION;
+    true
 }
 
 pub fn is_simplified_chinese(lang: &str) -> bool {
@@ -298,7 +338,7 @@ pub fn preset_to_template(preset: &FilenamePreset) -> &'static str {
 }
 
 pub fn resolve_active_template(settings: &LauncherSettings) -> String {
-    if !settings.resource_naming.enable_online_translation {
+    if !settings.experimental.enable_auto_rename_resources {
         return "{stem}{ext}".to_string();
     }
     match settings.resource_naming.filename_mode {
@@ -325,7 +365,7 @@ pub fn resolve_active_template(settings: &LauncherSettings) -> String {
 }
 
 pub fn should_rename_category(settings: &LauncherSettings, category: &AssetCategory) -> bool {
-    if !settings.resource_naming.enable_online_translation {
+    if !settings.experimental.enable_auto_rename_resources {
         return false;
     }
     if !settings.resource_naming.rename_targets.contains(category) {
@@ -347,7 +387,10 @@ static SETTINGS_SAVE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
 fn read_launcher_settings_from_disk(config_path: &std::path::Path) -> (LauncherSettings, bool) {
     match std::fs::read_to_string(config_path) {
         Ok(content) => match serde_json::from_str::<LauncherSettings>(&content) {
-            Ok(config) => (config, true),
+            Ok(mut config) => {
+                migrate_launcher_settings(&mut config);
+                (config, true)
+            }
             Err(e) => {
                 tracing::warn!(
                     "Failed to parse launcher settings {}: {}",
@@ -418,7 +461,7 @@ async fn read_launcher_settings_strict_at(
 ) -> Result<LauncherSettings, String> {
     let _guard = SETTINGS_SAVE_LOCK.lock().await;
     let gen_before = SETTINGS_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
-    let settings = match tokio::fs::read_to_string(config_path).await {
+    let mut settings = match tokio::fs::read_to_string(config_path).await {
         Ok(content) => serde_json::from_str::<LauncherSettings>(&content).map_err(|e| {
             format!(
                 "Failed to parse launcher settings {}: {}",
@@ -435,6 +478,7 @@ async fn read_launcher_settings_strict_at(
             ));
         }
     };
+    migrate_launcher_settings(&mut settings);
 
     if config_path == get_launcher_settings_path().as_path() {
         if let Ok(mut cache) = SETTINGS_CACHE.write() {
@@ -490,6 +534,7 @@ async fn persist_launcher_settings_locked(settings: LauncherSettings) -> Result<
 
 pub async fn save_launcher_settings_internal(mut settings: LauncherSettings) -> Result<(), String> {
     settings.log_retention_days = settings.log_retention_days.clamp(1, 90);
+    settings.settings_schema_version = CURRENT_SETTINGS_SCHEMA_VERSION;
     let applied = settings.clone();
     let _guard = SETTINGS_SAVE_LOCK.lock().await;
     persist_launcher_settings_locked(settings).await?;
@@ -616,6 +661,13 @@ mod tests {
         assert_eq!(default_settings.download_source, DownloadSource::Bmclapi);
         assert!(!default_settings.enable_instance_inheritance);
         assert_eq!(default_settings.resource_naming.filename_mode, FilenameFormatMode::Auto);
+        assert!(default_settings.resource_naming.enable_online_translation);
+        assert_eq!(default_settings.ai_config.provider_type, AiProviderType::RemoteApi);
+        assert!(!default_settings.experimental.enable_embedded_llm);
+        assert!(!default_settings.experimental.enable_auto_rename_resources);
+        assert_eq!(default_settings.settings_schema_version, CURRENT_SETTINGS_SCHEMA_VERSION);
+        assert_eq!(resolve_active_template(&default_settings), "{stem}{ext}");
+        assert!(!should_rename_category(&default_settings, &AssetCategory::Mod));
         assert_eq!(default_settings.log_level, None);
         assert_eq!(default_settings.log_retention_days, 7);
     }
@@ -635,6 +687,10 @@ mod tests {
     fn test_resolve_active_template_auto_by_language() {
         let mut settings = LauncherSettings {
             ui_language: Some("zh-CN".to_string()),
+            experimental: ExperimentalSettings {
+                enable_auto_rename_resources: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert_eq!(resolve_active_template(&settings), "[{zh}] {stem}{ext}");
@@ -649,6 +705,41 @@ mod tests {
         settings.resource_naming.filename_mode = FilenameFormatMode::Custom;
         settings.resource_naming.custom_template = "{zh}-{version}{ext}".to_string();
         assert_eq!(resolve_active_template(&settings), "{zh}-{version}{ext}");
+
+        settings.experimental.enable_auto_rename_resources = false;
+        assert_eq!(resolve_active_template(&settings), "{stem}{ext}");
+    }
+
+    #[test]
+    fn test_migrate_launcher_settings_rules() {
+        // 1. Legacy config with active embedded model preserves embedded LLM and unlocks experimental flag
+        let with_model_json = r#"{
+            "aiConfig": {
+                "providerType": "embeddedLlm",
+                "activeEmbeddedModel": "qwen2.5-3b.gguf"
+            },
+            "enableGlobalGameSettings": true
+        }"#;
+        let mut with_model: LauncherSettings = serde_json::from_str(with_model_json).expect("parse");
+        assert!(migrate_launcher_settings(&mut with_model));
+        assert!(with_model.experimental.enable_embedded_llm);
+        assert_eq!(with_model.ai_config.provider_type, AiProviderType::EmbeddedLlm);
+        assert!(with_model.enable_global_game_settings);
+        assert!(!with_model.experimental.enable_auto_rename_resources);
+        assert_eq!(with_model.settings_schema_version, CURRENT_SETTINGS_SCHEMA_VERSION);
+        assert!(!migrate_launcher_settings(&mut with_model));
+
+        // 2. Legacy config with embeddedLlm default but no active model switches to RemoteApi
+        let no_model_json = r#"{
+            "aiConfig": {
+                "providerType": "embeddedLlm"
+            }
+        }"#;
+        let mut no_model: LauncherSettings = serde_json::from_str(no_model_json).expect("parse");
+        assert!(migrate_launcher_settings(&mut no_model));
+        assert!(!no_model.experimental.enable_embedded_llm);
+        assert_eq!(no_model.ai_config.provider_type, AiProviderType::RemoteApi);
+        assert!(!no_model.experimental.enable_auto_rename_resources);
     }
 
     #[test]

@@ -61,15 +61,15 @@ export async function initGlobalLaunchState() {
     const { versionId, status } = event.payload;
     if (status === 'running') {
       jvmSpawnedInstances.value.add(versionId);
-      if (!launchingInstances.value.has(versionId)) {
-        runningInstances.value.add(versionId);
-      } else {
+      if (launchingInstances.value.has(versionId)) {
         setTimeout(() => {
           if (launchingInstances.value.has(versionId)) {
             runningInstances.value.add(versionId);
             launchingInstances.value.delete(versionId);
           }
         }, 8000);
+      } else {
+        runningInstances.value.add(versionId);
       }
     } else if (status === 'exited') {
       jvmSpawnedInstances.value.delete(versionId);

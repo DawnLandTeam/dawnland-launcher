@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { invoke } from '@tauri-apps/api/core';
 import { ArrowRight, Check, FolderSync, Loader2, RotateCcw } from '@lucide/vue';
 import { DialogContent, DialogDescription, DialogTitle } from '../ui/dialog';
@@ -22,6 +23,8 @@ const emit = defineEmits<{
   (e: 'update:open', value: boolean): void;
   (e: 'applied', result: RenameApplyResult): void;
 }>();
+
+const { t } = useI18n();
 
 const isRestoreMode = ref(false);
 const isLoadingPreview = ref(false);
@@ -100,8 +103,14 @@ async function handleApply() {
       items: Array.from(selectedPaths.value),
     });
     toast.success(
-      `已完成 ${result.renamedCount} 项重命名` +
-        (result.failed.length > 0 ? `，${result.failed.length} 项失败` : ''),
+      result.failed.length > 0
+        ? t('instances.resourceNaming.renameCompletedWithFailures', {
+            count: result.renamedCount,
+            failed: result.failed.length,
+          })
+        : t('instances.resourceNaming.renameCompleted', {
+            count: result.renamedCount,
+          }),
     );
     emit('applied', result);
     emit('update:open', false);
@@ -119,10 +128,10 @@ async function handleApply() {
       <div>
         <DialogTitle class="flex items-center gap-2 text-lg font-semibold">
           <FolderSync class="w-5 h-5 text-primary" />
-          {{ $t('instances.resourceNaming.batchRenameTitle', '批量整理资源文件名') }}
+          {{ t('instances.resourceNaming.batchRenameTitle') }}
         </DialogTitle>
         <DialogDescription class="text-xs text-muted-foreground mt-1">
-          {{ $t('instances.resourceNaming.batchRenameDesc', '将当前实例中的 Mod、资源包、光影与数据包按全局命名规则整理，并保留原始文件名以便导出整合包或一键还原。') }}
+          {{ t('instances.resourceNaming.batchRenameDesc') }}
         </DialogDescription>
       </div>
 
@@ -133,7 +142,7 @@ async function handleApply() {
             :variant="!isRestoreMode ? 'primary' : 'outline'"
             @click="isRestoreMode = false"
           >
-            {{ $t('instances.resourceNaming.modeApplyRule', '应用命名规则') }}
+            {{ t('instances.resourceNaming.modeApplyRule') }}
           </DButton>
           <DButton
             size="sm"
@@ -141,14 +150,14 @@ async function handleApply() {
             @click="isRestoreMode = true"
           >
             <RotateCcw class="w-3.5 h-3.5 mr-1.5" />
-            {{ $t('instances.resourceNaming.modeRestoreOriginal', '还原原文件名') }}
+            {{ t('instances.resourceNaming.modeRestoreOriginal') }}
           </DButton>
         </div>
 
         <div class="flex items-center gap-3 text-xs">
           <label class="flex items-center gap-1.5 cursor-pointer text-muted-foreground select-none">
             <input type="checkbox" v-model="showUnchanged" class="rounded border-neutral-300 dark:border-zinc-700 accent-emerald-600" />
-            {{ $t('instances.resourceNaming.showUnchanged', '显示无需变更项') }}
+            {{ t('instances.resourceNaming.showUnchanged') }}
           </label>
           <DButton
             v-if="changeableItems.length > 0"
@@ -158,8 +167,8 @@ async function handleApply() {
           >
             {{
               selectedChangeableCount === changeableItems.length
-                ? $t('common.deselectAll', '取消全选')
-                : $t('common.selectAll', '全选可变更项')
+                ? t('common.deselectAll')
+                : t('common.selectAll')
             }}
           </DButton>
         </div>
@@ -167,11 +176,11 @@ async function handleApply() {
 
       <div v-if="isLoadingPreview" class="flex items-center justify-center py-10 text-sm text-muted-foreground gap-2">
         <Loader2 class="w-4 h-4 animate-spin" />
-        {{ $t('common.processing', '处理中...') }}
+        {{ t('common.processing') }}
       </div>
 
       <div v-else-if="visibleItems.length === 0" class="py-10 text-center text-sm text-muted-foreground">
-        {{ $t('instances.resourceNaming.noChangesNeeded', '当前实例下的资源文件名均已符合目标格式，无需重命名。') }}
+        {{ t('instances.resourceNaming.noChangesNeeded') }}
       </div>
 
       <div v-else class="max-h-80 overflow-y-auto space-y-2 pr-1">
@@ -204,7 +213,7 @@ async function handleApply() {
                 {{ item.zhName }}
               </span>
               <span v-if="!item.willChange" class="text-muted-foreground text-[10px]">
-                ({{ item.reason === 'missing_zh_fallback' ? '未找到译名，保持原名' : '无需变更' }})
+                ({{ item.reason === 'missing_zh_fallback' ? t('instances.resourceNaming.missingZhFallback') : t('instances.resourceNaming.unchanged') }})
               </span>
             </div>
             <div class="flex items-center gap-1.5 font-mono break-all">
@@ -222,7 +231,7 @@ async function handleApply() {
         </span>
         <div class="flex items-center gap-2">
           <DButton variant="outline" size="sm" @click="emit('update:open', false)" :disabled="isApplying">
-            {{ $t('common.cancel', '取消') }}
+            {{ t('common.cancel') }}
           </DButton>
           <DButton
             variant="primary"
@@ -231,7 +240,7 @@ async function handleApply() {
             @click="handleApply"
           >
             <Loader2 v-if="isApplying" class="w-3.5 h-3.5 mr-1.5 animate-spin" />
-            {{ $t('instances.resourceNaming.applyRename', '立即重命名') }} ({{ selectedChangeableCount }})
+            {{ t('instances.resourceNaming.applyRename') }} ({{ selectedChangeableCount }})
           </DButton>
         </div>
       </div>

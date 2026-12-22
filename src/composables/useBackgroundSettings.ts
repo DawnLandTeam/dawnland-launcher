@@ -97,11 +97,12 @@ function normalizeBackgroundState(raw: unknown): LauncherBackgroundState | null 
 }
 
 function readCachedBackgroundState(): LauncherBackgroundState {
-  if (typeof localStorage === 'undefined') {
-    return createDefaultBackgroundState();
-  }
   try {
-    const raw = localStorage.getItem(BACKGROUND_CACHE_KEY);
+    const storage = globalThis.localStorage;
+    if (typeof storage?.getItem !== 'function') {
+      return createDefaultBackgroundState();
+    }
+    const raw = storage.getItem(BACKGROUND_CACHE_KEY);
     if (!raw) {
       return createDefaultBackgroundState();
     }
@@ -123,11 +124,12 @@ function readCachedBackgroundState(): LauncherBackgroundState {
 }
 
 function writeCachedBackgroundState(state: LauncherBackgroundState): void {
-  if (typeof localStorage === 'undefined') {
-    return;
-  }
   try {
-    localStorage.setItem(BACKGROUND_CACHE_KEY, JSON.stringify(state));
+    const storage = globalThis.localStorage;
+    if (typeof storage?.setItem !== 'function') {
+      return;
+    }
+    storage.setItem(BACKGROUND_CACHE_KEY, JSON.stringify(state));
   } catch (err) {
     logger.warn('Failed to persist background state cache:', err);
   }
@@ -302,11 +304,11 @@ export async function pickCustomBackground(
 export function previewBackgroundStyle(partial: Partial<UpdateBackgroundStylePayload>): void {
   backgroundState.value = {
     ...backgroundState.value,
-    blurPx: partial.blurPx !== undefined ? clampBlur(partial.blurPx) : backgroundState.value.blurPx,
+    blurPx: partial.blurPx === undefined ? backgroundState.value.blurPx : clampBlur(partial.blurPx),
     overlayOpacity:
-      partial.overlayOpacity !== undefined
-        ? clampOverlay(partial.overlayOpacity)
-        : backgroundState.value.overlayOpacity,
+      partial.overlayOpacity === undefined
+        ? backgroundState.value.overlayOpacity
+        : clampOverlay(partial.overlayOpacity),
     fit: partial.fit !== undefined && isValidFit(partial.fit) ? partial.fit : backgroundState.value.fit,
   };
 }
@@ -375,6 +377,29 @@ export async function commitBackgroundStyle(
   return activeStyleCommitPromise;
 }
 
+export async function setScreenshotAsBackground(
+  instanceId: string,
+  filename: string,
+): Promise<LauncherBackgroundState> {
+  isUpdating.value = true;
+  try {
+    const result = await invoke<LauncherBackgroundState>('set_screenshot_as_background', {
+      instanceId,
+      filename,
+    });
+    const normalized = normalizeBackgroundState(result);
+    if (!normalized) {
+      throw new Error('Invalid background state returned from backend');
+    }
+    imageLoadFailed.value = false;
+    applyAuthoritativeState(normalized, pendingStylePayload !== null);
+    isInitialized.value = true;
+    return backgroundState.value;
+  } finally {
+    isUpdating.value = false;
+  }
+}
+
 export async function resetBackground(resetStyle = true): Promise<LauncherBackgroundState> {
   isUpdating.value = true;
   pendingStylePayload = null;
@@ -437,6 +462,7 @@ export function useBackgroundSettings() {
     getEffectiveOverlayOpacity,
     initBackgroundSettings,
     pickCustomBackground,
+    setScreenshotAsBackground,
     previewBackgroundStyle,
     commitBackgroundStyle,
     resetBackground,

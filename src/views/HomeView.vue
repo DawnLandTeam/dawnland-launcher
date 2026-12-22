@@ -82,10 +82,9 @@ const {
   renameInstanceLogs,
   getInstanceLogs,
 } = useGameLogStore();
-watch(selectedInstanceId, (id) => {
-  const normalized = id || "";
-  setHomeSelectedInstanceId(normalized);
-  setActiveGameLogInstanceId(normalized);
+watch(selectedInstanceId, (id = "") => {
+  setHomeSelectedInstanceId(id);
+  setActiveGameLogInstanceId(id);
 }, { immediate: true });
 const selectedAccountId = useStorage<string>('selectedAccountId', '');
 
@@ -133,8 +132,6 @@ const repairProgressPercentage = computed(() => {
 });
 
 // ---------------------------------------------------------------------------
-const announcements = ref<string[]>([]);
-
 // Computed
 // ---------------------------------------------------------------------------
 const selectedInstance = computed(() => {
@@ -177,11 +174,27 @@ const isRunning = computed(() => {
 // Lifecycle
 // ---------------------------------------------------------------------------
 
+interface InstanceConfigPartial {
+  showGameLog?: boolean;
+}
+
+interface AppErrorLike {
+  code?: string;
+  message?: string;
+}
+
 const showAuthlibReauth = ref(false);
 const authlibReauthUsername = ref("");
 const authlibReauthPassword = ref("");
 const isReauthingAuthlib = ref(false);
 const authlibReauthError = ref<string | null>(null);
+const prelaunchWarningAccountId = ref("");
+const reauthTargetVersionId = ref("");
+const reauthTargetAccountId = ref("");
+const reauthTargetAccount = computed(() => {
+  if (!reauthTargetAccountId.value) return selectedAccount.value;
+  return accounts.value.find((a) => a.id === reauthTargetAccountId.value) || selectedAccount.value;
+});
 const { fetchInstances } = useInstances();
 let taskAddedDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 const handleTaskAdded = () => {
@@ -222,22 +235,12 @@ useTaskStatusReload(async () => {
 });
 
 onMounted(async () => {
-  window.addEventListener('task-added', handleTaskAdded);
-  window.addEventListener('instance-renamed', handleInstanceRenamed);
+  globalThis.addEventListener('task-added', handleTaskAdded);
+  globalThis.addEventListener('instance-renamed', handleInstanceRenamed);
 
   await loadInstances();
   await loadAccounts();
   await fetchAllStats();
-
-// Fetch announcement
-  try {
-    const data = await invoke<{ announcements?: string[] }>("fetch_launcher_announcement");
-    if (data?.announcements && data.announcements.length > 0) {
-      announcements.value = data.announcements;
-    }
-  } catch (err) {
-    logger.error("Failed to fetch announcement:", err);
-  }
 
   // Listen for accounts changes from other pages (e.g., AccountsView)
   listen("accounts-updated", async () => {
@@ -424,8 +427,8 @@ onUnmounted(() => {
     clearTimeout(taskAddedDebounceTimer);
     taskAddedDebounceTimer = null;
   }
-  window.removeEventListener('task-added', handleTaskAdded);
-  window.removeEventListener('instance-renamed', handleInstanceRenamed);
+  globalThis.removeEventListener('task-added', handleTaskAdded);
+  globalThis.removeEventListener('instance-renamed', handleInstanceRenamed);
 });
 
 // Patch icons cached in the background without rescanning all instances
@@ -502,26 +505,29 @@ watch(() => route.query.auto_launch, async (isAutoLaunch) => {
       return;
     }
     
-    // Launch
-    launchingInstances.value.add(selectedInstanceId.value);
+    // Launch (snapshot target instance and account to isolate from concurrent UI selection changes)
+    const autoVersionId = selectedInstanceId.value;
+    const autoAccountId = selectedAccountId.value;
+    const autoAccount = accounts.value.find((a) => a.id === autoAccountId) || null;
+    launchingInstances.value.add(autoVersionId);
     clearActiveGameLogs();
     
     try {
-      // Event tracking removed: trackEvent("game_launch_started", { instanceId: selectedInstanceId.value, auto: true });
+      // Event tracking removed: trackEvent("game_launch_started", { instanceId: autoVersionId, auto: true });
       await invoke("launch_instance", {
-        versionId: selectedInstanceId.value,
-        accountUuid: selectedAccountId.value,
+        versionId: autoVersionId,
+        accountUuid: autoAccountId,
         serverIp: (route.query.server_ip as string) || undefined,
-        serverPort: parseInt(route.query.server_port as string) || undefined
+        serverPort: Number.parseInt(route.query.server_port as string) || undefined
       });
-      trackEvent("Game Launched", { accountType: selectedAccount.value?.accountType || "unknown", auto: true, instanceName: selectedInstanceId.value });
+      trackEvent("Game Launched", { accountType: autoAccount?.accountType || "unknown", auto: true, instanceName: autoVersionId });
     } catch (e) {
       logger.error("Failed to launch auto instance:", e);
       trackEvent("Error Occurred", { context: "auto_launch", error_type: getErrorType(e) });
-      launchingInstances.value.delete(selectedInstanceId.value);
-      repairingInstances.value.delete(selectedInstanceId.value);
+      launchingInstances.value.delete(autoVersionId);
+      repairingInstances.value.delete(autoVersionId);
       isRepairing.value = false;
-      await handleLaunchError(e);
+      await handleLaunchError(e, autoVersionId, autoAccountId);
     }
     
     // Clean up query
@@ -594,6 +600,7 @@ async function handlePrimaryAction() {
   }
 
   const targetVersionId = selectedInstanceId.value;
+  const targetAccountId = selectedAccountId.value;
   // Add to launching set immediately for UI feedback during prelaunch check
   launchingInstances.value.add(targetVersionId);
 
@@ -605,6 +612,7 @@ async function handlePrimaryAction() {
     if (result.warnings.length > 0) {
       prelaunchWarnings.value = result.warnings;
       prelaunchWarningInstanceId.value = targetVersionId;
+      prelaunchWarningAccountId.value = targetAccountId;
       showPrelaunchWarning.value = true;
       // Remove launching state because we are pausing to ask the user
       launchingInstances.value.delete(targetVersionId);
@@ -614,16 +622,21 @@ async function handlePrimaryAction() {
     logger.warn("Prelaunch check failed, continuing launch:", e);
   }
 
-  await doLaunch();
+  await doLaunch(targetVersionId, targetAccountId);
 }
 
-async function doLaunch() {
+async function doLaunch(versionIdParam?: string, accountIdParam?: string) {
+  const targetVersionId = versionIdParam || selectedInstanceId.value;
+  const targetAccountId = accountIdParam || selectedAccountId.value;
+  if (!targetVersionId || !targetAccountId) return;
+  const targetAccount = accounts.value.find((a) => a.id === targetAccountId) || null;
+
   // Add to launching set immediately for UI feedback
-  launchingInstances.value.add(selectedInstanceId.value);
+  launchingInstances.value.add(targetVersionId);
   clearActiveGameLogs();
 
   try {
-    const config = await invoke<any>("get_instance_config", { versionId: selectedInstanceId.value });
+    const config = await invoke<InstanceConfigPartial>("get_instance_config", { versionId: targetVersionId });
     if (config && config.showGameLog) {
       showGameLog.value = true;
     }
@@ -632,28 +645,31 @@ async function doLaunch() {
   }
 
   try {
-    // Event tracking removed: trackEvent("game_launch_started", { instanceId: selectedInstanceId.value, auto: false });
+    // Event tracking removed: trackEvent("game_launch_started", { instanceId: targetVersionId, auto: false });
     await invoke("launch_instance", {
-      versionId: selectedInstanceId.value,
-      accountUuid: selectedAccountId.value,
+      versionId: targetVersionId,
+      accountUuid: targetAccountId,
     });
-    trackEvent("Game Launched", { accountType: selectedAccount.value?.accountType || "unknown", auto: false, instanceName: selectedInstanceId.value });
+    trackEvent("Game Launched", { accountType: targetAccount?.accountType || "unknown", auto: false, instanceName: targetVersionId });
   } catch (e) {
     logger.error("Failed to launch instance:", e);
     trackEvent("Error Occurred", { context: "manual_launch", error_type: getErrorType(e) });
-    launchingInstances.value.delete(selectedInstanceId.value);
-    repairingInstances.value.delete(selectedInstanceId.value);
+    launchingInstances.value.delete(targetVersionId);
+    repairingInstances.value.delete(targetVersionId);
     isRepairing.value = false;
-    await handleLaunchError(e);
+    await handleLaunchError(e, targetVersionId, targetAccountId);
   }
 }
 
 function confirmLaunchWithWarnings() {
   if (isUpdatingPrelaunchCheck.value) return;
+  const targetVersionId = prelaunchWarningInstanceId.value || selectedInstanceId.value;
+  const targetAccountId = prelaunchWarningAccountId.value || selectedAccountId.value;
   showPrelaunchWarning.value = false;
   prelaunchWarnings.value = [];
   prelaunchWarningInstanceId.value = "";
-  doLaunch();
+  prelaunchWarningAccountId.value = "";
+  doLaunch(targetVersionId, targetAccountId);
 }
 
 function cancelLaunchWithWarnings() {
@@ -661,10 +677,12 @@ function cancelLaunchWithWarnings() {
   showPrelaunchWarning.value = false;
   prelaunchWarnings.value = [];
   prelaunchWarningInstanceId.value = "";
+  prelaunchWarningAccountId.value = "";
 }
 
 async function disablePrelaunchAndLaunch() {
   const targetId = prelaunchWarningInstanceId.value || selectedInstanceId.value;
+  const targetAccountId = prelaunchWarningAccountId.value || selectedAccountId.value;
   if (!targetId || isUpdatingPrelaunchCheck.value) return;
 
   isUpdatingPrelaunchCheck.value = true;
@@ -676,7 +694,8 @@ async function disablePrelaunchAndLaunch() {
     showPrelaunchWarning.value = false;
     prelaunchWarnings.value = [];
     prelaunchWarningInstanceId.value = "";
-    await doLaunch();
+    prelaunchWarningAccountId.value = "";
+    await doLaunch(targetId, targetAccountId);
   } catch (e) {
     logger.error("Failed to disable prelaunch check for instance:", e);
     toast.error(t("home.disablePrelaunchFailed"), getErrorMessage(e));
@@ -685,83 +704,107 @@ async function disablePrelaunchAndLaunch() {
   }
 }
 
-async function handleLaunchError(e: any) {
-  const errorObj = e as any;
-  if (errorObj && errorObj.code === "NO_COMPATIBLE_JAVA") {
-    const versionMatch = errorObj.message?.match(/\d+/);
-    const version = versionMatch ? versionMatch[0] : '17';
-    alert(t('home.noCompatibleJava', { version }));
-  } else if (errorObj && errorObj.code === "AUTHLIB_REAUTH_REQUIRED") {
-    // Authlib re-auth logic
-    authlibReauthUsername.value = selectedAccount.value?.authlibEmail || "";
-    authlibReauthPassword.value = "";
-    authlibReauthError.value = null;
-    showAuthlibReauth.value = true;
-  } else {
-    const errorStr = getErrorMessage(e);
-    if (errorObj?.code === "MICROSOFT_REAUTH_REQUIRED" || errorStr.includes("login session has expired") || errorStr.includes("REAUTH_REQUIRED")) {
-      const confirmed = await confirm(
-        t('home.sessionExpiredConfirm'),
-        { title: t('home.sessionExpiredConfirmTitle'), kind: "warning" }
-      );
-      if (confirmed) {
-        try {
-          const newAccount = await invoke<Account>("login_microsoft_oauth");
-          await loadAccounts();
-          selectedAccountId.value = newAccount.id;
-          handlePrimaryAction();
-        } catch (loginErr) {
-          logger.error("Re-login failed:", loginErr);
-        }
-      }
-    } else {
-      alert(t('home.launchFailed', { error: errorStr }));
+async function triggerMicrosoftReauthAndLaunch(targetVersionId: string, targetAccountId: string) {
+  const confirmed = await confirm(
+    t('home.sessionExpiredConfirm'),
+    { title: t('home.sessionExpiredConfirmTitle'), kind: "warning" }
+  );
+  if (!confirmed) return;
+
+  try {
+    const newAccount = await invoke<Account>("login_microsoft_oauth");
+    await loadAccounts();
+    if (selectedAccountId.value === targetAccountId || !selectedAccountId.value) {
+      selectedAccountId.value = newAccount.id;
     }
+    await doLaunch(targetVersionId, newAccount.id);
+  } catch (loginErr) {
+    logger.error("Re-login failed:", loginErr);
   }
 }
 
+async function handleLaunchError(e: unknown, failedVersionId?: string, failedAccountId?: string) {
+  const errorObj = (typeof e === "object" && e !== null ? e : null) as AppErrorLike | null;
+  const targetVersionId = failedVersionId || selectedInstanceId.value;
+  const targetAccountId = failedAccountId || selectedAccountId.value;
+  const targetAccount = accounts.value.find((a) => a.id === targetAccountId) ?? selectedAccount.value;
+
+  if (errorObj?.code === "NO_COMPATIBLE_JAVA") {
+    const versionMatch = /\d+/.exec(errorObj.message || '');
+    const version = versionMatch ? versionMatch[0] : '17';
+    alert(t('home.noCompatibleJava', { version }));
+    return;
+  }
+
+  if (errorObj?.code === "AUTHLIB_REAUTH_REQUIRED") {
+    reauthTargetVersionId.value = targetVersionId;
+    reauthTargetAccountId.value = targetAccountId;
+    authlibReauthUsername.value = targetAccount?.authlibEmail || "";
+    authlibReauthPassword.value = "";
+    authlibReauthError.value = null;
+    showAuthlibReauth.value = true;
+    return;
+  }
+
+  const errorStr = getErrorMessage(e);
+  if (errorObj?.code === "MICROSOFT_REAUTH_REQUIRED" || errorStr.includes("login session has expired") || errorStr.includes("REAUTH_REQUIRED")) {
+    await triggerMicrosoftReauthAndLaunch(targetVersionId, targetAccountId);
+    return;
+  }
+
+  alert(t('home.launchFailed', { error: errorStr }));
+}
+
+function findMatchingSavedAuthlibAccount(savedAccounts: Account[], targetAccount: Account): Account | undefined {
+  return savedAccounts.find(
+    (a) => a.accountType === 'authlib' && a.username === targetAccount.username && a.authlibUrl === targetAccount.authlibUrl
+  );
+}
+
 async function submitAuthlibReauth() {
-  if (!selectedAccount.value || selectedAccount.value.accountType !== 'authlib' || !authlibReauthPassword.value || !authlibReauthUsername.value) return;
+  const targetAccountId = reauthTargetAccountId.value || selectedAccountId.value;
+  const targetVersionId = reauthTargetVersionId.value || selectedInstanceId.value;
+  const targetAccount = accounts.value.find((a) => a.id === targetAccountId) ?? selectedAccount.value;
+  if (!targetAccount || targetAccount.accountType !== 'authlib' || !authlibReauthPassword.value || !authlibReauthUsername.value) return;
+
   isReauthingAuthlib.value = true;
   authlibReauthError.value = null;
   try {
     const authResult = await invoke<AuthlibAuthResult>("authenticate_authlib_user", {
-      url: selectedAccount.value.authlibUrl || "",
+      url: targetAccount.authlibUrl || "",
       username: authlibReauthUsername.value,
       password: authlibReauthPassword.value
     });
     
     const profiles = authResult.availableProfiles ?? [];
-    const matchingProfile = profiles.find(p => p.name.toLowerCase() === selectedAccount.value?.username.toLowerCase());
+    const matchingProfile = profiles.find(p => p.name.toLowerCase() === targetAccount.username.toLowerCase());
     if (!matchingProfile) {
       throw new Error("Profile not found in response");
     }
 
     const savedAccounts = await invoke<Account[]>("save_authlib_accounts", {
-      url: selectedAccount.value.authlibUrl || "",
+      url: targetAccount.authlibUrl || "",
       selectedProfiles: [matchingProfile],
       accessToken: authResult.accessToken,
       clientToken: authResult.clientToken,
       authlibServerName: authResult.authlibServerName,
-      authlibEmail: authlibReauthUsername.value.trim()
+      authlibEmail: authlibReauthUsername.value.trim(),
+      initialSelectedProfile: authResult.selectedProfile ?? null,
+      authlibPassword: authlibReauthPassword.value,
     });
 
     await loadAccounts();
-    // Update the selected account to the newly saved one safely
-    if (savedAccounts && savedAccounts.length > 0) {
-      const match = savedAccounts.find(a => 
-        a.accountType === 'authlib' && 
-        a.username === selectedAccount.value?.username &&
-        a.authlibUrl === selectedAccount.value?.authlibUrl
-      );
-      if (match) {
-        selectedAccountId.value = match.id;
-      }
+    const match = findMatchingSavedAuthlibAccount(savedAccounts || [], targetAccount);
+    const launchAccountId = match?.id ?? targetAccount.id;
+    if (match && selectedAccountId.value === targetAccount.id) {
+      selectedAccountId.value = match.id;
     }
     
     showAuthlibReauth.value = false;
     authlibReauthPassword.value = "";
-    handlePrimaryAction(); // Auto-launch
+    reauthTargetAccountId.value = "";
+    reauthTargetVersionId.value = "";
+    await doLaunch(targetVersionId, launchAccountId);
   } catch (err) {
     authlibReauthError.value = getErrorMessage(err);
   } finally {
@@ -812,29 +855,6 @@ function loaderBadgeClass(loaderType: string): string {
 <template>
   <div class="relative flex h-full flex-col overflow-hidden">
 
-    <!-- Marquee Notice Bar -->
-    <div class="relative z-10 w-full overflow-hidden bg-gradient-to-r from-blue-600/80 via-purple-600/80 to-pink-600/80 py-2 backdrop-blur-sm border-b border-white/10 shadow-sm">
-      <div class="whitespace-nowrap" :class="{'animate-marquee': announcements.length > 1}">
-        <span class="inline-block px-8 text-white font-medium">
-          <template v-if="announcements.length === 0">
-            {{ $t('home.marquee') }}
-          </template>
-          <template v-else>
-            <span v-for="(announcement, index) in announcements" :key="index">
-              {{ announcement }}
-              <span v-if="index < announcements.length - 1"> · </span>
-            </span>
-            <!-- Duplicate for seamless looping only if there are multiple announcements -->
-            <span v-if="announcements.length > 1">
-              <span v-for="(announcement, index) in announcements" :key="'dup-'+index">
-                · {{ announcement }}
-              </span>
-            </span>
-          </template>
-        </span>
-      </div>
-    </div>
-
     <!-- Main Content Area -->
     <div class="relative z-10 flex-1 flex flex-col p-4 md:p-8 overflow-hidden">
       <!-- Main Dashboard -->
@@ -866,7 +886,7 @@ function loaderBadgeClass(loaderType: string): string {
           <div v-else class="w-full bg-white/60 dark:bg-zinc-900/60 backdrop-blur-xl border border-white/20 dark:border-zinc-800/50 rounded-3xl p-6 shadow-2xl">
             <!-- Instance Selector -->
             <div class="flex items-center gap-3">
-              <label class="text-sm font-medium shrink-0 w-16">{{ $t('home.selectInstance') }}</label>
+              <span class="text-sm font-medium shrink-0 w-16">{{ $t('home.selectInstance') }}</span>
               <DropdownMenu class="flex-1 min-w-0">
                 <template #trigger>
                   <button class="w-full flex items-center justify-between px-3 py-2.5 bg-white/40 dark:bg-zinc-800/40 border border-white/20 rounded-xl hover:border-primary/50 transition-colors">
@@ -923,7 +943,7 @@ function loaderBadgeClass(loaderType: string): string {
 
             <!-- Account Selector -->
             <div class="flex items-center gap-3 mt-4">
-              <label class="text-sm font-medium shrink-0 w-16">{{ $t('home.selectAccount') }}</label>
+              <span class="text-sm font-medium shrink-0 w-16">{{ $t('home.selectAccount') }}</span>
               <DropdownMenu class="flex-1 min-w-0">
                 <template #trigger>
                   <button class="w-full flex items-center justify-between px-3 py-2.5 bg-white/40 dark:bg-zinc-800/40 border border-white/20 rounded-xl hover:border-primary/50 transition-colors overflow-hidden">
@@ -1143,7 +1163,7 @@ function loaderBadgeClass(loaderType: string): string {
           <div class="relative z-10 w-full max-w-sm bg-white dark:bg-zinc-900 border rounded-2xl shadow-2xl p-6">
             <h3 class="text-xl font-bold mb-4">{{ $t('home.authlibReauthTitle', 'Authlib Session Expired') }}</h3>
             <p class="text-sm text-muted-foreground mb-4">
-              {{ $t('home.authlibReauthDesc1', 'Session for account') }} <strong>{{ selectedAccount?.username }}</strong> {{ $t('home.authlibReauthDesc2', 'has expired. Please enter your email and password to re-authenticate and launch:') }}
+              {{ $t('home.authlibReauthDesc1', 'Session for account') }} <strong>{{ reauthTargetAccount?.username }}</strong> {{ $t('home.authlibReauthDesc2', 'has expired. Please enter your email and password to re-authenticate and launch:') }}
             </p>
             
             <div class="space-y-4">

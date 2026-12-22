@@ -96,6 +96,26 @@ vi.mock('../composables/useToast', () => ({
   },
 }));
 
+function mockBaseInvoke(handlers: Record<string, (args?: unknown) => unknown>) {
+  vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+    if (cmd in handlers) {
+      return handlers[cmd](args);
+    }
+    switch (cmd) {
+      case 'get_accounts':
+        return [{ id: 'acc-1', username: 'Tester', accountType: 'offline' }];
+      case 'fetch_launcher_announcement':
+        return { announcements: [] };
+      case 'get_instance_config':
+        return { showGameLog: false };
+      case 'launch_instance':
+        return undefined;
+      default:
+        return undefined;
+    }
+  });
+}
+
 describe("HomeView - Prelaunch Warning Don't Warn & Launch", () => {
   const wrappers: VueWrapper[] = [];
 
@@ -132,26 +152,6 @@ describe("HomeView - Prelaunch Warning Don't Warn & Launch", () => {
     });
     wrappers.push(wrapper);
     return wrapper;
-  }
-
-  function mockBaseInvoke(handlers: Record<string, (args?: unknown) => unknown>) {
-    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
-      if (cmd in handlers) {
-        return handlers[cmd](args);
-      }
-      switch (cmd) {
-        case 'get_accounts':
-          return [{ id: 'acc-1', username: 'Tester', accountType: 'offline' }];
-        case 'fetch_launcher_announcement':
-          return { announcements: [] };
-        case 'get_instance_config':
-          return { showGameLog: false };
-        case 'launch_instance':
-          return undefined;
-        default:
-          return undefined;
-      }
-    });
   }
 
   it('disables instance prelaunch check, closes modal, and launches when clicking dontWarnAndLaunch', async () => {
@@ -252,5 +252,73 @@ describe("HomeView - Prelaunch Warning Don't Warn & Launch", () => {
       versionId: 'ModPack1',
       accountUuid: 'acc-1',
     });
+  });
+
+  it('isolates in-flight launch failure and authlib reauth modal from subsequent instance/account switches', async () => {
+    let rejectFirstLaunch!: (err: unknown) => void;
+    const firstLaunchPromise = new Promise<void>((_, reject) => {
+      rejectFirstLaunch = reject;
+    });
+
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case 'get_accounts':
+          return [
+            {
+              id: 'acc-authlib-1',
+              username: 'CharOne',
+              accountType: 'authlib',
+              authlibUrl: 'https://skin.example.com/api/yggdrasil',
+              authlibEmail: 'char1@example.com',
+            },
+            {
+              id: 'acc-offline-2',
+              username: 'OfflineTwo',
+              accountType: 'offline',
+            },
+          ];
+        case 'fetch_launcher_announcement':
+          return { announcements: [] };
+        case 'get_instance_config':
+          return { showGameLog: false };
+        case 'prelaunch_check':
+          return { modCount: 0, warnings: [] };
+        case 'launch_instance':
+          return firstLaunchPromise;
+        default:
+          return undefined;
+      }
+    });
+
+    const wrapper = mountHome();
+    await flushPromises();
+
+    const playBtn = wrapper.findAll('button').find((b) => b.text().includes('启动'));
+    expect(playBtn).toBeDefined();
+    await playBtn!.trigger('click');
+    await flushPromises();
+
+    expect(launchingInstances.value.has('ModPack1')).toBe(true);
+
+    // Simulate user switching active selection while ModPack1 is launching
+    const vm = wrapper.vm as unknown as {
+      selectedInstanceId: string;
+      selectedAccountId: string;
+    };
+    vm.selectedInstanceId = 'ModPack2';
+    vm.selectedAccountId = 'acc-offline-2';
+    launchingInstances.value.add('ModPack2');
+
+    // Original launch rejects with AUTHLIB_REAUTH_REQUIRED
+    rejectFirstLaunch({ code: 'AUTHLIB_REAUTH_REQUIRED', message: 'AUTHLIB_REAUTH_REQUIRED' });
+    await flushPromises();
+
+    // Original instance is cleaned up, while newly selected ModPack2 remains untouched
+    expect(launchingInstances.value.has('ModPack1')).toBe(false);
+    expect(launchingInstances.value.has('ModPack2')).toBe(true);
+    // Reauth modal targets the original account rather than the newly selected offline account
+    expect(document.body.textContent).toContain('CharOne');
+    const emailInput = document.body.querySelector('input[type="text"]') as HTMLInputElement | null;
+    expect(emailInput?.value).toBe('char1@example.com');
   });
 });

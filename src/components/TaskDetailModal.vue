@@ -244,7 +244,7 @@ function getInstanceId(taskType: any): string | undefined {
           <button
             @click="taskStore.forceCancelTask(task.id)"
             class="py-2 px-3 rounded-lg bg-red-500/10 text-red-600 dark:text-red-400 hover:bg-red-500/20 font-medium text-xs transition-colors whitespace-nowrap"
-            title="Force Reset"
+            :title="$t('task.forceCancel', 'Force Reset')"
           >
             {{ $t('task.forceCancel', 'Force Reset') }}
           </button>

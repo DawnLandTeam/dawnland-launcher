@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { useTaskStore } from '../composables/useTaskStore';
 import { onClickOutside } from '@vueuse/core';
 import TaskItem from './TaskItem.vue';
 import { Trash2, X } from '@lucide/vue';
 
+const { t } = useI18n();
 const taskStore = useTaskStore();
 const tasks = computed(() => taskStore.tasks.value);
 
@@ -39,19 +41,22 @@ onClickOutside(taskCenterRef, () => {
     >
       <!-- Header -->
       <div class="flex items-center justify-between p-4 border-b border-black/10 dark:border-white/10 shrink-0">
-        <h3 class="font-semibold text-neutral-800 dark:text-neutral-200">Task Center</h3>
+        <h3 class="font-semibold text-neutral-800 dark:text-neutral-200">{{ t('sidebar.taskCenter') }}</h3>
         <div class="flex items-center gap-2">
           <button 
             v-if="canClear"
             @click="taskStore.clearHistory()"
             class="p-1.5 rounded-lg text-neutral-500 hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-200 hover:bg-black/10 dark:hover:bg-white/10 transition-colors"
-            title="Clear History"
+            :title="t('task.clearHistory')"
+            :aria-label="t('task.clearHistory')"
           >
             <Trash2 class="w-4 h-4" />
           </button>
           <button 
             @click="taskStore.toggleTaskCenter()"
             class="p-1.5 rounded-lg text-neutral-500 hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-200 hover:bg-black/10 dark:hover:bg-white/10 transition-colors"
+            :title="t('common.close')"
+            :aria-label="t('common.close')"
           >
             <X class="w-4 h-4" />
           </button>
@@ -61,7 +66,7 @@ onClickOutside(taskCenterRef, () => {
       <!-- Task List -->
       <div class="flex-1 overflow-y-auto p-2 space-y-2 minimal-scrollbar">
         <div v-if="tasks.length === 0" class="py-8 text-center text-sm text-neutral-500 dark:text-neutral-400">
-          No task history
+          {{ t('task.noHistory') }}
         </div>
         <TaskItem 
           v-for="task in tasks" 

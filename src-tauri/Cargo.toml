@@ -16,6 +16,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
 default = []
+# E2E test harness builds only; never included in `default` and blocked by build.rs
+# whenever DAWNLAND_RELEASE_BUILD is set.
 e2e = ["tauri/devtools"]
 
 
@@ -70,6 +72,8 @@ toml = "0.8"
 md5 = "0.8.0"
 semver = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+trash = "5"
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 
 [dev-dependencies]
 mockito = "1.7.2"

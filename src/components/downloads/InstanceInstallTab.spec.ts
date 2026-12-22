@@ -142,7 +142,7 @@ describe('InstanceInstallTab - Instance Name Autofill & Refresh', () => {
     // 4. Remove Fabric (uncheck / remove loader)
     vm.removeComponent('Fabric');
     await wrapper.vm.$nextTick();
-    expect(vm.selectedComponents.Fabric).toBe(null);
+    expect(vm.selectedComponents.Fabric).toBeNull();
     expect(vm.customInstanceName).toBe('1.20.1');
 
     // 5. Select Forge loader

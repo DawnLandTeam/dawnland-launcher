@@ -2,13 +2,14 @@
 import { ref, computed, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { useI18n } from 'vue-i18n';
-import { Save, FolderOpen, Puzzle, Box, Sparkles, Globe, Download, ArrowUpDown, Trash2 } from '@lucide/vue';
+import { Save, FolderOpen, Puzzle, Box, Sparkles, Globe, Download, ArrowUpDown, Trash2, Clock, Play, Hash } from '@lucide/vue';
 import DInput from '../ui/DInput.vue';
 import DSelect from '../ui/DSelect.vue';
 import DButton from '../ui/DButton.vue';
 import ModLoaderInstallDialog from './ModLoaderInstallDialog.vue';
 import ModLoaderUninstallDialog from './ModLoaderUninstallDialog.vue';
 import { useInstances } from '../../composables/useInstances';
+import { useStatistics, type InstanceStats } from '../../composables/useStatistics';
 import { getErrorMessage } from '../../utils/error';
 import { repairingInstances, isInstanceActive } from '../../composables/useLaunchState';
 import { toast } from '../../composables/useToast';
@@ -90,6 +91,14 @@ const isLoadingConfig = ref(false);
 const isSavingConfig = ref(false);
 const jvmTuningPreview = ref<JvmTuningPreview | null>(null);
 const jvmArgsExtraText = ref('');
+const { fetchInstanceStats } = useStatistics();
+const instanceStats = ref<InstanceStats | null>(null);
+
+function formatStatsPlayTime(seconds: number): string {
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  return `${h}h ${m}m`;
+}
 
 const isSettingsInstanceRunning = computed(() => {
   return isInstanceActive(props.instanceId) ||
@@ -143,8 +152,8 @@ function handleResolutionPresetChange(val: string | number) {
   selectedResolutionPreset.value = str;
   if (str === 'custom') return;
   const [wStr, hStr] = str.split('x');
-  const w = parseInt(wStr, 10);
-  const h = parseInt(hStr, 10);
+  const w = Number.parseInt(wStr, 10);
+  const h = Number.parseInt(hStr, 10);
   if (w > 0 && h > 0) {
     settingsConfig.value.windowWidth = w;
     settingsConfig.value.windowHeight = h;
@@ -169,10 +178,15 @@ function handleHeightInput(val: string) {
 
 const javaPathOptions = computed(() => [
   { label: t('instances.settingsDialog.defaultAuto'), value: '' },
-  ...installedJavas.value.map(java => ({
-    label: `Java ${java.majorVersion} (${java.vendor}) [${java.isOpenJ9 ? 'OpenJ9' : (java.isGraalvm ? 'GraalVM' : 'HotSpot')}] - ${java.versionString}`,
-    value: java.path
-  }))
+  ...installedJavas.value.map((java) => {
+    let runtimeKind = 'HotSpot';
+    if (java.isOpenJ9) runtimeKind = 'OpenJ9';
+    else if (java.isGraalvm) runtimeKind = 'GraalVM';
+    return {
+      label: `Java ${java.majorVersion} (${java.vendor}) [${runtimeKind}] - ${java.versionString}`,
+      value: java.path,
+    };
+  })
 ]);
 
 const jvmTunerModeOptions = computed(() => [
@@ -247,7 +261,8 @@ function formatJvmArgs(args: string[]): string {
   return args
     .map((arg) => {
       if (/[\s"']/.test(arg)) {
-        return `"${arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+        const escaped = arg.replace(/[\\"]/g, String.raw`\$&`);
+        return `"${escaped}"`;
       }
       return arg;
     })
@@ -309,6 +324,99 @@ watch(
 
 let loadDataRequestSeq = 0;
 
+function isActiveLoadRequest(requestId: number, requestedInstanceId: string): boolean {
+  return requestId === loadDataRequestSeq && props.instanceId === requestedInstanceId;
+}
+
+async function loadMemoryAndGlobalSettings(requestId: number, requestedInstanceId: string): Promise<void> {
+  try {
+    const memInfo = await invoke<SystemMemoryInfo>('get_system_memory');
+    if (!isActiveLoadRequest(requestId, requestedInstanceId)) return;
+    systemMemory.value = memInfo;
+    globalMaxMemory.value = memInfo.recommendedMaxMb;
+
+    const launcherSettings = await invoke<{ globalMaxMemory?: number }>('load_launcher_settings');
+    if (!isActiveLoadRequest(requestId, requestedInstanceId)) return;
+    if (launcherSettings.globalMaxMemory) {
+      globalMaxMemory.value = launcherSettings.globalMaxMemory;
+    }
+  } catch (e) {
+    if (isActiveLoadRequest(requestId, requestedInstanceId)) {
+      logger.error('Failed to load system memory:', e);
+    }
+  }
+}
+
+async function loadInstalledJavas(requestId: number, requestedInstanceId: string): Promise<void> {
+  try {
+    const javas = await invoke<JavaInfo[]>('scan_local_javas');
+    if (isActiveLoadRequest(requestId, requestedInstanceId)) {
+      installedJavas.value = javas;
+    }
+  } catch (e) {
+    if (isActiveLoadRequest(requestId, requestedInstanceId)) {
+      logger.error('Failed to load installed Javas:', e);
+    }
+  }
+}
+
+async function loadInstanceConfigOrDefault(requestId: number, requestedInstanceId: string): Promise<void> {
+  try {
+    const config = await invoke<InstanceConfig>('get_instance_config', {
+      versionId: requestedInstanceId,
+    });
+    if (!isActiveLoadRequest(requestId, requestedInstanceId)) return;
+    useGlobalMemory.value = !config.maxMemory;
+    const extraArgs = Array.isArray(config.jvmArgsExtra) ? config.jvmArgsExtra : [];
+    jvmArgsExtraText.value = formatJvmArgs(extraArgs);
+    const loadedWidth = sanitizeWindowDimension(config.windowWidth, 1280);
+    const loadedHeight = sanitizeWindowDimension(config.windowHeight, 720);
+    selectedResolutionPreset.value = resolveResolutionPreset(loadedWidth, loadedHeight);
+    settingsConfig.value = {
+      javaPath: config.javaPath || '',
+      maxMemory: config.maxMemory || globalMaxMemory.value,
+      jvmArgsExtra: extraArgs,
+      jvmTunerMode: config.jvmTunerMode || 'followGlobal',
+      windowWidth: loadedWidth,
+      windowHeight: loadedHeight,
+      windowBehavior: config.windowBehavior || 'keep',
+      showGameLog: config.showGameLog === true,
+      enablePrelaunchCheck: config.enablePrelaunchCheck !== false,
+    };
+    await loadTuningPreview();
+  } catch (e) {
+    if (!isActiveLoadRequest(requestId, requestedInstanceId)) return;
+    logger.error('Failed to load instance config:', e);
+    useGlobalMemory.value = true;
+    jvmArgsExtraText.value = '';
+    selectedResolutionPreset.value = '1280x720';
+    settingsConfig.value = {
+      javaPath: '',
+      maxMemory: globalMaxMemory.value,
+      jvmArgsExtra: [],
+      jvmTunerMode: 'followGlobal',
+      windowWidth: 1280,
+      windowHeight: 720,
+      windowBehavior: 'keep',
+      showGameLog: false,
+      enablePrelaunchCheck: true,
+    };
+  }
+}
+
+async function loadInstanceStatsSafe(requestId: number, requestedInstanceId: string): Promise<void> {
+  try {
+    const res = await fetchInstanceStats(requestedInstanceId);
+    if (isActiveLoadRequest(requestId, requestedInstanceId)) {
+      instanceStats.value = res ?? null;
+    }
+  } catch {
+    if (isActiveLoadRequest(requestId, requestedInstanceId)) {
+      instanceStats.value = null;
+    }
+  }
+}
+
 async function loadData() {
   const requestedInstanceId = props.instanceId;
   if (!requestedInstanceId) return;
@@ -316,77 +424,15 @@ async function loadData() {
   isLoadingConfig.value = true;
 
   try {
-    try {
-      const memInfo = await invoke<SystemMemoryInfo>('get_system_memory');
-      if (requestId !== loadDataRequestSeq || props.instanceId !== requestedInstanceId) return;
-      systemMemory.value = memInfo;
-      globalMaxMemory.value = memInfo.recommendedMaxMb;
-
-      const launcherSettings = await invoke<any>('load_launcher_settings');
-      if (requestId !== loadDataRequestSeq || props.instanceId !== requestedInstanceId) return;
-      if (launcherSettings.globalMaxMemory) {
-        globalMaxMemory.value = launcherSettings.globalMaxMemory;
-      }
-    } catch (e) {
-      if (requestId !== loadDataRequestSeq || props.instanceId !== requestedInstanceId) return;
-      logger.error('Failed to load system memory:', e);
-    }
-
-    try {
-      const javas = await invoke<JavaInfo[]>('scan_local_javas');
-      if (requestId !== loadDataRequestSeq || props.instanceId !== requestedInstanceId) return;
-      installedJavas.value = javas;
-    } catch (e) {
-      if (requestId !== loadDataRequestSeq || props.instanceId !== requestedInstanceId) return;
-      logger.error('Failed to load installed Javas:', e);
-    }
-
-    try {
-      const config = await invoke<InstanceConfig>('get_instance_config', {
-        versionId: requestedInstanceId,
-      });
-      if (requestId !== loadDataRequestSeq || props.instanceId !== requestedInstanceId) return;
-      useGlobalMemory.value = !config.maxMemory;
-      const extraArgs = Array.isArray(config.jvmArgsExtra) ? config.jvmArgsExtra : [];
-      jvmArgsExtraText.value = formatJvmArgs(extraArgs);
-      const loadedWidth = sanitizeWindowDimension(config.windowWidth, 1280);
-      const loadedHeight = sanitizeWindowDimension(config.windowHeight, 720);
-      selectedResolutionPreset.value = resolveResolutionPreset(loadedWidth, loadedHeight);
-      settingsConfig.value = {
-        javaPath: config.javaPath || '',
-        maxMemory: config.maxMemory || globalMaxMemory.value,
-        jvmArgsExtra: extraArgs,
-        jvmTunerMode: config.jvmTunerMode || 'followGlobal',
-        windowWidth: loadedWidth,
-        windowHeight: loadedHeight,
-        windowBehavior: config.windowBehavior || 'keep',
-        showGameLog: config.showGameLog === true,
-        enablePrelaunchCheck: config.enablePrelaunchCheck !== false,
-      };
-      await loadTuningPreview();
-    } catch (e) {
-      if (requestId !== loadDataRequestSeq || props.instanceId !== requestedInstanceId) return;
-      logger.error('Failed to load instance config:', e);
-      useGlobalMemory.value = true;
-      jvmArgsExtraText.value = '';
-      selectedResolutionPreset.value = '1280x720';
-      settingsConfig.value = {
-        javaPath: '',
-        maxMemory: globalMaxMemory.value,
-        jvmArgsExtra: [],
-        jvmTunerMode: 'followGlobal',
-        windowWidth: 1280,
-        windowHeight: 720,
-        windowBehavior: 'keep',
-        showGameLog: false,
-        enablePrelaunchCheck: true,
-      };
-    }
+    await loadMemoryAndGlobalSettings(requestId, requestedInstanceId);
+    await loadInstalledJavas(requestId, requestedInstanceId);
+    await loadInstanceConfigOrDefault(requestId, requestedInstanceId);
   } finally {
-    if (requestId === loadDataRequestSeq && props.instanceId === requestedInstanceId) {
+    if (isActiveLoadRequest(requestId, requestedInstanceId)) {
       isLoadingConfig.value = false;
     }
   }
+  await loadInstanceStatsSafe(requestId, requestedInstanceId);
 }
 
 watch(() => props.instanceId, loadData, { immediate: true });
@@ -516,7 +562,45 @@ async function openInstanceSubfolder(subfolder: string) {
       <div class="max-w-3xl space-y-6">
         <div v-if="isSettingsInstanceRunning" class="p-3 bg-amber-100 dark:bg-amber-900/30 text-amber-800 dark:text-amber-300 rounded-md text-sm flex items-center gap-2">
           <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4 shrink-0"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
-          {{ t('instances.cannotEditRunning', '游戏正在运行中，无法修改配置') }}
+          {{ t('instances.cannotEditRunning') }}
+        </div>
+
+        <!-- Instance Play Statistics Overview -->
+        <div
+          data-testid="instance-stats-strip"
+          class="grid grid-cols-1 sm:grid-cols-3 gap-3"
+        >
+          <div class="p-3.5 rounded-lg border border-neutral-200/80 dark:border-zinc-800 bg-white/50 dark:bg-zinc-800/40 flex items-center gap-3">
+            <div class="w-9 h-9 rounded-lg bg-primary/10 text-primary flex items-center justify-center shrink-0">
+              <Clock class="w-4 h-4" />
+            </div>
+            <div class="min-w-0">
+              <p class="text-[11px] text-muted-foreground truncate">{{ t('instances.totalPlayTime', 'Total Play Time') }}</p>
+              <p class="text-base font-bold tracking-tight">{{ formatStatsPlayTime(instanceStats?.playTimeSeconds || 0) }}</p>
+            </div>
+          </div>
+
+          <div class="p-3.5 rounded-lg border border-neutral-200/80 dark:border-zinc-800 bg-white/50 dark:bg-zinc-800/40 flex items-center gap-3">
+            <div class="w-9 h-9 rounded-lg bg-emerald-500/10 text-emerald-500 flex items-center justify-center shrink-0">
+              <Play class="w-4 h-4" />
+            </div>
+            <div class="min-w-0">
+              <p class="text-[11px] text-muted-foreground truncate">{{ t('instances.launchCount', 'Launch Count') }}</p>
+              <p class="text-base font-bold tracking-tight">{{ instanceStats?.launchCount || 0 }} {{ t('instances.times', 'times') }}</p>
+            </div>
+          </div>
+
+          <div class="p-3.5 rounded-lg border border-neutral-200/80 dark:border-zinc-800 bg-white/50 dark:bg-zinc-800/40 flex items-center gap-3">
+            <div class="w-9 h-9 rounded-lg bg-purple-500/10 text-purple-500 flex items-center justify-center shrink-0">
+              <Hash class="w-4 h-4" />
+            </div>
+            <div class="min-w-0">
+              <p class="text-[11px] text-muted-foreground truncate">{{ t('instances.lastPlayed', 'Last Played') }}</p>
+              <p class="text-sm font-bold tracking-tight truncate">
+                {{ instanceStats?.lastPlayedAt ? new Date(instanceStats.lastPlayedAt * 1000).toLocaleDateString() : t('instances.unknown', 'Unknown') }}
+              </p>
+            </div>
+          </div>
         </div>
 
         <!-- Game Core & Mod Loader -->
@@ -533,6 +617,7 @@ async function openInstanceSubfolder(subfolder: string) {
                   <img
                     v-if="!isVanilla && (loaderType.toLowerCase() === 'fabric' || loaderType.toLowerCase() === 'forge' || loaderType.toLowerCase() === 'neoforge')"
                     :src="'/' + loaderType.toLowerCase() + '.png'"
+                    :alt="loaderType"
                     class="w-6 h-6 object-contain"
                   />
                   <Box v-else class="w-5 h-5 text-neutral-500" />
@@ -622,7 +707,7 @@ async function openInstanceSubfolder(subfolder: string) {
 
         <!-- Java Path -->
         <div class="space-y-2">
-          <label class="text-sm font-medium">{{ t('instances.settingsDialog.javaVersion') }}</label>
+          <span class="block text-sm font-medium">{{ t('instances.settingsDialog.javaVersion') }}</span>
           <DSelect
             v-model="settingsConfig.javaPath"
             :options="javaPathOptions"
@@ -636,7 +721,7 @@ async function openInstanceSubfolder(subfolder: string) {
         <!-- Max Memory -->
         <div class="space-y-2">
           <div class="flex items-center justify-between">
-            <label class="text-sm font-medium">{{ t('instances.settingsDialog.maxMemory') }}</label>
+            <label for="instance-max-memory" class="text-sm font-medium">{{ t('instances.settingsDialog.maxMemory') }}</label>
             <label class="relative inline-flex items-center cursor-pointer">
               <input type="checkbox" v-model="useGlobalMemory" class="sr-only peer">
               <div class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer dark:bg-zinc-700 peer-checked:after:translate-x-full peer-checked:after:border-white dark:peer-checked:after:border-zinc-900 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white dark:peer-checked:after:bg-zinc-900 after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all dark:border-gray-600 peer-checked:bg-primary"></div>
@@ -648,6 +733,7 @@ async function openInstanceSubfolder(subfolder: string) {
               <span class="text-sm font-mono text-primary">{{ settingsConfig.maxMemory }} MB</span>
             </div>
             <input
+              id="instance-max-memory"
               v-model.number="settingsConfig.maxMemory"
               type="range"
               min="512"
@@ -671,8 +757,9 @@ async function openInstanceSubfolder(subfolder: string) {
 
         <!-- Extra JVM Args -->
         <div class="space-y-2">
-          <label class="text-sm font-medium">{{ t('instances.settingsDialog.jvmArgs') }}</label>
+          <label for="instance-jvm-args" class="block text-sm font-medium">{{ t('instances.settingsDialog.jvmArgs') }}</label>
           <textarea
+            id="instance-jvm-args"
             v-model="jvmArgsExtraText"
             placeholder="-XX:+UseG1GC&#10;-XX:+ParallelGCThreads=4"
             class="w-full px-3 py-2 bg-white dark:bg-zinc-800 border border-neutral-300 dark:border-zinc-700 rounded-md text-sm font-mono text-neutral-900 dark:text-white placeholder:text-neutral-400 dark:placeholder:text-neutral-500 h-24 resize-none"
@@ -681,7 +768,7 @@ async function openInstanceSubfolder(subfolder: string) {
 
         <!-- Smart JVM Tuning -->
         <div class="space-y-2">
-          <label class="text-sm font-medium">{{ t('instances.settingsDialog.jvmTuner') }}</label>
+          <span class="block text-sm font-medium">{{ t('instances.settingsDialog.jvmTuner') }}</span>
           <DSelect
             v-model="settingsConfig.jvmTunerMode"
             :options="jvmTunerModeOptions"
@@ -717,7 +804,7 @@ async function openInstanceSubfolder(subfolder: string) {
 
         <!-- Window Resolution -->
         <div class="space-y-2">
-          <label class="text-sm font-medium">{{ t('instances.settingsDialog.resolution') }}</label>
+          <span class="block text-sm font-medium">{{ t('instances.settingsDialog.resolution') }}</span>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <DSelect
               :model-value="selectedResolutionPreset"
@@ -754,7 +841,7 @@ async function openInstanceSubfolder(subfolder: string) {
 
         <!-- Window Behavior -->
         <div class="space-y-2">
-          <label class="text-sm font-medium">{{ t('instances.settingsDialog.windowBehavior') }}</label>
+          <span class="block text-sm font-medium">{{ t('instances.settingsDialog.windowBehavior') }}</span>
           <DSelect
             v-model="settingsConfig.windowBehavior"
             :options="windowBehaviorOptions"
@@ -793,6 +880,7 @@ async function openInstanceSubfolder(subfolder: string) {
             </p>
           </label>
           <label class="relative inline-flex items-center cursor-pointer shrink-0">
+            <span class="sr-only">{{ t('instances.settingsDialog.enablePrelaunchCheck') }}</span>
             <input
               type="checkbox"
               id="enablePrelaunchCheck"

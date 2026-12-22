@@ -21,7 +21,7 @@ const pendingQueue: FrontendLogEntry[] = [];
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
 function isTauriRuntime(): boolean {
-  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  return typeof globalThis !== 'undefined' && '__TAURI_INTERNALS__' in globalThis;
 }
 
 function formatTimestampNow(): string {
@@ -37,8 +37,14 @@ function serializeArg(arg: unknown): string {
   if (typeof arg === 'string') {
     return arg;
   }
-  if (typeof arg === 'number' || typeof arg === 'boolean' || arg === null || arg === undefined) {
-    return String(arg);
+  if (arg === null) {
+    return 'null';
+  }
+  if (arg === undefined) {
+    return 'undefined';
+  }
+  if (typeof arg === 'number' || typeof arg === 'boolean' || typeof arg === 'bigint' || typeof arg === 'symbol') {
+    return arg.toString();
   }
   if (typeof arg === 'object') {
     const rec = arg as { code?: unknown; message?: unknown; data?: unknown };
@@ -51,7 +57,9 @@ function serializeArg(arg: unknown): string {
       return Object.prototype.toString.call(arg);
     }
   }
-  return String(arg);
+  // Remaining JS typeof category is 'function'
+  const fn = arg as { name?: string };
+  return fn.name ? `[Function: ${fn.name}]` : '[Function]';
 }
 
 function formatMessage(args: unknown[]): string {
@@ -135,12 +143,10 @@ function scheduleFlush(): void {
     void flushQueue();
     return;
   }
-  if (flushTimer === null) {
-    flushTimer = setTimeout(() => {
-      flushTimer = null;
-      void flushQueue();
-    }, BATCH_FLUSH_MS);
-  }
+  flushTimer ??= setTimeout(() => {
+    flushTimer = null;
+    void flushQueue();
+  }, BATCH_FLUSH_MS);
 }
 
 function emitLog(level: LogLevel, scope: string, taskId: string | null, args: unknown[]): void {

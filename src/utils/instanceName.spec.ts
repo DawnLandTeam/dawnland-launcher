@@ -20,7 +20,7 @@ describe('isSafeInstanceName', () => {
 
   it('rejects path separators and invalid characters', () => {
     expect(isSafeInstanceName('foo/bar')).toBe(false);
-    expect(isSafeInstanceName('foo\\bar')).toBe(false);
+    expect(isSafeInstanceName(String.raw`foo\bar`)).toBe(false);
     expect(isSafeInstanceName('foo:bar')).toBe(false);
     expect(isSafeInstanceName('foo*bar')).toBe(false);
     expect(isSafeInstanceName('foo?bar')).toBe(false);

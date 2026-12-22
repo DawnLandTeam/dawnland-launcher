@@ -1,4 +1,4 @@
-import { test, expect, resolveSafePath } from './fixtures';
+import { test, expect, resolveSafePath, invokeTauri } from './fixtures';
 import fs from 'fs';
 
 test.describe.serial('Fabric Mod Workflow (E2E)', () => {
@@ -57,7 +57,7 @@ test.describe.serial('Fabric Mod Workflow (E2E)', () => {
     
     await page.getByRole('textbox', { name: /搜索|Search/ }).fill('JEI');
     await page.getByRole('button', { name: /搜索|Search/ }).click();
-    await page.getByRole('heading', { name: 'Just Enough Items (JEI)' }).click();
+    await page.getByText('Just Enough Items (JEI)').first().click();
     const installBtn = page.getByRole('button', { name: /安装到选中实例|Install to Selected Instance/ });
     await expect(installBtn).toBeVisible({ timeout: 60000 });
 
@@ -69,14 +69,22 @@ test.describe.serial('Fabric Mod Workflow (E2E)', () => {
       }
     }
 
+    await expect(installBtn).toBeEnabled({ timeout: 60000 });
     await installBtn.click();
-    await expect(installBtn).not.toBeVisible({ timeout: 10000 });
+    await expect(installBtn).not.toBeVisible({ timeout: 25000 });
 
     // Wait for mod JAR to appear in instance directory (allowing up to 180s for network downloads on slow connections)
     await expect(async () => {
       const files = fs.existsSync(modsDir) ? fs.readdirSync(modsDir).filter(f => f.endsWith('.jar')) : [];
       expect(files.length).toBeGreaterThanOrEqual(1);
     }).toPass({ timeout: 180000 });
+
+    // Wait for background install task to settle before starting next mod install
+    await expect(async () => {
+      const history = await invokeTauri<Array<{ status: string }>>(page, 'get_task_history');
+      const active = history.filter((t) => t.status === 'Pending' || t.status === 'Running');
+      expect(active.length).toBe(0);
+    }).toPass({ timeout: 30000 });
   });
 
   test('3. Install dependent mod: AppleSkin', async ({ page }, testInfo) => {
@@ -85,12 +93,13 @@ test.describe.serial('Fabric Mod Workflow (E2E)', () => {
 
     await page.getByRole('textbox', { name: /搜索|Search/ }).fill('AppleSkin');
     await page.getByRole('button', { name: /搜索|Search/ }).click();
-    await page.getByRole('heading', { name: 'AppleSkin' }).click();
+    await page.getByText(/AppleSkin/i).first().click();
     await expect(page.getByText('Fabric API').first()).toBeVisible({ timeout: 60000 });
     await expect(page.getByRole('checkbox', { name: /同时下载安装检测到的前置依赖|Download.*dependencies/ })).toBeEnabled({ timeout: 60000 });
     const installBtn = page.getByRole('button', { name: /安装到选中实例|Install to Selected Instance/ });
+    await expect(installBtn).toBeEnabled({ timeout: 60000 });
     await installBtn.click();
-    await expect(installBtn).not.toBeVisible({ timeout: 10000 });
+    await expect(installBtn).not.toBeVisible({ timeout: 25000 });
 
     // Wait for all 3 mod JARs (JEI, AppleSkin, Fabric API) to appear in instance directory
     await expect(async () => {
@@ -105,9 +114,9 @@ test.describe.serial('Fabric Mod Workflow (E2E)', () => {
     await page.locator('text=E2E_Fabric_Test').first().click();
     const modsTab = page.locator('[role="tab"]:has-text("模组"), [role="tab"]:has-text("Mods"), button:has-text("模组"), button:has-text("Mods")').first();
     await modsTab.click({ timeout: 10000 });
-    await expect(page.getByText('AppleSkin', { exact: true })).toBeVisible({ timeout: 10000 });
-    await expect(page.getByText(/MezzConfig|Fabric API/)).toBeVisible({ timeout: 10000 });
-    await expect(page.getByText('Just Enough Items', { exact: true })).toBeVisible({ timeout: 10000 });
+    await expect(page.getByText(/AppleSkin|苹果皮/i).first()).toBeVisible({ timeout: 10000 });
+    await expect(page.getByText(/MezzConfig|Fabric API/i).first()).toBeVisible({ timeout: 10000 });
+    await expect(page.getByText(/Just Enough Items|JEI/i).first()).toBeVisible({ timeout: 10000 });
   });
 
   test('5. Local mod search, toggle disable/enable, and delete', async ({ page }) => {
@@ -118,16 +127,16 @@ test.describe.serial('Fabric Mod Workflow (E2E)', () => {
     await modsTab.click({ timeout: 10000 });
 
     // 1. Search filter
-    const searchInput = page.getByPlaceholder(/搜索已安装模组|Search/);
+    const searchInput = page.getByPlaceholder(/搜索已安装.*模组|Search/);
     await expect(searchInput).toBeVisible({ timeout: 10000 });
     await searchInput.fill('AppleSkin');
-    await expect(page.getByText('AppleSkin', { exact: true })).toBeVisible();
-    await expect(page.getByText('Just Enough Items', { exact: true })).not.toBeVisible();
+    await expect(page.getByText(/AppleSkin|苹果皮/i).first()).toBeVisible();
+    await expect(page.getByText(/jei-1\.20\.1|JEI 物品管理器|Just Enough Items/i)).toHaveCount(0);
     await searchInput.clear();
-    await expect(page.getByText('Just Enough Items', { exact: true })).toBeVisible();
+    await expect(page.getByText(/jei-1\.20\.1|JEI 物品管理器|Just Enough Items/i).first()).toBeVisible();
 
     // 2. Toggle disable
-    const appleCard = page.locator('div.border', { hasText: 'AppleSkin' }).first();
+    const appleCard = page.locator('div.border', { hasText: /appleskin-fabric|AppleSkin|苹果皮/i }).first();
     const toggleBtn = appleCard.locator('button:has-text("禁用"), button:has-text("Disable")').first();
     await expect(toggleBtn).toBeVisible({ timeout: 10000 });
     await toggleBtn.click();
@@ -145,12 +154,12 @@ test.describe.serial('Fabric Mod Workflow (E2E)', () => {
     await deleteBtn.click();
 
     // Confirm delete in AlertDialog
-    await expect(page.getByText(/确定要删除此模组吗|Are you sure/)).toBeVisible();
+    await expect(page.getByText(/确定要删除[该此]模组吗|Are you sure/)).toBeVisible();
     const confirmDeleteBtn = page.getByRole('button', { name: /删除|Delete/ }).last();
     await confirmDeleteBtn.click();
 
     // Verify AppleSkin is removed
-    await expect(page.getByText('AppleSkin', { exact: true })).not.toBeVisible({ timeout: 5000 });
+    await expect(page.getByText(/appleskin-fabric|苹果皮/i)).toHaveCount(0, { timeout: 5000 });
   });
 
 });

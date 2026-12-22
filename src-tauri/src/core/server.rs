@@ -14,23 +14,14 @@ fn extract_api_error(status: reqwest::StatusCode, body: &str) -> String {
     format!("{} - An unexpected error occurred.", status)
 }
 
-/// Get the web backend URL from environment or use default.
-fn get_web_backend_url() -> String {
-    option_env!("VITE_WEB_BACKEND_URL")
-        .unwrap_or("http://localhost:3030")
-        .to_string()
-}
-
 /// Server API path prefix on the web backend.
 const SERVER_API_PATH: &str = "/api/servers";
 
-/// Build the full URL to the web backend server API with query parameters.
-pub fn build_server_url(path: &str, query_params: Option<&str>) -> String {
-    let backend_url = get_web_backend_url();
-    let base = format!("{}{}", backend_url, SERVER_API_PATH);
+/// Build the server API path with optional query parameters.
+fn build_server_path(path: &str, query_params: Option<&str>) -> String {
     match query_params {
-        Some(q) => format!("{}{}?{}", base, path, q),
-        None => format!("{}{}", base, path),
+        Some(q) => format!("{}{}?{}", SERVER_API_PATH, path, q),
+        None => format!("{}{}", SERVER_API_PATH, path),
     }
 }
 
@@ -81,24 +72,31 @@ pub async fn get_servers(
     }
     let query_string = query_parts.join("&");
 
-    let url = build_server_url("", Some(&query_string));
-    tracing::debug!("Server API URL: {}", url);
+    let path = build_server_path("", Some(&query_string));
+    tracing::debug!("Server API path: {}", path);
 
     let client = crate::core::utils::get_http_client().clone();
-    let response = crate::core::security::secure_request(&client, reqwest::Method::GET, &url, "")
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch servers: {}", e))?;
+    let response = crate::core::backend::send_backend_request(
+        &client,
+        reqwest::Method::GET,
+        &path,
+        &crate::core::backend::BackendRequestOptions {
+            signed: true,
+            extra_headers: &[("Accept", "application/json")],
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|e| format!("Failed to fetch servers: {}", e))?;
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = response.text_lossy();
         tracing::error!("Server API error: {} - {}", status, body);
         return Err(format!("Server API error: {}", status));
     }
 
-    let result: ServerListResponse = crate::core::utils::parse_json_response(response).await?;
+    let result: ServerListResponse = response.json()?;
 
     tracing::debug!(
         "Fetched {} servers (page {}/{})",
@@ -114,24 +112,31 @@ pub async fn get_servers(
 pub async fn get_recommended_servers() -> Result<Vec<Server>, String> {
     tracing::debug!("Fetching recommended servers");
 
-    let url = build_server_url("/recommended", None);
-    tracing::debug!("Server API URL: {}", url);
+    let path = build_server_path("/recommended", None);
+    tracing::debug!("Server API path: {}", path);
 
     let client = crate::core::utils::get_http_client().clone();
-    let response = crate::core::security::secure_request(&client, reqwest::Method::GET, &url, "")
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch recommended servers: {}", e))?;
+    let response = crate::core::backend::send_backend_request(
+        &client,
+        reqwest::Method::GET,
+        &path,
+        &crate::core::backend::BackendRequestOptions {
+            signed: true,
+            extra_headers: &[("Accept", "application/json")],
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|e| format!("Failed to fetch recommended servers: {}", e))?;
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = response.text_lossy();
         tracing::error!("Server API error: {} - {}", status, crate::logger::redact::truncate_for_log(&body, 512));
         return Err(format!("Server API error: {}", status));
     }
 
-    let result: Vec<Server> = crate::core::utils::parse_json_response(response).await?;
+    let result: Vec<Server> = response.json()?;
 
     tracing::debug!("Fetched {} recommended servers", result.len());
     Ok(result)
@@ -142,24 +147,30 @@ pub async fn get_recommended_servers() -> Result<Vec<Server>, String> {
 pub async fn get_filter_options() -> Result<FilterOptionsResponse, String> {
     tracing::debug!("Fetching server filter options");
 
-    let url = build_server_url("/filter-options", None);
+    let path = build_server_path("/filter-options", None);
     let client = crate::core::utils::get_http_client().clone();
-    let response = crate::core::security::secure_request(&client, reqwest::Method::GET, &url, "")
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch filter options: {}", e))?;
+    let response = crate::core::backend::send_backend_request(
+        &client,
+        reqwest::Method::GET,
+        &path,
+        &crate::core::backend::BackendRequestOptions {
+            signed: true,
+            extra_headers: &[("Accept", "application/json")],
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|e| format!("Failed to fetch filter options: {}", e))?;
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = response.text_lossy();
         tracing::error!("Filter options API error: {} - {}", status, crate::logger::redact::truncate_for_log(&body, 512));
         return Err(format!("Filter options API error: {}", status));
     }
 
     let result: FilterOptionsResponse = response
         .json()
-        .await
         .map_err(|e| format!("Failed to parse filter options response: {}", e))?;
 
     tracing::debug!(
@@ -176,13 +187,20 @@ pub async fn get_filter_options() -> Result<FilterOptionsResponse, String> {
 pub async fn get_server(id: String) -> Result<Server, String> {
     tracing::debug!("Fetching server {} from web backend", id);
 
-    let url = build_server_url(&format!("/{}", id), None);
+    let path = build_server_path(&format!("/{}", id), None);
     let client = crate::core::utils::get_http_client().clone();
-    let response = crate::core::security::secure_request(&client, reqwest::Method::GET, &url, "")
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch server: {}", e))?;
+    let response = crate::core::backend::send_backend_request(
+        &client,
+        reqwest::Method::GET,
+        &path,
+        &crate::core::backend::BackendRequestOptions {
+            signed: true,
+            extra_headers: &[("Accept", "application/json")],
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|e| format!("Failed to fetch server: {}", e))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -199,7 +217,6 @@ pub async fn get_server(id: String) -> Result<Server, String> {
 
     let result: ApiResponse<Server> = response
         .json()
-        .await
         .map_err(|e| format!("Failed to parse server response: {}", e))?;
 
     Ok(result.data)
@@ -217,13 +234,20 @@ pub async fn download_pack_file(
         destination_path
     );
 
-    let url = build_server_url(&format!("/{}/pack", server_id), None);
+    let path = build_server_path(&format!("/{}/pack", server_id), None);
 
     let client = crate::core::utils::get_http_client().clone();
-    let response = crate::core::security::secure_request(&client, reqwest::Method::GET, &url, "")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to download pack file: {}", e))?;
+    let response = crate::core::backend::send_backend_request(
+        &client,
+        reqwest::Method::GET,
+        &path,
+        &crate::core::backend::BackendRequestOptions {
+            signed: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|e| format!("Failed to download pack file: {}", e))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -234,10 +258,7 @@ pub async fn download_pack_file(
     }
 
     // Get the file bytes
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed to read pack file content: {}", e))?;
+    let bytes = response.into_bytes();
 
     // Ensure parent directory exists
     if let Some(parent) = std::path::Path::new(&destination_path).parent() {
@@ -424,6 +445,87 @@ pub struct LauncherAnnouncementResponse {
     pub announcements: Vec<String>,
 }
 
+const READ_ANNOUNCEMENTS_FILENAME: &str = "read_announcements.json";
+const MAX_STORED_READ_ANNOUNCEMENTS: usize = 100;
+
+static READ_ANNOUNCEMENTS_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadAnnouncementsStore {
+    #[serde(default)]
+    pub read_announcements: Vec<String>,
+}
+
+fn get_read_announcements_path() -> std::path::PathBuf {
+    crate::core::mojang::get_dawnland_dir().join(READ_ANNOUNCEMENTS_FILENAME)
+}
+
+fn normalize_read_announcements(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut deduped = Vec::new();
+    for item in items {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            deduped.push(trimmed.to_string());
+        }
+    }
+    if deduped.len() > MAX_STORED_READ_ANNOUNCEMENTS {
+        let excess = deduped.len() - MAX_STORED_READ_ANNOUNCEMENTS;
+        deduped.drain(..excess);
+    }
+    deduped
+}
+
+async fn load_read_announcements_from_path(path: &std::path::Path) -> Result<Vec<String>, String> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(content) => match serde_json::from_str::<ReadAnnouncementsStore>(&content) {
+            Ok(store) => Ok(normalize_read_announcements(store.read_announcements)),
+            Err(err) => {
+                tracing::warn!(
+                    "Corrupt read announcements file at {}, ignoring: {}",
+                    crate::logger::redact::redact_user_paths(&path.to_string_lossy()),
+                    err
+                );
+                Ok(Vec::new())
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => {
+            tracing::warn!(
+                "Failed to read announcements state at {}: {}",
+                crate::logger::redact::redact_user_paths(&path.to_string_lossy()),
+                err
+            );
+            Err(format!("Failed to read announcements state: {}", err))
+        }
+    }
+}
+
+async fn save_read_announcements_to_path(
+    path: &std::path::Path,
+    announcements: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let _guard = READ_ANNOUNCEMENTS_LOCK.lock().await;
+    let existing = load_read_announcements_from_path(path)
+        .await
+        .unwrap_or_default();
+    let merged = normalize_read_announcements(existing.into_iter().chain(announcements));
+    let store = ReadAnnouncementsStore {
+        read_announcements: merged.clone(),
+    };
+    let json = serde_json::to_string_pretty(&store)
+        .map_err(|e| format!("Failed to serialize read announcements: {}", e))?;
+    crate::core::fs_utils::write_file_atomic(path, json.as_bytes())
+        .await
+        .map_err(|e| format!("Failed to save read announcements: {}", e))?;
+    Ok(merged)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct RawUpdatePlatform {
     url: Option<String>,
@@ -454,64 +556,108 @@ fn get_update_target_os() -> &'static str {
     }
 }
 
-async fn fetch_client_config_with_base(
+async fn fetch_client_config_with_manager(
     client: &reqwest::Client,
-    base_url: &str,
+    manager: &crate::core::backend::BackendEndpointManager,
 ) -> Result<ClientConfigResponse, String> {
-    let url = format!("{}/api/client-config", base_url.trim_end_matches('/'));
-    let response = crate::core::security::secure_request(client, reqwest::Method::GET, &url, "")
-        .header("Accept", "application/json")
-        .send()
+    let response = manager
+        .send_request(
+            client,
+            reqwest::Method::GET,
+            "/api/client-config",
+            &crate::core::backend::BackendRequestOptions {
+                signed: true,
+                extra_headers: &[("Accept", "application/json")],
+                ..Default::default()
+            },
+        )
         .await
         .map_err(|e| format!("Failed to fetch client config: {}", e))?;
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = response.text_lossy();
         return Err(extract_api_error(status, &body));
     }
 
-    crate::core::utils::parse_json_response(response).await
+    response.json()
+}
+
+async fn fetch_client_config_with_base(
+    client: &reqwest::Client,
+    base_url: &str,
+) -> Result<ClientConfigResponse, String> {
+    let manager = crate::core::backend::BackendEndpointManager::new(vec![base_url.to_string()]);
+    fetch_client_config_with_manager(client, &manager).await
 }
 
 /// Fetch public client configuration (such as CurseForge API key) from the Go web backend.
 #[tauri::command]
 pub async fn fetch_client_config() -> Result<ClientConfigResponse, String> {
-    fetch_client_config_with_base(crate::core::utils::get_http_client(), &get_web_backend_url())
+    fetch_client_config_with_manager(
+        crate::core::utils::get_http_client(),
+        crate::core::backend::global(),
+    )
+    .await
+}
+
+async fn fetch_launcher_announcement_with_manager(
+    client: &reqwest::Client,
+    manager: &crate::core::backend::BackendEndpointManager,
+) -> Result<LauncherAnnouncementResponse, String> {
+    let response = manager
+        .send_request(
+            client,
+            reqwest::Method::GET,
+            "/api/launcher/announcement",
+            &crate::core::backend::BackendRequestOptions {
+                signed: true,
+                extra_headers: &[("Accept", "application/json")],
+                ..Default::default()
+            },
+        )
         .await
+        .map_err(|e| format!("Failed to fetch launcher announcement: {}", e))?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text_lossy();
+        return Err(extract_api_error(status, &body));
+    }
+
+    response.json()
 }
 
 async fn fetch_launcher_announcement_with_base(
     client: &reqwest::Client,
     base_url: &str,
 ) -> Result<LauncherAnnouncementResponse, String> {
-    let url = format!(
-        "{}/api/launcher/announcement",
-        base_url.trim_end_matches('/')
-    );
-    let response = crate::core::security::secure_request(client, reqwest::Method::GET, &url, "")
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch launcher announcement: {}", e))?;
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(extract_api_error(status, &body));
-    }
-
-    crate::core::utils::parse_json_response(response).await
+    let manager = crate::core::backend::BackendEndpointManager::new(vec![base_url.to_string()]);
+    fetch_launcher_announcement_with_manager(client, &manager).await
 }
 
 /// Fetch active launcher announcements from the Go web backend.
 #[tauri::command]
 pub async fn fetch_launcher_announcement() -> Result<LauncherAnnouncementResponse, String> {
-    fetch_launcher_announcement_with_base(
+    fetch_launcher_announcement_with_manager(
         crate::core::utils::get_http_client(),
-        &get_web_backend_url(),
+        crate::core::backend::global(),
     )
     .await
+}
+
+/// Load persisted read announcement texts from `.dawnland/read_announcements.json`.
+#[tauri::command]
+pub async fn get_read_announcements() -> Result<Vec<String>, String> {
+    let path = get_read_announcements_path();
+    load_read_announcements_from_path(&path).await
+}
+
+/// Persist newly read announcement texts into `.dawnland/read_announcements.json`.
+#[tauri::command]
+pub async fn mark_announcements_read(announcements: Vec<String>) -> Result<Vec<String>, String> {
+    let path = get_read_announcements_path();
+    save_read_announcements_to_path(&path, announcements).await
 }
 
 /// Parse a launcher version string into strict SemVer 2.0.0 after trimming whitespace
@@ -547,9 +693,9 @@ pub fn is_launcher_update_allowed(
     candidate.cmp_precedence(&current) == std::cmp::Ordering::Greater
 }
 
-async fn check_launcher_update_with_base(
+async fn check_launcher_update_with_manager(
     client: &reqwest::Client,
-    base_url: &str,
+    manager: &crate::core::backend::BackendEndpointManager,
     target_os: &str,
     current_version: &str,
     channel: Option<&str>,
@@ -559,18 +705,21 @@ async fn check_launcher_update_with_base(
     } else {
         ""
     };
-    let url = format!(
-        "{}/api/launcher/update/{}/{}{}",
-        base_url.trim_end_matches('/'),
-        target_os,
-        current_version,
-        query
+    let path = format!(
+        "/api/launcher/update/{}/{}{}",
+        target_os, current_version, query
     );
 
-    let response = client
-        .get(&url)
-        .header("Accept", "application/json")
-        .send()
+    let response = manager
+        .send_request(
+            client,
+            reqwest::Method::GET,
+            &path,
+            &crate::core::backend::BackendRequestOptions {
+                extra_headers: &[("Accept", "application/json")],
+                ..Default::default()
+            },
+        )
         .await
         .map_err(|e| format!("Failed to check launcher update: {}", e))?;
 
@@ -580,11 +729,11 @@ async fn check_launcher_update_with_base(
     }
 
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = response.text_lossy();
         return Err(extract_api_error(status, &body));
     }
 
-    let raw: RawLauncherUpdateResponse = crate::core::utils::parse_json_response(response).await?;
+    let raw: RawLauncherUpdateResponse = response.json()?;
     let Some(version) = raw.version.filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
@@ -613,6 +762,17 @@ async fn check_launcher_update_with_base(
     }))
 }
 
+async fn check_launcher_update_with_base(
+    client: &reqwest::Client,
+    base_url: &str,
+    target_os: &str,
+    current_version: &str,
+    channel: Option<&str>,
+) -> Result<Option<LauncherUpdateInfo>, String> {
+    let manager = crate::core::backend::BackendEndpointManager::new(vec![base_url.to_string()]);
+    check_launcher_update_with_manager(client, &manager, target_os, current_version, channel).await
+}
+
 /// Check for launcher updates via the Go web backend.
 #[tauri::command]
 pub async fn check_launcher_update(
@@ -620,9 +780,9 @@ pub async fn check_launcher_update(
     channel: Option<String>,
 ) -> Result<Option<LauncherUpdateInfo>, String> {
     let current_version = app.package_info().version.to_string();
-    check_launcher_update_with_base(
+    check_launcher_update_with_manager(
         crate::core::utils::get_http_client(),
-        &get_web_backend_url(),
+        crate::core::backend::global(),
         get_update_target_os(),
         &current_version,
         channel.as_deref(),
@@ -977,5 +1137,74 @@ mod tests {
             Some("0.1.6-rc.4")
         );
         mock_upgrade_rc.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_read_announcements_missing_file_returns_empty() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path = dir.path().join(".dawnland").join(READ_ANNOUNCEMENTS_FILENAME);
+
+        let loaded = load_read_announcements_from_path(&path)
+            .await
+            .expect("missing file should succeed with empty vec");
+        assert!(loaded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_read_announcements_save_merges_dedups_and_caps_at_limit() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path = dir.path().join(".dawnland").join(READ_ANNOUNCEMENTS_FILENAME);
+
+        let initial: Vec<String> = (1..=95).map(|i| format!("  Notice {}  ", i)).collect();
+        let saved_first = save_read_announcements_to_path(&path, initial)
+            .await
+            .expect("first save should succeed");
+        assert_eq!(saved_first.len(), 95);
+        assert!(path.exists());
+
+        // Add duplicates, empty strings, and 10 brand new entries (total 105 -> capped to last 100)
+        let mut second = vec![
+            "".to_string(),
+            "   ".to_string(),
+            "Notice 1".to_string(),
+            "Notice 50".to_string(),
+        ];
+        second.extend((96..=105).map(|i| format!("Notice {}", i)));
+
+        let saved_second = save_read_announcements_to_path(&path, second)
+            .await
+            .expect("second save should succeed");
+        assert_eq!(saved_second.len(), MAX_STORED_READ_ANNOUNCEMENTS);
+        assert_eq!(saved_second.first().map(String::as_str), Some("Notice 6"));
+        assert_eq!(saved_second.last().map(String::as_str), Some("Notice 105"));
+
+        let reloaded = load_read_announcements_from_path(&path)
+            .await
+            .expect("reload should succeed");
+        assert_eq!(reloaded, saved_second);
+    }
+
+    #[tokio::test]
+    async fn test_read_announcements_corrupt_json_degrades_gracefully() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let dawnland_dir = dir.path().join(".dawnland");
+        tokio::fs::create_dir_all(&dawnland_dir)
+            .await
+            .expect("create .dawnland dir");
+        let path = dawnland_dir.join(READ_ANNOUNCEMENTS_FILENAME);
+
+        tokio::fs::write(&path, b"{not valid json")
+            .await
+            .expect("write corrupt json");
+
+        let loaded = load_read_announcements_from_path(&path)
+            .await
+            .expect("corrupt json should fall back to empty vec");
+        assert!(loaded.is_empty());
+
+        let saved = save_read_announcements_to_path(&path, vec!["Recovered".to_string()])
+            .await
+            .expect("save after corrupt json should recover");
+        assert_eq!(saved, vec!["Recovered".to_string()]);
     }
 }

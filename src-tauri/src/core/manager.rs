@@ -88,6 +88,97 @@ pub fn validate_preset_download_url(url: &reqwest::Url) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns true only when `url` is an HTTP(S) URL with no userinfo targeting a loopback host.
+#[cfg(any(test, feature = "e2e"))]
+pub(crate) fn is_e2e_loopback_url(url: &reqwest::Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    let host_unbracketed = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    if host_unbracketed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host_unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Rewrites an HTTPS `cdn.modrinth.com` URL to a validated loopback `cdn_base` mirror.
+#[cfg(any(test, feature = "e2e"))]
+pub(crate) fn rewrite_modrinth_cdn_url_with_base(
+    url: &str,
+    cdn_base: &str,
+) -> Option<reqwest::Url> {
+    let orig = reqwest::Url::parse(url).ok()?;
+    if orig.scheme() != "https"
+        || orig.host_str() != Some("cdn.modrinth.com")
+        || orig.port().is_some()
+        || !orig.username().is_empty()
+        || orig.password().is_some()
+    {
+        return None;
+    }
+
+    let cdn_base = cdn_base.trim().trim_end_matches('/');
+    if cdn_base.is_empty() {
+        return None;
+    }
+
+    let base_url = match reqwest::Url::parse(cdn_base) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            tracing::warn!(
+                target: "dawnland_launcher_lib::manager",
+                "Ignoring invalid DAWNLAND_E2E_MODRINTH_CDN_BASE: {}",
+                err
+            );
+            return None;
+        }
+    };
+
+    if !is_e2e_loopback_url(&base_url) || base_url.query().is_some() || base_url.fragment().is_some()
+    {
+        tracing::warn!(
+            target: "dawnland_launcher_lib::manager",
+            "Ignoring non-loopback or unsafe DAWNLAND_E2E_MODRINTH_CDN_BASE"
+        );
+        return None;
+    }
+
+    let mut rewritten_str = format!("{}{}", cdn_base, orig.path());
+    if let Some(query) = orig.query() {
+        rewritten_str.push('?');
+        rewritten_str.push_str(query);
+    }
+
+    let rewritten = reqwest::Url::parse(&rewritten_str).ok()?;
+    if !is_e2e_loopback_url(&rewritten) || rewritten.origin() != base_url.origin() {
+        tracing::warn!(
+            target: "dawnland_launcher_lib::manager",
+            "Ignoring E2E Modrinth CDN rewrite that escaped loopback origin"
+        );
+        return None;
+    }
+
+    Some(rewritten)
+}
+
+/// Rewrites an HTTPS `cdn.modrinth.com` URL when `DAWNLAND_E2E_MODRINTH_CDN_BASE` points to loopback.
+#[cfg(feature = "e2e")]
+pub(crate) fn rewrite_e2e_modrinth_cdn_url(url: &str) -> Option<reqwest::Url> {
+    let cdn_base = std::env::var("DAWNLAND_E2E_MODRINTH_CDN_BASE").ok()?;
+    rewrite_modrinth_cdn_url_with_base(url, &cdn_base)
+}
+
 /// HTTP client configured for preset downloads that validates host/scheme on each redirect.
 pub static PRESET_DOWNLOAD_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     let policy = reqwest::redirect::Policy::custom(|attempt| {
@@ -211,7 +302,7 @@ impl<'a> InstanceTaskContext<'a> {
     pub fn is_starting(&self, id: &str) -> bool {
         self.starting_instances
             .and_then(|s| s.read().ok())
-            .map(|set| set.contains(id))
+            .map(|set| set.iter().any(|existing| existing.eq_ignore_ascii_case(id)))
             .unwrap_or(false)
     }
 
@@ -244,6 +335,411 @@ impl<'a> InstanceTaskContext<'a> {
     }
 }
 
+struct InstanceMetaFields {
+    mc_version: String,
+    loader_type: String,
+    loader_version: Option<String>,
+    modpack_version: Option<String>,
+    modpack_type: Option<String>,
+    modpack_project_id: Option<String>,
+}
+
+async fn load_instance_config_for_scan(
+    path: &std::path::Path,
+    config_path: &std::path::Path,
+) -> Option<crate::core::launcher::InstanceConfig> {
+    if !config_path.exists() {
+        return None;
+    }
+    let content = tokio::fs::read_to_string(config_path).await.ok()?;
+    let has_legacy_fields =
+        crate::core::launcher::InstanceConfig::has_legacy_status_in_json(&content);
+    let mut config =
+        serde_json::from_str::<crate::core::launcher::InstanceConfig>(&content).ok()?;
+    if has_legacy_fields {
+        if let Ok(cleaned) = crate::core::launcher::update_instance_config(path, |_| {}).await {
+            config = cleaned;
+        }
+    }
+    Some(config)
+}
+
+fn apply_config_overrides_to_meta(
+    config: &crate::core::launcher::InstanceConfig,
+    meta: &mut InstanceMetaFields,
+) {
+    if let Some(ref mc) = config.mc_version {
+        if !mc.is_empty() {
+            meta.mc_version = mc.clone();
+        }
+    }
+    if let Some(ref ld) = config.loader_type {
+        meta.loader_type = format!("{:?}", ld);
+    }
+    if let Some(ref lv) = config.loader_version {
+        if !lv.is_empty() {
+            meta.loader_version = Some(lv.clone());
+        }
+    }
+    if config.modpack_version.is_some() {
+        meta.modpack_version = config.modpack_version.clone();
+    }
+    if config.modpack_type.is_some() {
+        meta.modpack_type = config.modpack_type.clone();
+    }
+    if config.modpack_project_id.is_some() {
+        meta.modpack_project_id = config.modpack_project_id.clone();
+    }
+}
+
+async fn resolve_mc_version_chain(
+    versions_dir: &std::path::Path,
+    initial_mc_version: &str,
+) -> String {
+    if is_known_mc_version(initial_mc_version) {
+        return initial_mc_version.to_string();
+    }
+    let mut current_version = initial_mc_version.to_string();
+    let mut depth = 0;
+    let mut reached_root = false;
+    while !is_known_mc_version(&current_version) && depth < 5 {
+        let inherited_path = versions_dir
+            .join(&current_version)
+            .join(format!("{}.json", current_version));
+        let Ok(inherited_content) = tokio::fs::read_to_string(&inherited_path).await else {
+            break;
+        };
+        let (real_mc, ..) = parse_version_json(&inherited_content, &current_version);
+        if real_mc == current_version || real_mc.is_empty() {
+            reached_root = true;
+            break;
+        }
+        current_version = real_mc;
+        depth += 1;
+    }
+
+    if is_known_mc_version(&current_version) || reached_root {
+        current_version
+    } else if let Some(extracted) = extract_mc_version_from_id(&current_version) {
+        extracted
+    } else if let Some(extracted) = extract_mc_version_from_id(initial_mc_version) {
+        extracted
+    } else {
+        initial_mc_version.to_string()
+    }
+}
+
+fn derive_status_from_core_tasks(
+    tasks: &[crate::core::task::TaskState],
+    id: &str,
+    mut status: crate::models::instance::InstanceStatus,
+) -> crate::models::instance::InstanceStatus {
+    let mut core_tasks: Vec<&crate::core::task::TaskState> = tasks
+        .iter()
+        .filter(|t| {
+            t.task_type.instance_id().as_deref() == Some(id)
+                && (t.task_type.is_core_installation() || t.task_type.is_update())
+        })
+        .collect();
+    core_tasks.sort_by_key(|t| std::cmp::Reverse((t.updated_at, t.created_at)));
+
+    let Some(task) = core_tasks.into_iter().find(|t| t.status.is_active()) else {
+        return status;
+    };
+    if task.task_type.is_update() {
+        if task.status == crate::core::task::TaskStatus::Cancelling {
+            status = crate::models::instance::InstanceStatus::CancellingUpdate;
+        } else if status == crate::models::instance::InstanceStatus::Ready {
+            status = crate::models::instance::InstanceStatus::Updating;
+        }
+    } else if task.status == crate::core::task::TaskStatus::Cancelling {
+        status = crate::models::instance::InstanceStatus::CancellingInstall;
+    } else if matches!(
+        status,
+        crate::models::instance::InstanceStatus::Ready
+            | crate::models::instance::InstanceStatus::InstallFailed
+    ) {
+        status = crate::models::instance::InstanceStatus::Installing;
+    }
+    status
+}
+
+async fn reconcile_running_status(
+    id: &str,
+    path: &std::path::Path,
+    config_path: &std::path::Path,
+    task_ctx: &InstanceTaskContext<'_>,
+    status: crate::models::instance::InstanceStatus,
+) -> crate::models::instance::InstanceStatus {
+    if status == crate::models::instance::InstanceStatus::Ready && task_ctx.is_running(id) {
+        return crate::models::instance::InstanceStatus::Running;
+    }
+    if status == crate::models::instance::InstanceStatus::Running
+        && task_ctx.running_instances.is_some()
+        && !task_ctx.is_running(id)
+    {
+        tracing::warn!(
+            "Instance {} is marked as Running on disk without an active process; resetting status to Ready.",
+            id
+        );
+        if config_path.exists()
+            && crate::core::launcher::update_instance_config(path, |config| {
+                config.set_status(crate::models::instance::InstanceStatus::Ready);
+            })
+            .await
+            .is_ok()
+        {
+            return crate::models::instance::InstanceStatus::Ready;
+        }
+    }
+    status
+}
+
+async fn is_instance_recently_modified(
+    path: &std::path::Path,
+    config_path: &std::path::Path,
+) -> bool {
+    let target = if tokio::fs::metadata(config_path).await.is_ok() {
+        config_path
+    } else {
+        path
+    };
+    tokio::fs::metadata(target)
+        .await
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|m| m.elapsed().ok())
+        .is_some_and(|d| d.as_secs() < 60)
+}
+
+async fn handle_stale_busy_instance(
+    id: &str,
+    path: &std::path::Path,
+    config_path: &std::path::Path,
+    task_ctx: &InstanceTaskContext<'_>,
+    status: crate::models::instance::InstanceStatus,
+) -> (crate::models::instance::InstanceStatus, bool) {
+    if is_instance_recently_modified(path, config_path).await {
+        tracing::info!("Instance {} was created or modified recently; skipping zombie cleanup as installation startup or cancellation may be in progress", id);
+        return (status, false);
+    }
+
+    if matches!(
+        status,
+        crate::models::instance::InstanceStatus::Installing
+            | crate::models::instance::InstanceStatus::CancellingInstall
+    ) {
+        let has_retryable_failed_task = status == crate::models::instance::InstanceStatus::Installing
+            && task_ctx.tasks.iter().any(|t| {
+                t.task_type.instance_id().as_deref() == Some(id)
+                    && t.status == crate::core::task::TaskStatus::Failed
+                    && t.task_type.is_core_installation()
+                    && !t.task_type.is_update()
+            });
+        if has_retryable_failed_task {
+            tracing::info!(
+                "Marking stale installing instance {} as InstallFailed for retry",
+                id
+            );
+            crate::core::launcher::mark_instance_install_failed(path).await;
+        } else {
+            tracing::info!("Cleaning up zombie installing instance: {}", id);
+            if let Err(err) = tokio::fs::remove_dir_all(path).await {
+                tracing::warn!(
+                    "Failed to remove zombie installing instance {}: {}",
+                    id,
+                    err
+                );
+                crate::core::launcher::mark_instance_install_failed(path).await;
+            }
+        }
+        return (status, true);
+    }
+
+    tracing::warn!("Instance {} is marked as {:?} without active task. Skipping zombie auto-cleanup and resetting status.", id, status);
+    if config_path.exists()
+        && crate::core::launcher::update_instance_config(path, |config| {
+            config.set_status(crate::models::instance::InstanceStatus::Ready);
+        })
+        .await
+        .is_ok()
+    {
+        return (crate::models::instance::InstanceStatus::Ready, false);
+    }
+    (status, false)
+}
+
+fn build_modpack_icon_backfill_candidate(
+    id: &str,
+    path: &std::path::Path,
+    meta: &InstanceMetaFields,
+    needs_backfill: bool,
+) -> Option<crate::core::instance_icon::IconBackfillCandidate> {
+    if !needs_backfill {
+        return None;
+    }
+    let (Some(mp_type), Some(pid)) = (&meta.modpack_type, &meta.modpack_project_id) else {
+        return None;
+    };
+    if pid.trim().is_empty() {
+        return None;
+    }
+    Some(crate::core::instance_icon::IconBackfillCandidate {
+        instance_id: id.to_string(),
+        instance_dir: path.to_path_buf(),
+        modpack_type: mp_type.clone(),
+        project_id: pid.clone(),
+    })
+}
+
+async fn resolve_instance_meta_for_scan(
+    versions_dir: &std::path::Path,
+    path: &std::path::Path,
+    id: &str,
+    json_path: &std::path::Path,
+    config_opt: Option<&crate::core::launcher::InstanceConfig>,
+    needs_backfill: bool,
+) -> (
+    InstanceMetaFields,
+    Option<crate::core::instance_icon::IconBackfillCandidate>,
+) {
+    let content = match tokio::fs::read_to_string(json_path).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("Failed to read version JSON for {}: {}", id, e);
+            let mut meta = InstanceMetaFields {
+                mc_version: extract_mc_version_from_id(id).unwrap_or_default(),
+                loader_type: "Vanilla".to_string(),
+                loader_version: None,
+                modpack_version: None,
+                modpack_type: None,
+                modpack_project_id: None,
+            };
+            if let Some(config) = config_opt {
+                apply_config_overrides_to_meta(config, &mut meta);
+            }
+            return (meta, None);
+        }
+    };
+
+    let parsed_json_opt: Option<serde_json::Value> = serde_json::from_str(&content).ok();
+    let (mc_version, loader_type, modpack_version, modpack_type, modpack_project_id) =
+        parse_version_json(&content, id);
+    let mut meta = InstanceMetaFields {
+        mc_version,
+        loader_type,
+        loader_version: None,
+        modpack_version,
+        modpack_type,
+        modpack_project_id,
+    };
+    if let Some(config) = config_opt {
+        apply_config_overrides_to_meta(config, &mut meta);
+    }
+    if meta.loader_version.is_none() && meta.loader_type != "Vanilla" {
+        if let Some(ref json) = parsed_json_opt {
+            meta.loader_version =
+                crate::core::mod_loader::extract_loader_version_from_json(json, id);
+        }
+    }
+    meta.mc_version = resolve_mc_version_chain(versions_dir, &meta.mc_version).await;
+    let backfill = build_modpack_icon_backfill_candidate(id, path, &meta, needs_backfill);
+    (meta, backfill)
+}
+
+async fn scan_single_instance_dir(
+    versions_dir: &std::path::Path,
+    path: &std::path::Path,
+    id: String,
+    task_ctx: &InstanceTaskContext<'_>,
+) -> Option<(
+    InstanceItem,
+    Option<crate::core::instance_icon::IconBackfillCandidate>,
+)> {
+    let json_path = path.join(format!("{}.json", id));
+    let config_path = path.join("dlml.json");
+    if !json_path.exists() && !config_path.exists() {
+        return None;
+    }
+
+    let config_opt = load_instance_config_for_scan(path, &config_path).await;
+    let is_hidden = config_opt.as_ref().is_some_and(|c| c.hidden);
+    let mut status = config_opt
+        .as_ref()
+        .map(|c| c.effective_status())
+        .unwrap_or(crate::models::instance::InstanceStatus::Ready);
+    let server_id = config_opt.as_ref().and_then(|c| c.server_id.clone());
+    let pack_version_id = config_opt.as_ref().and_then(|c| c.pack_version_id.clone());
+    let pack_file_name = config_opt.as_ref().and_then(|c| c.pack_file_name.clone());
+    let icon_name = config_opt.as_ref().and_then(|c| c.icon.clone());
+
+    let icon_path =
+        crate::core::instance_icon::resolve_icon_path(path, icon_name.as_deref()).await;
+
+    let has_valid_task = task_ctx.is_starting(&id)
+        || task_ctx.is_busy(&id).await
+        || task_ctx
+            .tasks
+            .iter()
+            .any(|t| t.task_type.instance_id().as_deref() == Some(&id) && t.status.is_active());
+
+    status = derive_status_from_core_tasks(task_ctx.tasks, &id, status);
+    status = reconcile_running_status(&id, path, &config_path, task_ctx, status).await;
+
+    if status.is_busy() && !has_valid_task {
+        let (next_status, should_skip) =
+            handle_stale_busy_instance(&id, path, &config_path, task_ctx, status).await;
+        if should_skip {
+            return None;
+        }
+        status = next_status;
+    }
+
+    if is_hidden {
+        return None;
+    }
+    if status.is_install_failed() {
+        tracing::debug!("Skipping failed installation directory {}", id);
+        return None;
+    }
+    if !status.is_busy() && !json_path.exists() {
+        tracing::warn!(
+            "Skipping invalid/empty instance directory {}: missing {}.json",
+            id,
+            id
+        );
+        return None;
+    }
+
+    let needs_backfill = icon_path.is_none() && !status.is_busy();
+    let (meta, backfill) = resolve_instance_meta_for_scan(
+        versions_dir,
+        path,
+        &id,
+        &json_path,
+        config_opt.as_ref(),
+        needs_backfill,
+    )
+    .await;
+
+    let item = InstanceItem {
+        id: id.clone(),
+        name: id,
+        mc_version: meta.mc_version,
+        loader_type: meta.loader_type,
+        loader_version: meta.loader_version,
+        modpack_version: meta.modpack_version,
+        modpack_type: meta.modpack_type,
+        modpack_project_id: meta.modpack_project_id,
+        server_id,
+        pack_version_id,
+        pack_file_name,
+        status,
+        icon_path: icon_path.map(|p| p.to_string_lossy().to_string()),
+    };
+    Some((item, backfill))
+}
+
 pub async fn scan_installed_instances_internal(
     versions_dir: &std::path::Path,
     task_ctx: &InstanceTaskContext<'_>,
@@ -261,330 +757,21 @@ pub async fn scan_installed_instances_internal(
         .map_err(|e| format!("Failed to read directory entry: {}", e))?
     {
         let path = entry.path();
-        if path.is_dir() {
-            let id = entry.file_name().to_string_lossy().to_string();
-            let json_path = path.join(format!("{}.json", id));
-            let config_path = path.join("dlml.json");
-
-            if json_path.exists() || config_path.exists() {
-                // Check if instance is hidden via dlml.json
-                let mut is_hidden = false;
-                let mut status = crate::models::instance::InstanceStatus::Ready;
-                let mut server_id = None;
-                let mut pack_version_id = None;
-                let mut pack_file_name = None;
-                let mut icon_name = None;
-                let mut config_opt: Option<crate::core::launcher::InstanceConfig> = None;
-
-                if config_path.exists() {
-                    if let Ok(content) = tokio::fs::read_to_string(&config_path).await {
-                        let has_legacy_fields = crate::core::launcher::InstanceConfig::has_legacy_status_in_json(&content);
-                        if let Ok(mut config) =
-                            serde_json::from_str::<crate::core::launcher::InstanceConfig>(&content)
-                        {
-                            if has_legacy_fields {
-                                if let Ok(cleaned) = crate::core::launcher::update_instance_config(&path, |_| {}).await {
-                                    config = cleaned;
-                                }
-                            }
-                            is_hidden = config.hidden;
-                            status = config.effective_status();
-                            server_id = config.server_id.clone();
-                            pack_version_id = config.pack_version_id.clone();
-                            pack_file_name = config.pack_file_name.clone();
-                            icon_name = config.icon.clone();
-                            config_opt = Some(config);
-                        }
-                    }
-                }
-
-                let icon_path =
-                    crate::core::instance_icon::resolve_icon_path(&path, icon_name.as_deref()).await;
-
-                let is_busy = task_ctx.is_busy(&id).await;
-                let is_starting = task_ctx.is_starting(&id);
-                let mut has_valid_task = is_starting || is_busy;
-
-                for task in task_ctx.tasks {
-                    if task.task_type.instance_id().as_deref() == Some(&id) && task.status.is_active() {
-                        has_valid_task = true;
-                    }
-                }
-
-                // Filter core installation and update tasks targeting this instance
-                let mut core_tasks: Vec<&crate::core::task::TaskState> = task_ctx
-                    .tasks
-                    .iter()
-                    .filter(|t| {
-                        t.task_type.instance_id().as_deref() == Some(&id)
-                            && (t.task_type.is_core_installation() || t.task_type.is_update())
-                    })
-                    .collect();
-
-                // Sort by latest (updated_at, then created_at) descending
-                core_tasks.sort_by_key(|t| std::cmp::Reverse((t.updated_at, t.created_at)));
-
-                // Derive status from the most relevant (latest active) core task
-                let mut matched_core_task = None;
-                for t in &core_tasks {
-                    if t.status.is_active() {
-                        matched_core_task = Some(*t);
-                        break;
-                    }
-                }
-
-                if let Some(task) = matched_core_task {
-                    let is_active_task = task.status.is_active();
-                    if task.task_type.is_update() {
-                        if task.status == crate::core::task::TaskStatus::Cancelling {
-                            status = crate::models::instance::InstanceStatus::CancellingUpdate;
-                        } else if status == crate::models::instance::InstanceStatus::Ready
-                            && is_active_task
-                        {
-                            status = crate::models::instance::InstanceStatus::Updating;
-                        }
-                    } else if task.status == crate::core::task::TaskStatus::Cancelling {
-                        status = crate::models::instance::InstanceStatus::CancellingInstall;
-                    } else if status == crate::models::instance::InstanceStatus::Ready
-                        && is_active_task
-                    {
-                        status = crate::models::instance::InstanceStatus::Installing;
-                    }
-                }
-
-                if status == crate::models::instance::InstanceStatus::Ready && task_ctx.is_running(&id) {
-                    status = crate::models::instance::InstanceStatus::Running;
-                } else if status == crate::models::instance::InstanceStatus::Running
-                    && task_ctx.running_instances.is_some()
-                    && !task_ctx.is_running(&id)
-                {
-                    tracing::warn!(
-                        "Instance {} is marked as Running on disk without an active process; resetting status to Ready.",
-                        id
-                    );
-                    if config_path.exists()
-                        && crate::core::launcher::update_instance_config(&path, |config| {
-                            config.set_status(crate::models::instance::InstanceStatus::Ready);
-                        })
-                        .await
-                        .is_ok()
-                    {
-                        status = crate::models::instance::InstanceStatus::Ready;
-                    }
-                }
-
-                // If it is installing, updating, or cancelling, check if its corresponding task exists and is not cancelled
-                if status.is_busy() && !has_valid_task {
-                    // Check if installation startup or modification is recent (under 60s)
-                    let is_recently_modified = if let Ok(meta) = tokio::fs::metadata(&config_path).await {
-                        meta.modified().ok().and_then(|m| m.elapsed().ok()).map(|d| d.as_secs() < 60).unwrap_or(false)
-                    } else if let Ok(meta) = tokio::fs::metadata(&path).await {
-                        meta.modified().ok().and_then(|m| m.elapsed().ok()).map(|d| d.as_secs() < 60).unwrap_or(false)
-                    } else {
-                        false
-                    };
-
-                    if is_recently_modified {
-                        tracing::info!("Instance {} was created or modified recently; skipping zombie cleanup as installation startup or cancellation may be in progress", id);
-                    } else {
-                        // For first time installation, clean up stale zombie instances (> 60s without active task)
-                        if status == crate::models::instance::InstanceStatus::Installing {
-                            tracing::info!("Cleaning up zombie installing instance: {}", id);
-                            let _ = tokio::fs::remove_dir_all(&path).await;
-                            continue;
-                        } else {
-                            tracing::warn!("Instance {} is marked as {:?} without active task. Skipping zombie auto-cleanup and resetting status.", id, status);
-                            if config_path.exists()
-                                && crate::core::launcher::update_instance_config(&path, |config| {
-                                    config.set_status(crate::models::instance::InstanceStatus::Ready);
-                                })
-                                .await
-                                .is_ok()
-                            {
-                                status = crate::models::instance::InstanceStatus::Ready;
-                            }
-                        }
-                    }
-                }
-
-                if is_hidden {
-                    continue;
-                }
-
-                // An instance MUST have its basic {id}.json file unless it is currently actively installing, updating, or cancelling
-                if !status.is_busy() && !json_path.exists() {
-                    tracing::warn!(
-                        "Skipping invalid/empty instance directory {}: missing {}.json",
-                        id,
-                        id
-                    );
-                    continue;
-                }
-
-                // Read version JSON to extract metadata
-                match tokio::fs::read_to_string(&json_path).await {
-                    Ok(content) => {
-                        let parsed_json_opt: Option<serde_json::Value> = serde_json::from_str(&content).ok();
-                        // Parse basic info from JSON
-                        let (
-                            mut mc_version,
-                            mut loader_type,
-                            mut modpack_version,
-                            mut modpack_type,
-                            mut modpack_project_id,
-                        ) = parse_version_json(&content, &id);
-
-                        let mut loader_version = None;
-
-                        if let Some(ref config) = config_opt {
-                            if let Some(ref mc) = config.mc_version {
-                                if !mc.is_empty() { mc_version = mc.clone(); }
-                            }
-                            if let Some(ref ld) = config.loader_type {
-                                loader_type = format!("{:?}", ld);
-                            }
-                            if let Some(ref lv) = config.loader_version {
-                                if !lv.is_empty() { loader_version = Some(lv.clone()); }
-                            }
-                            if config.modpack_version.is_some() {
-                                modpack_version = config.modpack_version.clone();
-                            }
-                            if config.modpack_type.is_some() {
-                                modpack_type = config.modpack_type.clone();
-                            }
-                            if config.modpack_project_id.is_some() {
-                                modpack_project_id = config.modpack_project_id.clone();
-                            }
-                        }
-
-                        if loader_version.is_none() && loader_type != "Vanilla" {
-                            if let Some(ref json) = parsed_json_opt {
-                                loader_version = crate::core::mod_loader::extract_loader_version_from_json(json, &id);
-                            }
-                        }
-
-                        // Resolve actual MC version if it's pointing to a loader instance
-                        if !mc_version.starts_with("1.") {
-                            let mut current_version = mc_version.clone();
-                            let mut depth = 0;
-                            let mut reached_root = false;
-                            while !current_version.starts_with("1.") && depth < 5 {
-                                let inherited_path = versions_dir
-                                    .join(&current_version)
-                                    .join(format!("{}.json", current_version));
-                                if let Ok(inherited_content) =
-                                    tokio::fs::read_to_string(&inherited_path).await
-                                {
-                                    let (real_mc, ..) =
-                                        parse_version_json(&inherited_content, &current_version);
-                                    if real_mc == current_version || real_mc.is_empty() {
-                                        reached_root = true;
-                                        break;
-                                    }
-                                    current_version = real_mc;
-                                } else {
-                                    break;
-                                }
-                                depth += 1;
-                            }
-
-                            if current_version.starts_with("1.") || reached_root {
-                                mc_version = current_version;
-                            } else if let Some(extracted) =
-                                extract_mc_version_from_id(&current_version)
-                            {
-                                mc_version = extracted;
-                            } else if let Some(extracted) = extract_mc_version_from_id(&mc_version)
-                            {
-                                mc_version = extracted;
-                            }
-                        }
-
-                        // Queue a background icon back-fill for modpack instances missing one
-                        if icon_path.is_none() && !status.is_busy() {
-                            if let (Some(mp_type), Some(pid)) = (&modpack_type, &modpack_project_id) {
-                                if !pid.trim().is_empty() {
-                                    icon_backfill.push(crate::core::instance_icon::IconBackfillCandidate {
-                                        instance_id: id.clone(),
-                                        instance_dir: path.clone(),
-                                        modpack_type: mp_type.clone(),
-                                        project_id: pid.clone(),
-                                    });
-                                }
-                            }
-                        }
-
-                        instances.push(InstanceItem {
-                            id: id.clone(),
-                            name: id.clone(),
-                            mc_version,
-                            loader_type,
-                            loader_version,
-                            modpack_version,
-                            modpack_type,
-                            modpack_project_id,
-                            server_id,
-                            pack_version_id,
-                            pack_file_name,
-                            status,
-                            icon_path: icon_path.map(|p| p.to_string_lossy().to_string()),
-                        });
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to read version JSON for {}: {}", id, e);
-                        let mut mc_version = extract_mc_version_from_id(&id).unwrap_or_default();
-                        let mut loader_type = "Vanilla".to_string();
-                        let mut loader_version = None;
-                        let mut modpack_version = None;
-                        let mut modpack_type = None;
-                        let mut modpack_project_id = None;
-
-                        if let Some(ref config) = config_opt {
-                            if let Some(ref mc) = config.mc_version {
-                                if !mc.is_empty() { mc_version = mc.clone(); }
-                            }
-                            if let Some(ref ld) = config.loader_type {
-                                loader_type = format!("{:?}", ld);
-                            }
-                            if let Some(ref lv) = config.loader_version {
-                                if !lv.is_empty() { loader_version = Some(lv.clone()); }
-                            }
-                            if config.modpack_version.is_some() {
-                                modpack_version = config.modpack_version.clone();
-                            }
-                            if config.modpack_type.is_some() {
-                                modpack_type = config.modpack_type.clone();
-                            }
-                            if config.modpack_project_id.is_some() {
-                                modpack_project_id = config.modpack_project_id.clone();
-                            }
-                        }
-
-                        // Add with default/parsed values
-                        instances.push(InstanceItem {
-                            id: id.clone(),
-                            name: id.clone(),
-                            mc_version,
-                            loader_type,
-                            loader_version,
-                            modpack_version,
-                            modpack_type,
-                            modpack_project_id,
-                            server_id,
-                            pack_version_id,
-                            pack_file_name,
-                            status,
-                            icon_path: icon_path.map(|p| p.to_string_lossy().to_string()),
-                        });
-                    }
-                }
+        if !path.is_dir() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().to_string();
+        if let Some((item, backfill)) =
+            scan_single_instance_dir(versions_dir, &path, id, task_ctx).await
+        {
+            instances.push(item);
+            if let Some(candidate) = backfill {
+                icon_backfill.push(candidate);
             }
         }
     }
 
-    // Sort by name
     instances.sort_by(|a, b| a.name.cmp(&b.name));
-
     Ok((instances, icon_backfill))
 }
 
@@ -854,25 +1041,141 @@ pub fn parse_version_json(
     }
 }
 
-/// Extract Minecraft version from instance ID string.
-fn extract_mc_version_from_id(id: &str) -> Option<String> {
-    // Common patterns: "1.20.1", "1.20.1-Fabric", "Fabric-1.20.1-0.15.11"
-    // Match version pattern like "1.20.1" or "1.20"
-    let parts: Vec<&str> = id.split(['-', '_']).collect();
+/// Covers 2026-2030 year-based Minecraft versions while staying below legacy
+/// Forge 1.15/1.16 majors (31.x-36.x) and modern Forge majors (37.x+).
+const YEAR_BASED_MC_VERSION_RANGE: std::ops::RangeInclusive<u32> = 26..=30;
 
-    for part in parts {
-        // Check if it looks like a version (starts with digit, contains dots)
-        // Ensure it starts with "1." to filter out Forge/NeoForge version numbers like 26.1.2 or 47.1.0
-        if part.starts_with("1.") && part.contains('.') {
-            // Basic validation: should have at least major.minor
-            let dots = part.matches('.').count();
-            if (1..=3).contains(&dots) {
-                return Some(part.to_string());
-            }
+fn has_loader_keyword(ver: &str) -> bool {
+    let lower = ver.to_lowercase();
+    ["fabric", "forge", "neoforge", "quilt", "optifine", "loader"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
+fn is_year_based_mc_numeric(numeric: &str) -> bool {
+    let segments: Vec<&str> = numeric.split('.').collect();
+    if !(2..=3).contains(&segments.len())
+        || segments
+            .iter()
+            .any(|seg| seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let Ok(major) = segments[0].parse::<u32>() else {
+        return false;
+    };
+    if !YEAR_BASED_MC_VERSION_RANGE.contains(&major) {
+        return false;
+    }
+    let Ok(minor) = segments[1].parse::<u32>() else {
+        return false;
+    };
+    if !(1..=12).contains(&minor) {
+        return false;
+    }
+    if let Some(patch_str) = segments.get(2) {
+        let Ok(patch) = patch_str.parse::<u32>() else {
+            return false;
+        };
+        if patch > 15 {
+            return false;
         }
     }
+    true
+}
 
-    None
+/// Returns true if `ver` is a classic `1.x` Minecraft version string
+/// (e.g. `1.15.2`, `1.16.4`, `1.20.1`, `1.21.4-pre1`), rejecting loader IDs.
+pub(crate) fn is_classic_mc_version(ver: &str) -> bool {
+    let trimmed = ver.trim();
+    if trimmed.is_empty() || has_loader_keyword(trimmed) {
+        return false;
+    }
+    let numeric_prefix = trimmed.split('-').next().unwrap_or(trimmed);
+    let segments: Vec<&str> = numeric_prefix.split('.').collect();
+    if !(2..=3).contains(&segments.len())
+        || segments
+            .iter()
+            .any(|seg| seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    segments[0] == "1"
+}
+
+fn is_classic_snapshot(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() >= 5
+        && token.is_ascii()
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[2] == b'w'
+        && bytes[3].is_ascii_digit()
+        && bytes[4].is_ascii_digit()
+        && (bytes.len() == 5 || bytes[5].is_ascii_alphabetic())
+}
+
+/// Returns true if `ver` looks like a concrete Minecraft version string
+/// (classic `1.x`, year-based `26.x+`, or classic snapshot `YYwWWa`),
+/// rejecting loader/wrapper instance IDs.
+pub(crate) fn is_known_mc_version(ver: &str) -> bool {
+    let trimmed = ver.trim();
+    if trimmed.is_empty() || has_loader_keyword(trimmed) {
+        return false;
+    }
+    if is_classic_snapshot(trimmed) || is_classic_mc_version(trimmed) {
+        return true;
+    }
+
+    let numeric_prefix = trimmed.split('-').next().unwrap_or(trimmed);
+    is_year_based_mc_numeric(numeric_prefix)
+}
+
+fn is_classic_mc_numeric_token(part: &str) -> bool {
+    part.starts_with("1.")
+        && part.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && !part.ends_with('.')
+        && (1..=3).contains(&part.matches('.').count())
+}
+
+fn is_valid_year_based_token_at(parts: &[&str], idx: usize) -> bool {
+    let Some(part) = parts.get(idx) else {
+        return false;
+    };
+    if !is_year_based_mc_numeric(part) {
+        return false;
+    }
+    let Some(prev) = idx.checked_sub(1).and_then(|i| parts.get(i)) else {
+        return true;
+    };
+    let prev_lower = prev.to_lowercase();
+    if prev_lower == "loader" {
+        return false;
+    }
+    if prev_lower == "forge" || prev_lower == "neoforge" {
+        return parts
+            .get(idx + 1)
+            .and_then(|s| s.bytes().next())
+            .is_some_and(|b| b.is_ascii_digit());
+    }
+    true
+}
+
+/// Extract Minecraft version from instance ID string.
+fn extract_mc_version_from_id(id: &str) -> Option<String> {
+    // Common patterns: "1.20.1", "1.20.1-Fabric", "Fabric-1.20.1-0.15.11",
+    // "26.1-neoforge-26.1.0.5", "fabric-loader-0.16.9-26.1.2", "forge-26.1-55.0.1".
+    let parts: Vec<&str> = id.split(['-', '_']).collect();
+
+    if let Some(classic) = parts.iter().find(|p| is_classic_mc_numeric_token(p)) {
+        return Some((*classic).to_string());
+    }
+    if let Some(snap) = parts.iter().find(|p| is_classic_snapshot(p)) {
+        return Some((*snap).to_string());
+    }
+    (0..parts.len())
+        .find(|&i| is_valid_year_based_token_at(&parts, i))
+        .map(|i| parts[i].to_string())
 }
 
 /// Get detailed information about a specific instance.
@@ -886,9 +1189,9 @@ pub(crate) async fn get_instance_details_in_base(
     base_dir: &std::path::Path,
     version_id: &str,
 ) -> Result<InstanceItem, String> {
-    let instance_dir = base_dir.join("versions").join(version_id);
+    let versions_dir = base_dir.join("versions");
+    let instance_dir = versions_dir.join(version_id);
     let json_path = instance_dir.join(format!("{}.json", version_id));
-
     if !json_path.exists() {
         return Err(format!("Instance {} not found", version_id));
     }
@@ -897,111 +1200,54 @@ pub(crate) async fn get_instance_details_in_base(
         .await
         .map_err(|e| format!("Failed to read version JSON: {}", e))?;
 
-    let (mut mc_version, mut loader_type, mut modpack_version, mut modpack_type, mut modpack_project_id) =
+    let (mc_version, loader_type, modpack_version, modpack_type, modpack_project_id) =
         parse_version_json(&content, version_id);
+    let mut meta = InstanceMetaFields {
+        mc_version,
+        loader_type,
+        loader_version: None,
+        modpack_version,
+        modpack_type,
+        modpack_project_id,
+    };
 
-    // Read dlml.json for core metadata and bindings
-    let config_path = instance_dir.join("dlml.json");
-    let mut server_id = None;
-    let mut pack_version_id = None;
-    let mut pack_file_name = None;
-    let mut status = crate::models::instance::InstanceStatus::Ready;
-    let mut icon_name = None;
-    let mut loader_version = None;
+    let config_opt =
+        load_instance_config_for_scan(&instance_dir, &instance_dir.join("dlml.json")).await;
+    let status = config_opt
+        .as_ref()
+        .map(|c| c.effective_status())
+        .unwrap_or(crate::models::instance::InstanceStatus::Ready);
+    let server_id = config_opt.as_ref().and_then(|c| c.server_id.clone());
+    let pack_version_id = config_opt.as_ref().and_then(|c| c.pack_version_id.clone());
+    let pack_file_name = config_opt.as_ref().and_then(|c| c.pack_file_name.clone());
+    let icon_name = config_opt.as_ref().and_then(|c| c.icon.clone());
 
-    if config_path.exists() {
-        if let Ok(content) = tokio::fs::read_to_string(&config_path).await {
-            let has_legacy_fields = crate::core::launcher::InstanceConfig::has_legacy_status_in_json(&content);
-            if let Ok(mut config) =
-                serde_json::from_str::<crate::core::launcher::InstanceConfig>(&content)
-            {
-                if has_legacy_fields {
-                    if let Ok(cleaned) = crate::core::launcher::update_instance_config(&instance_dir, |_| {}).await {
-                        config = cleaned;
-                    }
-                }
-                status = config.effective_status();
-                server_id = config.server_id.clone();
-                pack_version_id = config.pack_version_id.clone();
-                pack_file_name = config.pack_file_name.clone();
-                icon_name = config.icon.clone();
-                
-                // Override metadata with dlml.json if available
-                if let Some(mc) = &config.mc_version {
-                    if !mc.is_empty() { mc_version = mc.clone(); }
-                }
-                if let Some(ld) = &config.loader_type {
-                    loader_type = format!("{:?}", ld);
-                }
-                if config.modpack_version.is_some() {
-                    modpack_version = config.modpack_version.clone();
-                }
-                if config.modpack_type.is_some() {
-                    modpack_type = config.modpack_type.clone();
-                }
-                if config.modpack_project_id.is_some() {
-                    modpack_project_id = config.modpack_project_id.clone();
-                }
-                if let Some(lv) = &config.loader_version {
-                    if !lv.is_empty() {
-                        loader_version = Some(lv.clone());
-                    }
-                }
-            }
-        }
+    if let Some(ref config) = config_opt {
+        apply_config_overrides_to_meta(config, &mut meta);
     }
+    meta.mc_version = resolve_mc_version_chain(&versions_dir, &meta.mc_version).await;
 
-    // Resolve actual MC version if still missing or invalid
-    if !mc_version.starts_with("1.") {
-        let mut current_version = mc_version.clone();
-        let mut depth = 0;
-        while !current_version.starts_with("1.") && depth < 5 {
-            let inherited_path = base_dir
-                .join("versions")
-                .join(&current_version)
-                .join(format!("{}.json", current_version));
-            if let Ok(inherited_content) = tokio::fs::read_to_string(&inherited_path).await {
-                let (real_mc, ..) = parse_version_json(&inherited_content, &current_version);
-                if real_mc == current_version || real_mc.is_empty() {
-                    break;
-                }
-                current_version = real_mc;
-            } else {
-                break;
-            }
-            depth += 1;
-        }
+    let icon_path =
+        crate::core::instance_icon::resolve_icon_path(&instance_dir, icon_name.as_deref())
+            .await
+            .map(|p| p.to_string_lossy().to_string());
 
-        if current_version.starts_with("1.") {
-            mc_version = current_version;
-        } else if let Some(extracted) = extract_mc_version_from_id(&current_version) {
-            mc_version = extracted;
-        } else if let Some(extracted) = extract_mc_version_from_id(&mc_version) {
-            mc_version = extracted;
-        }
-    }
-
-    let icon_path = crate::core::instance_icon::resolve_icon_path(&instance_dir, icon_name.as_deref())
-        .await
-        .map(|p| p.to_string_lossy().to_string());
-
-    if loader_version.is_none() && loader_type != "Vanilla" {
-        if let Ok(c) = tokio::fs::read_to_string(&json_path).await {
-            if let Ok(pj) = serde_json::from_str::<serde_json::Value>(&c) {
-                loader_version = crate::core::mod_loader::extract_loader_version_from_json(&pj, version_id);
-            }
+    if meta.loader_version.is_none() && meta.loader_type != "Vanilla" {
+        if let Ok(pj) = serde_json::from_str::<serde_json::Value>(&content) {
+            meta.loader_version =
+                crate::core::mod_loader::extract_loader_version_from_json(&pj, version_id);
         }
     }
 
     Ok(InstanceItem {
         id: version_id.to_string(),
         name: version_id.to_string(),
-        mc_version,
-        loader_type,
-        loader_version,
-        modpack_version,
-        modpack_type,
-        modpack_project_id,
+        mc_version: meta.mc_version,
+        loader_type: meta.loader_type,
+        loader_version: meta.loader_version,
+        modpack_version: meta.modpack_version,
+        modpack_type: meta.modpack_type,
+        modpack_project_id: meta.modpack_project_id,
         server_id,
         pack_version_id,
         pack_file_name,
@@ -1148,6 +1394,16 @@ pub async fn delete_instance(
     if let Some(stats_db) = app.try_state::<crate::core::statistics::StatisticsDb>() {
         if let Err(e) = stats_db.delete_stats(version_id.clone()).await {
             tracing::warn!("Failed to delete statistics for instance {}: {}", version_id, e);
+        }
+    }
+
+    if let Some(screenshots_db) = app.try_state::<crate::core::screenshots::ScreenshotsDb>() {
+        if let Err(e) = screenshots_db.delete_instance(version_id.clone()).await {
+            tracing::warn!(
+                "Failed to delete screenshot favorites for instance {}: {}",
+                version_id,
+                e
+            );
         }
     }
 
@@ -1843,6 +2099,85 @@ pub async fn rename_instance_in_dir(
     commit_rename_plan(&old_dir, &new_dir, old_id, new_id, is_case_only, plan).await
 }
 
+async fn ensure_rename_targets_idle(
+    old_id: &str,
+    new_id: &str,
+    old_dir: &std::path::Path,
+    new_dir: &std::path::Path,
+    task_manager: &crate::core::task::TaskManager,
+    running_instances: &crate::core::launcher::RunningInstances,
+) -> Result<(), String> {
+    if running_instances.is_instance_running(old_id).await {
+        return Err(format!(
+            "Cannot rename instance {} because it is currently running",
+            old_id
+        ));
+    }
+    if check_instance_busy(old_id, old_dir, task_manager).await {
+        return Err(format!(
+            "Cannot rename instance {} while it is installing or updating",
+            old_id
+        ));
+    }
+    if crate::core::launcher::read_instance_status_if_present(old_dir).await
+        == Some(crate::models::instance::InstanceStatus::InstallFailed)
+    {
+        return Err(format!(
+            "Cannot rename instance {} because its installation failed",
+            old_id
+        ));
+    }
+    if check_instance_busy(new_id, new_dir, task_manager).await {
+        return Err(format!(
+            "Cannot rename to {} while another task for that name is active",
+            new_id
+        ));
+    }
+    Ok(())
+}
+
+async fn migrate_renamed_instance_dbs(app: &tauri::AppHandle, old_id: &str, new_id: &str) {
+    if let Some(stats_db) = app.try_state::<crate::core::statistics::StatisticsDb>() {
+        if let Err(e) = stats_db
+            .rename_stats(old_id.to_string(), new_id.to_string())
+            .await
+        {
+            tracing::warn!(
+                "Failed to migrate statistics during rename ({} -> {}): {}",
+                old_id,
+                new_id,
+                e
+            );
+        }
+    }
+    if let Some(crash_db) = app.try_state::<crate::core::crash_history::CrashHistoryDb>() {
+        if let Err(e) = crash_db
+            .rename_instance(old_id.to_string(), new_id.to_string())
+            .await
+        {
+            tracing::warn!(
+                "Failed to migrate crash history during rename ({} -> {}): {}",
+                old_id,
+                new_id,
+                e
+            );
+        }
+    }
+    if let Some(screenshots_db) = app.try_state::<crate::core::screenshots::ScreenshotsDb>() {
+        if let Err(e) = screenshots_db
+            .rename_instance(old_id.to_string(), new_id.to_string())
+            .await
+        {
+            tracing::warn!(
+                "Failed to migrate screenshot favorites during rename ({} -> {}): {}",
+                old_id,
+                new_id,
+                e
+            );
+        }
+    }
+}
+
 /// Rename an existing instance (directory, core metadata files, statistics, and crash history).
 #[tauri::command]
 pub async fn rename_instance(
@@ -1860,9 +2195,7 @@ pub async fn rename_instance(
         return Ok(());
     }
 
-    let base_dir = get_minecraft_base();
-    let versions_dir = base_dir.join("versions");
-
+    let versions_dir = get_minecraft_base().join("versions");
     if !crate::core::fs_utils::is_safe_or_existing_instance_id(&old_id, &versions_dir).await {
         return Err(format!("Invalid instance name: {}", old_id));
     }
@@ -1875,34 +2208,16 @@ pub async fn rename_instance(
     if !tokio::fs::try_exists(&old_dir).await.unwrap_or(false) {
         return Err(format!("Instance {} not found", old_id));
     }
-
-    if running_instances.is_instance_running(&old_id).await {
-        return Err(format!(
-            "Cannot rename instance {} because it is currently running",
-            old_id
-        ));
-    }
-    if !old_id.eq_ignore_ascii_case(&new_id) && running_instances.is_instance_running(&new_id).await {
+    if !old_id.eq_ignore_ascii_case(&new_id) && running_instances.is_instance_running(&new_id).await
+    {
         return Err(format!(
             "Cannot rename to {} because an instance with that name is currently running",
             new_id
         ));
     }
 
-    if check_instance_busy(&old_id, &old_dir, &task_manager).await {
-        return Err(format!(
-            "Cannot rename instance {} while it is installing or updating",
-            old_id
-        ));
-    }
-    if check_instance_busy(&new_id, &new_dir, &task_manager).await {
-        return Err(format!(
-            "Cannot rename to {} while another task for that name is active",
-            new_id
-        ));
-    }
+    ensure_rename_targets_idle(&old_id, &new_id, &old_dir, &new_dir, &task_manager, &running_instances).await?;
 
-    // Check dependent instances if any are currently running
     for dep_id in find_dependent_instances(&versions_dir, &old_id).await? {
         if running_instances.is_instance_running(&dep_id).await {
             return Err(format!(
@@ -1924,52 +2239,12 @@ pub async fn rename_instance(
     let _first_guard = first_lock.lock().await;
     let _second_guard = second_lock.lock().await;
 
-    // Re-verify runtime & task state after acquiring locks
-    if running_instances.is_instance_running(&old_id).await {
-        return Err(format!(
-            "Cannot rename instance {} because it is currently running",
-            old_id
-        ));
-    }
-    if check_instance_busy(&old_id, &old_dir, &task_manager).await {
-        return Err(format!(
-            "Cannot rename instance {} while it is installing or updating",
-            old_id
-        ));
-    }
-    if check_instance_busy(&new_id, &new_dir, &task_manager).await {
-        return Err(format!(
-            "Cannot rename to {} while another task for that name is active",
-            new_id
-        ));
-    }
-
+    ensure_rename_targets_idle(&old_id, &new_id, &old_dir, &new_dir, &task_manager, &running_instances).await?;
     rename_instance_in_dir(&versions_dir, &old_id, &new_id).await?;
 
     invalidate_instance_scan_cache().await;
     crate::core::instance_icon::handle_instance_renamed(&old_id, &new_id);
-
-    if let Some(stats_db) = app.try_state::<crate::core::statistics::StatisticsDb>() {
-        if let Err(e) = stats_db.rename_stats(old_id.clone(), new_id.clone()).await {
-            tracing::warn!(
-                "Failed to migrate statistics during rename ({} -> {}): {}",
-                old_id,
-                new_id,
-                e
-            );
-        }
-    }
-
-    if let Some(crash_db) = app.try_state::<crate::core::crash_history::CrashHistoryDb>() {
-        if let Err(e) = crash_db.rename_instance(old_id.clone(), new_id.clone()).await {
-            tracing::warn!(
-                "Failed to migrate crash history during rename ({} -> {}): {}",
-                old_id,
-                new_id,
-                e
-            );
-        }
-    }
+    migrate_renamed_instance_dbs(&app, &old_id, &new_id).await;
 
     tracing::info!("Renamed instance: {} -> {}", old_id, new_id);
     Ok(())
@@ -2078,13 +2353,15 @@ async fn batch_enrich_local_metadata(queries: Vec<EnrichQuery>) -> Vec<EnrichRes
         return Vec::new();
     }
     tokio::task::spawn_blocking(move || {
-        let db = crate::core::translation::TranslationDb::open_default().ok();
+        let session = crate::core::translation::TranslationDb::open_default()
+            .and_then(|d| d.open_lookup_session())
+            .ok();
         queries
             .into_iter()
             .map(|q| {
-                let hash_map = db
+                let hash_map = session
                     .as_ref()
-                    .and_then(|d| q.sha1.as_deref().and_then(|s| d.get_hash_mapping(s)));
+                    .and_then(|s| q.sha1.as_deref().and_then(|sha| s.get_hash_mapping(sha)));
                 let source = hash_map
                     .as_ref()
                     .map(|h| h.source.clone())
@@ -2102,8 +2379,8 @@ async fn batch_enrich_local_metadata(queries: Vec<EnrichQuery>) -> Vec<EnrichRes
                     .and_then(|h| h.raw_name.clone())
                     .or_else(|| q.raw_name.clone());
 
-                let found = db.as_ref().and_then(|d| {
-                    d.lookup(
+                let found = session.as_ref().and_then(|s| {
+                    s.lookup(
                         &q.category,
                         source.as_deref(),
                         project_id.as_deref(),
@@ -3044,48 +3321,22 @@ async fn resolve_mod_metadata(
     (m, icon_url)
 }
 
-/// Get list of installed mods for a specific instance
-#[tauri::command]
-pub async fn get_installed_mods(version_id: String, skip_parsing: Option<bool>) -> Result<Vec<LocalModItem>, String> {
-    tracing::debug!("Getting installed mods for instance: {}", version_id);
+struct ScannedModEntry {
+    path: std::path::PathBuf,
+    actual_filename: String,
+    enabled: bool,
+    size: u64,
+    cache_key: String,
+}
 
-    if !crate::core::fs_utils::is_safe_single_name(&version_id) {
-        return Err("Invalid instance ID".to_string());
-    }
-    let _op_permit = crate::core::cache::acquire_operation_permit(None).await;
-    let base_dir = get_minecraft_base();
-    let mods_dir = base_dir.join("versions").join(&version_id).join("mods");
-
-    if !mods_dir.exists() {
-        tracing::debug!("Mods directory does not exist for {}", version_id);
-        return Ok(Vec::new());
-    }
-
-    let instance = match crate::core::manager::get_instance_details(version_id.clone()).await {
-        Ok(i) => i,
-        Err(_) => return Ok(Vec::new()),
-    };
-    let loader_type = instance.loader_type.clone();
-
-    let mut mods = Vec::new();
-    let mut manifest_records: std::collections::HashMap<String, crate::models::instance::AssetRecord> = std::collections::HashMap::new();
-    let instance_dir = base_dir.join("versions").join(&version_id);
-    let manifest = load_sanitized_manifest(&instance_dir).await;
-    for (path_key, record) in manifest.assets {
-        if let Some(filename) = std::path::Path::new(&path_key).file_name() {
-            let base_name = filename.to_string_lossy().to_string().trim_end_matches(".disable").to_string();
-            manifest_records.insert(base_name, record);
-        }
-    }
-
-    let mut entries = tokio::fs::read_dir(&mods_dir)
+async fn scan_mod_jar_entries(
+    mods_dir: &std::path::Path,
+    loader_type: &str,
+) -> Result<Vec<ScannedModEntry>, String> {
+    let mut scanned = Vec::new();
+    let mut entries = tokio::fs::read_dir(mods_dir)
         .await
         .map_err(|e| format!("Failed to read mods directory: {}", e))?;
-
-    let parser = crate::core::mod_parser::ModParser::new(base_dir);
-    let mut cache_entries = parser.load_all_cache();
-    let mut queries = Vec::new();
-    let mut manifest_zhs = Vec::new();
 
     while let Some(entry) = entries
         .next_entry()
@@ -3094,24 +3345,17 @@ pub async fn get_installed_mods(version_id: String, skip_parsing: Option<bool>) 
     {
         let path = entry.path();
         let filename = entry.file_name().to_string_lossy().to_string();
-
-        let metadata = tokio::fs::metadata(&path)
-            .await
-            .map_err(|e| e.to_string())?;
+        let metadata = tokio::fs::metadata(&path).await.map_err(|e| e.to_string())?;
         if !metadata.is_file() {
             continue;
         }
-
-        let mut actual_filename = filename.clone();
-        let mut enabled = true;
-
-        if filename.ends_with(".jar.disable") {
-            actual_filename = filename.trim_end_matches(".disable").to_string();
-            enabled = false;
-        } else if !filename.ends_with(".jar") {
+        let (actual_filename, enabled) = if filename.ends_with(".jar.disable") {
+            (filename.trim_end_matches(".disable").to_string(), false)
+        } else if filename.ends_with(".jar") {
+            (filename, true)
+        } else {
             continue;
-        }
-
+        };
         let mtime = metadata
             .modified()
             .ok()
@@ -3122,24 +3366,223 @@ pub async fn get_installed_mods(version_id: String, skip_parsing: Option<bool>) 
             &actual_filename,
             metadata.len(),
             mtime,
-            &loader_type,
+            loader_type,
         );
+        scanned.push(ScannedModEntry {
+            path,
+            actual_filename,
+            enabled,
+            size: metadata.len(),
+            cache_key,
+        });
+    }
+    Ok(scanned)
+}
 
-        let (meta, icon_url) = resolve_mod_metadata(
-            &path,
-            &cache_key,
+async fn load_mod_manifest_records(
+    instance_dir: &std::path::Path,
+) -> std::collections::HashMap<String, crate::models::instance::AssetRecord> {
+    let mut manifest_records = std::collections::HashMap::new();
+    let manifest = load_sanitized_manifest(instance_dir).await;
+    for (path_key, record) in manifest.assets {
+        if let Some(filename) = std::path::Path::new(&path_key).file_name() {
+            let base_name = filename
+                .to_string_lossy()
+                .to_string()
+                .trim_end_matches(".disable")
+                .to_string();
+            manifest_records.insert(base_name, record);
+        }
+    }
+    manifest_records
+}
+
+type ModParseJob = (usize, std::path::PathBuf, String, bool);
+type ModParseOutcome = (usize, String, Option<crate::core::mod_parser::ModMetadata>);
+
+async fn run_parallel_mod_parse_jobs(
+    scanned: &[ScannedModEntry],
+    parse_jobs: Vec<ModParseJob>,
+    parser: &crate::core::mod_parser::ModParser,
+    loader_type: &str,
+) -> Vec<ModParseOutcome> {
+    use futures_util::StreamExt;
+    futures_util::stream::iter(parse_jobs.into_iter().map(
+        |(idx, path_clone, key_clone, had_cached_details)| {
+            let parser_clone = parser.clone();
+            let loader_clone = loader_type.to_string();
+            async move {
+                let parsed_opt = tokio::task::spawn_blocking(move || {
+                    let parsed = parser_clone.try_parse_mod(
+                        &path_clone,
+                        &key_clone,
+                        Some(loader_clone.as_str()),
+                    )?;
+                    if had_cached_details && parsed.is_empty() {
+                        return None;
+                    }
+                    Some(parsed)
+                })
+                .await
+                .ok()
+                .flatten();
+                (idx, parsed_opt)
+            }
+        },
+    ))
+    .buffer_unordered(4)
+    .map(|(idx, parsed_opt)| (idx, scanned[idx].cache_key.clone(), parsed_opt))
+    .collect()
+    .await
+}
+
+async fn merge_parsed_mod_results(
+    parsed_results: Vec<ModParseOutcome>,
+    parser: &crate::core::mod_parser::ModParser,
+    cache_entries: &mut std::collections::HashMap<String, crate::core::mod_parser::ModMetadata>,
+    resolved_metas: &mut [Option<crate::core::mod_parser::ModMetadata>],
+    resolved_icons: &mut [Option<String>],
+) {
+    let mut newly_parsed_for_cache = Vec::new();
+    for (idx, key, parsed_opt) in parsed_results {
+        let final_meta = match parsed_opt {
+            Some(parsed) => {
+                newly_parsed_for_cache.push((key.clone(), parsed.clone()));
+                cache_entries.insert(key.clone(), parsed.clone());
+                parsed
+            }
+            None => cache_entries.get(&key).cloned().unwrap_or_default(),
+        };
+        resolved_icons[idx] = get_mod_icon_url(&final_meta, parser, &key).await;
+        resolved_metas[idx] = Some(final_meta);
+    }
+
+    if !newly_parsed_for_cache.is_empty() {
+        let parser_for_save = parser.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            parser_for_save.set_cache_entries_batch(&newly_parsed_for_cache);
+        })
+        .await;
+    }
+}
+
+async fn resolve_mod_entries_metadata(
+    scanned: &[ScannedModEntry],
+    parser: &crate::core::mod_parser::ModParser,
+    loader_type: &str,
+    skip: bool,
+) -> (
+    Vec<Option<crate::core::mod_parser::ModMetadata>>,
+    Vec<Option<String>>,
+) {
+    let keys_to_load: Vec<String> = scanned.iter().map(|s| s.cache_key.clone()).collect();
+    let parser_for_load = parser.clone();
+    let mut cache_entries = tokio::task::spawn_blocking(move || {
+        parser_for_load.load_cache_entries_for_keys(&keys_to_load)
+    })
+    .await
+    .unwrap_or_default();
+
+    let mut resolved_metas = vec![None; scanned.len()];
+    let mut resolved_icons = vec![None; scanned.len()];
+    let mut parse_jobs = Vec::new();
+
+    for (idx, item) in scanned.iter().enumerate() {
+        let cached_opt = cache_entries.get(&item.cache_key).cloned();
+        if let Some(ref m) = cached_opt {
+            let icon_url = get_mod_icon_url(m, parser, &item.cache_key).await;
+            if !m.has_icon || icon_url.is_some() || skip {
+                resolved_metas[idx] = Some(m.clone());
+                resolved_icons[idx] = icon_url;
+                continue;
+            }
+            tracing::debug!(
+                "Cached icon missing on disk for {}, re-parsing archive to repair",
+                item.cache_key
+            );
+        }
+        if skip {
+            resolved_metas[idx] = Some(crate::core::mod_parser::ModMetadata::default());
+            continue;
+        }
+        let had_cached_details = cached_opt.as_ref().is_some_and(|m| !m.is_empty());
+        parse_jobs.push((
+            idx,
+            item.path.clone(),
+            item.cache_key.clone(),
+            had_cached_details,
+        ));
+    }
+
+    if !parse_jobs.is_empty() {
+        let parsed_results =
+            run_parallel_mod_parse_jobs(scanned, parse_jobs, parser, loader_type).await;
+        merge_parsed_mod_results(
+            parsed_results,
+            parser,
             &mut cache_entries,
-            &parser,
-            skip_parsing.unwrap_or(false),
-            Some(loader_type.clone()),
+            &mut resolved_metas,
+            &mut resolved_icons,
         )
         .await;
+    }
 
-        let rec_opt = manifest_records.get(&actual_filename);
+    (resolved_metas, resolved_icons)
+}
+
+/// Get list of installed mods for a specific instance
+#[tauri::command]
+pub async fn get_installed_mods(version_id: String, skip_parsing: Option<bool>) -> Result<Vec<LocalModItem>, String> {
+    tracing::debug!("Getting installed mods for instance: {}", version_id);
+
+    if !crate::core::fs_utils::is_safe_single_name(&version_id) {
+        return Err("Invalid instance ID".to_string());
+    }
+    let _op_permit = crate::core::cache::acquire_operation_permit(None).await;
+    let base_dir = get_minecraft_base();
+    let instance_dir = base_dir.join("versions").join(&version_id);
+    let mods_dir = instance_dir.join("mods");
+
+    if !mods_dir.exists() {
+        tracing::debug!("Mods directory does not exist for {}", version_id);
+        return Ok(Vec::new());
+    }
+    let Ok(instance) = crate::core::manager::get_instance_details(version_id.clone()).await else {
+        return Ok(Vec::new());
+    };
+    let scanned = scan_mod_jar_entries(&mods_dir, &instance.loader_type).await?;
+    if scanned.is_empty() {
+        tracing::debug!("Found 0 mods for instance {}", version_id);
+        return Ok(Vec::new());
+    }
+
+    let manifest_records = load_mod_manifest_records(&instance_dir).await;
+    let parser = crate::core::mod_parser::ModParser::new(base_dir);
+    let (mut resolved_metas, mut resolved_icons) = resolve_mod_entries_metadata(
+        &scanned,
+        &parser,
+        &instance.loader_type,
+        skip_parsing.unwrap_or(false),
+    )
+    .await;
+
+    let mut mods = Vec::with_capacity(scanned.len());
+    let mut queries = Vec::with_capacity(scanned.len());
+    let mut manifest_zhs = Vec::with_capacity(scanned.len());
+
+    for (idx, item) in scanned.into_iter().enumerate() {
+        let meta = resolved_metas[idx].take().unwrap_or_default();
+        let icon_url = resolved_icons[idx].take();
+
+        let rec_opt = manifest_records.get(&item.actual_filename);
         let is_managed = rec_opt.map(|r| r.managed_by_modpack).unwrap_or(false);
         let original_filename = rec_opt
             .and_then(|r| r.original_filename.clone())
-            .or_else(|| Some(crate::core::resource_naming::strip_known_zh_prefixes(&actual_filename)));
+            .or_else(|| {
+                Some(crate::core::resource_naming::strip_known_zh_prefixes(
+                    &item.actual_filename,
+                ))
+            });
         let manifest_zh = rec_opt.and_then(|r| r.display_name_zh.clone());
 
         queries.push(EnrichQuery {
@@ -3154,9 +3597,9 @@ pub async fn get_installed_mods(version_id: String, skip_parsing: Option<bool>) 
         manifest_zhs.push(manifest_zh);
 
         mods.push(LocalModItem {
-            filename: actual_filename,
-            enabled,
-            size: metadata.len(),
+            filename: item.actual_filename,
+            enabled: item.enabled,
+            size: item.size,
             mod_id: meta.mod_id,
             name: meta.name,
             version: meta.version,
@@ -4712,6 +5155,140 @@ mod tests {
         assert_eq!(loader, "NeoForge");
     }
 
+    #[test]
+    fn test_is_known_mc_version_and_extract_year_based() {
+        for valid in [
+            "1.20",
+            "1.20.1",
+            "1.21.4-pre1",
+            "1.21.4-rc1",
+            "26.1",
+            "26.1.2",
+            "26.2-pre-1",
+            "26.3-snapshot-4",
+            "26.1-rc-1",
+            "24w14a",
+        ] {
+            assert!(is_known_mc_version(valid), "expected valid: {valid}");
+        }
+
+        for invalid in [
+            "",
+            "26.1.0.5",
+            "26.0.63",
+            "31.2.63",
+            "35.1.4",
+            "47.1.0",
+            "55.0.1",
+            "fabric-loader-0.16.9-26.1.2",
+            "forge-26.1-55.0.1",
+            "26.1-neoforge-26.1.0.5",
+            "DawnlandPack",
+            "quilt-loader-0.25.0-1.20.4",
+            "1.20.1-optifine",
+        ] {
+            assert!(!is_known_mc_version(invalid), "expected invalid: {invalid}");
+        }
+
+        assert!(is_classic_mc_version("1.16.4"));
+        assert!(!is_classic_mc_version("26.1"));
+        assert!(!is_classic_mc_version("35.1.4"));
+
+        assert_eq!(extract_mc_version_from_id("31.2.63"), None);
+        assert_eq!(extract_mc_version_from_id("35.1.4"), None);
+        assert_eq!(extract_mc_version_from_id("26.0.63"), None);
+        assert_eq!(
+            extract_mc_version_from_id("forge-35.1.4-1.16.4").as_deref(),
+            Some("1.16.4")
+        );
+        assert_eq!(
+            extract_mc_version_from_id("forge-31.2.63-1.15.2").as_deref(),
+            Some("1.15.2")
+        );
+
+        assert_eq!(
+            extract_mc_version_from_id("1.20.4-neoforge-20.4.80").as_deref(),
+            Some("1.20.4")
+        );
+        assert_eq!(
+            extract_mc_version_from_id("1.20.1-forge-47.2.20").as_deref(),
+            Some("1.20.1")
+        );
+        assert_eq!(
+            extract_mc_version_from_id("fabric-loader-0.15.7-1.20.1").as_deref(),
+            Some("1.20.1")
+        );
+        assert_eq!(
+            extract_mc_version_from_id("26.1-neoforge-26.1.0.5").as_deref(),
+            Some("26.1")
+        );
+        assert_eq!(
+            extract_mc_version_from_id("fabric-loader-0.16.9-26.1.2").as_deref(),
+            Some("26.1.2")
+        );
+        assert_eq!(
+            extract_mc_version_from_id("forge-26.1-55.0.1").as_deref(),
+            Some("26.1")
+        );
+        assert_eq!(
+            extract_mc_version_from_id("neoforge-26.1"),
+            None
+        );
+        assert_eq!(
+            extract_mc_version_from_id("24w14a-custom").as_deref(),
+            Some("24w14a")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_instance_details_resolves_year_based_mc_versions() {
+        use tempfile::tempdir;
+
+        let temp = tempdir().expect("tempdir");
+        let versions_dir = temp.path().join("versions");
+
+        for (inst_id, json, expected_mc) in [
+            (
+                "26.1",
+                r#"{"id":"26.1","type":"release"}"#,
+                "26.1",
+            ),
+            (
+                "26.2-pre-1",
+                r#"{"id":"26.2-pre-1","type":"snapshot"}"#,
+                "26.2-pre-1",
+            ),
+            (
+                "26.3-snapshot-4",
+                r#"{"id":"26.3-snapshot-4","type":"snapshot"}"#,
+                "26.3-snapshot-4",
+            ),
+            (
+                "fabric-loader-0.16.9-26.1.2",
+                r#"{"id":"fabric-loader-0.16.9-26.1.2","inheritsFrom":"26.1.2"}"#,
+                "26.1.2",
+            ),
+            (
+                "forge-26.1-55.0.1",
+                r#"{"id":"forge-26.1-55.0.1","inheritsFrom":"26.1"}"#,
+                "26.1",
+            ),
+        ] {
+            let inst_dir = versions_dir.join(inst_id);
+            tokio::fs::create_dir_all(&inst_dir)
+                .await
+                .expect("create dir");
+            tokio::fs::write(inst_dir.join(format!("{inst_id}.json")), json)
+                .await
+                .expect("write version json");
+
+            let item = get_instance_details_in_base(temp.path(), inst_id)
+                .await
+                .expect("get_instance_details_in_base");
+            assert_eq!(item.mc_version, expected_mc, "mc_version for {inst_id}");
+        }
+    }
+
     #[tokio::test]
     async fn test_scan_installed_instances_keeps_updating_instance_after_task_cancellation() {
         use tempfile::tempdir;
@@ -5281,6 +5858,125 @@ mod tests {
         assert_eq!(instances[0].status, crate::models::instance::InstanceStatus::Ready);
     }
 
+    #[tokio::test]
+    async fn test_scan_installed_instances_install_failed_and_external_semantics() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use tempfile::tempdir;
+        use tokio::sync::RwLock;
+        use tokio_util::sync::CancellationToken;
+
+        let temp = tempdir().expect("tempdir");
+        let versions_dir = temp.path().join("versions");
+        tokio::fs::create_dir_all(&versions_dir).await.unwrap();
+
+        // 1. InstallFailed instance without active task -> skipped (not shown as Ready) and directory preserved
+        let failed_idle = versions_dir.join("FailedIdlePack");
+        tokio::fs::create_dir_all(&failed_idle).await.unwrap();
+        crate::core::launcher::write_instance_config_atomic(
+            &failed_idle.join("dlml.json"),
+            &crate::core::launcher::InstanceConfig {
+                status: crate::models::instance::InstanceStatus::InstallFailed,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 2. InstallFailed instance WITH active retry task -> promoted to Installing and visible
+        let failed_retrying = versions_dir.join("FailedRetryingPack");
+        tokio::fs::create_dir_all(&failed_retrying).await.unwrap();
+        crate::core::launcher::write_instance_config_atomic(
+            &failed_retrying.join("dlml.json"),
+            &crate::core::launcher::InstanceConfig {
+                mc_version: Some("1.21.1".into()),
+                status: crate::models::instance::InstanceStatus::InstallFailed,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut retry_task = crate::core::task::TaskState::new(
+            "retry_modpack".to_string(),
+            crate::core::task::TaskType::InstallModpack {
+                zip_path: "p.zip".into(),
+                instance_name: "FailedRetryingPack".into(),
+                is_update: false,
+                project_id: None,
+                server_id: None,
+                pack_version_id: None,
+                pack_file_name: None,
+            },
+        );
+        retry_task.status = crate::core::task::TaskStatus::Running;
+        let (_, done_rx) = tokio::sync::watch::channel(false);
+        let active_tasks_lock = RwLock::new(HashMap::from([(
+            "retry_modpack".to_string(),
+            Arc::new(crate::core::task::manager::TaskWorkerHandle {
+                cancel_token: Arc::new(CancellationToken::new()),
+                done_rx,
+                instance_id: Some("FailedRetryingPack".to_string()),
+                task_type: retry_task.task_type.clone(),
+                state: Arc::new(RwLock::new(retry_task.clone())),
+            }),
+        )]));
+
+        // 3. Zombie CancellingInstall (>60s old, no active task) -> removed (NOT reset to Ready)
+        let zombie_cancelling = versions_dir.join("ZombieCancellingInstall");
+        tokio::fs::create_dir_all(&zombie_cancelling).await.unwrap();
+        let zombie_cfg_path = zombie_cancelling.join("dlml.json");
+        crate::core::launcher::write_instance_config_atomic(
+            &zombie_cfg_path,
+            &crate::core::launcher::InstanceConfig {
+                status: crate::models::instance::InstanceStatus::CancellingInstall,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&zombie_cfg_path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        // 4. External-launcher instance (no dlml.json, has <id>.json) -> preserved and scanned as Ready
+        let external_inst = versions_dir.join("ExternalLauncher121");
+        tokio::fs::create_dir_all(&external_inst).await.unwrap();
+        tokio::fs::write(
+            external_inst.join("ExternalLauncher121.json"),
+            r#"{"id":"ExternalLauncher121","inheritsFrom":"1.21.1"}"#,
+        )
+        .await
+        .unwrap();
+
+        let tasks = vec![retry_task];
+        let task_ctx = InstanceTaskContext {
+            starting_instances: None,
+            active_tasks: Some(&active_tasks_lock),
+            tasks: &tasks,
+            running_instances: None,
+        };
+
+        let (instances, _) = scan_installed_instances_internal(&versions_dir, &task_ctx)
+            .await
+            .expect("scan instances");
+
+        assert!(failed_idle.exists(), "InstallFailed dir should remain for retry");
+        assert!(!zombie_cancelling.exists(), "Zombie CancellingInstall should be cleaned up");
+        assert!(external_inst.exists());
+        assert!(!external_inst.join("dlml.json").exists());
+
+        assert_eq!(instances.len(), 2);
+        let retrying = instances.iter().find(|i| i.id == "FailedRetryingPack").unwrap();
+        assert_eq!(retrying.status, crate::models::instance::InstanceStatus::Installing);
+        let external = instances.iter().find(|i| i.id == "ExternalLauncher121").unwrap();
+        assert_eq!(external.status, crate::models::instance::InstanceStatus::Ready);
+    }
+
     #[test]
     fn test_validate_preset_download_url() {
         let ok_mr = reqwest::Url::parse("https://cdn.modrinth.com/data/P7dR8mSH/versions/1.0/mod.jar").unwrap();
@@ -5307,6 +6003,60 @@ mod tests {
 
         let bad_private = reqwest::Url::parse("https://192.168.1.1/mod.jar").unwrap();
         assert!(validate_preset_download_url(&bad_private).is_err());
+    }
+
+    #[test]
+    fn test_rewrite_modrinth_cdn_url_with_base() {
+        let orig = "https://cdn.modrinth.com/data/P7dR8mSH/versions/1.0/mod.jar?download=1";
+
+        let ipv4 = rewrite_modrinth_cdn_url_with_base(orig, "http://127.0.0.1:45678/modrinth-cdn")
+            .expect("ipv4 loopback rewrite");
+        assert_eq!(
+            ipv4.as_str(),
+            "http://127.0.0.1:45678/modrinth-cdn/data/P7dR8mSH/versions/1.0/mod.jar?download=1"
+        );
+
+        let ipv6 = rewrite_modrinth_cdn_url_with_base(orig, "http://[::1]:45678/modrinth-cdn/")
+            .expect("ipv6 loopback rewrite");
+        assert_eq!(
+            ipv6.as_str(),
+            "http://[::1]:45678/modrinth-cdn/data/P7dR8mSH/versions/1.0/mod.jar?download=1"
+        );
+
+        let localhost =
+            rewrite_modrinth_cdn_url_with_base(orig, "http://localhost:45678/modrinth-cdn")
+                .expect("localhost loopback rewrite");
+        assert_eq!(
+            localhost.as_str(),
+            "http://localhost:45678/modrinth-cdn/data/P7dR8mSH/versions/1.0/mod.jar?download=1"
+        );
+
+        for bad_base in [
+            "https://evil.example.com/cdn",
+            "http://192.168.1.5:8080/cdn",
+            "http://0.0.0.0:8080/cdn",
+            "http://127.0.0.1@evil.com/cdn",
+            "http://localhost.evil.com/cdn",
+            "file:///etc/passwd",
+            "http://127.0.0.1:8080?x=1",
+        ] {
+            assert!(
+                rewrite_modrinth_cdn_url_with_base(orig, bad_base).is_none(),
+                "expected base '{}' to be rejected",
+                bad_base
+            );
+        }
+
+        assert!(rewrite_modrinth_cdn_url_with_base(
+            "https://evil.example.com/mod.jar",
+            "http://127.0.0.1:45678/modrinth-cdn"
+        )
+        .is_none());
+        assert!(rewrite_modrinth_cdn_url_with_base(
+            "http://cdn.modrinth.com/mod.jar",
+            "http://127.0.0.1:45678/modrinth-cdn"
+        )
+        .is_none());
     }
 
     #[tokio::test]
@@ -6617,6 +7367,190 @@ logoFile="missing.png"
         .unwrap();
         assert_eq!(manifest.assets.len(), 1);
     }
+
+    #[test]
+    fn test_extract_mc_version_from_id_and_helpers() {
+        assert_eq!(extract_mc_version_from_id("1.20.1"), Some("1.20.1".to_string()));
+        assert_eq!(extract_mc_version_from_id("Fabric-1.20.1-0.15.11"), Some("1.20.1".to_string()));
+        assert_eq!(extract_mc_version_from_id("24w14a-custom"), Some("24w14a".to_string()));
+        assert_eq!(extract_mc_version_from_id("26.1-neoforge-26.1.0.5"), Some("26.1".to_string()));
+        assert_eq!(extract_mc_version_from_id("fabric-loader-0.16.9-26.1.2"), Some("26.1.2".to_string()));
+        assert_eq!(extract_mc_version_from_id("forge-26.1-55.0.1"), Some("26.1".to_string()));
+        assert_eq!(extract_mc_version_from_id("custom-pack-no-version"), None);
+        assert!(is_classic_mc_numeric_token("1.21.4"));
+        assert!(!is_classic_mc_numeric_token("1.21."));
+        assert!(!is_classic_mc_numeric_token("2.0.0"));
+    }
+
+    #[tokio::test]
+    async fn test_scan_installed_instances_and_details_helpers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path();
+        let versions_dir = base_dir.join("versions");
+
+        // 1. Valid vanilla instance
+        let vanilla = versions_dir.join("1.21.1");
+        tokio::fs::create_dir_all(&vanilla).await.unwrap();
+        tokio::fs::write(vanilla.join("1.21.1.json"), r#"{"id":"1.21.1"}"#).await.unwrap();
+        tokio::fs::write(
+            vanilla.join("dlml.json"),
+            r#"{"status":"ready","mcVersion":"1.21.1","loaderType":"Vanilla"}"#,
+        )
+        .await
+        .unwrap();
+
+        // 2. Hidden instance (should be skipped in scan)
+        let hidden = versions_dir.join("HiddenInst");
+        tokio::fs::create_dir_all(&hidden).await.unwrap();
+        tokio::fs::write(hidden.join("HiddenInst.json"), r#"{"id":"HiddenInst"}"#).await.unwrap();
+        tokio::fs::write(hidden.join("dlml.json"), r#"{"status":"ready","hidden":true}"#)
+            .await
+            .unwrap();
+
+        // 3. InstallFailed instance (should be skipped in scan)
+        let failed = versions_dir.join("FailedInst");
+        tokio::fs::create_dir_all(&failed).await.unwrap();
+        tokio::fs::write(failed.join("dlml.json"), r#"{"status":"installFailed"}"#)
+            .await
+            .unwrap();
+
+        // 4. Child instance inheriting from 1.21.1
+        let child = versions_dir.join("MyPack");
+        tokio::fs::create_dir_all(child.join("mods")).await.unwrap();
+        tokio::fs::write(
+            child.join("MyPack.json"),
+            r#"{"id":"MyPack","inheritsFrom":"1.21.1"}"#,
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            child.join("dlml.json"),
+            r#"{"status":"ready","loaderType":"Fabric","loaderVersion":"0.16.9","modpackType":"Modrinth","modpackProjectId":"abc123"}"#,
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(child.join("mods").join("a.jar"), b"jar").await.unwrap();
+        tokio::fs::write(child.join("mods").join("b.jar.disable"), b"jar").await.unwrap();
+        tokio::fs::write(child.join("mods").join("ignore.txt"), b"txt").await.unwrap();
+
+        let running = std::collections::HashSet::from(["1.21.1".to_string()]);
+        let task_ctx = InstanceTaskContext {
+            starting_instances: None,
+            active_tasks: None,
+            tasks: &[],
+            running_instances: Some(&running),
+        };
+        let (items, backfill) = scan_installed_instances_internal(&versions_dir, &task_ctx)
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        let v_item = items.iter().find(|i| i.id == "1.21.1").unwrap();
+        assert_eq!(v_item.status, crate::models::instance::InstanceStatus::Running);
+        let pack_item = items.iter().find(|i| i.id == "MyPack").unwrap();
+        assert_eq!(pack_item.mc_version, "1.21.1");
+        assert_eq!(pack_item.loader_type, "Fabric");
+        assert_eq!(pack_item.loader_version.as_deref(), Some("0.16.9"));
+        assert_eq!(backfill.len(), 1);
+        assert_eq!(backfill[0].instance_id, "MyPack");
+
+        // get_instance_details_in_base
+        let details = get_instance_details_in_base(base_dir, "MyPack").await.unwrap();
+        assert_eq!(details.mc_version, "1.21.1");
+        assert!(get_instance_details_in_base(base_dir, "Missing").await.is_err());
+
+        // scan_mod_jar_entries
+        let entries = scan_mod_jar_entries(&child.join("mods"), "Fabric").await.unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|e| e.actual_filename == "a.jar" && e.enabled));
+        assert!(entries.iter().any(|e| e.actual_filename == "b.jar" && !e.enabled));
+
+        // load_mod_manifest_records
+        tokio::fs::write(
+            child.join("assets.json"),
+            r#"{"assets":{"mods/a.jar.disable":{"category":"Mod","sourceType":"Modrinth","enabled":false,"managedByModpack":true}}}"#,
+        )
+        .await
+        .unwrap();
+        let records = load_mod_manifest_records(&child).await;
+        assert!(records.contains_key("a.jar"));
+    }
+
+    #[test]
+    fn test_parse_and_validate_mod_url_helpers() {
+        let (parsed, origin) =
+            parse_and_validate_mod_url("https://cdn.modrinth.com/data/abc/mod.jar").unwrap();
+        assert_eq!(parsed.host_str(), Some("cdn.modrinth.com"));
+        assert!(origin.is_none());
+        assert!(validate_mod_response_url(&parsed, None).is_ok());
+
+        assert!(parse_and_validate_mod_url("https://evil.example.com/mod.jar").is_err());
+        assert!(parse_and_validate_mod_url("not a url").is_err());
+    }
+}
+
+fn parse_and_validate_mod_url(
+    url: &str,
+) -> Result<(reqwest::Url, Option<String>), String> {
+    #[cfg(feature = "e2e")]
+    if let Some(rewritten) = rewrite_e2e_modrinth_cdn_url(url) {
+        let origin = rewritten.origin().ascii_serialization();
+        return Ok((rewritten, Some(origin)));
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("Invalid download URL: {}", e))?;
+    validate_preset_download_url(&parsed)?;
+    Ok((parsed, None))
+}
+
+fn validate_mod_response_url(
+    response_url: &reqwest::Url,
+    rewritten_loopback_origin: Option<&str>,
+) -> Result<(), String> {
+    #[cfg(feature = "e2e")]
+    {
+        let allowed_loopback = rewritten_loopback_origin.is_some_and(|expected| {
+            is_e2e_loopback_url(response_url)
+                && response_url.origin().ascii_serialization() == expected
+        });
+        if allowed_loopback {
+            return Ok(());
+        }
+    }
+    #[cfg(not(feature = "e2e"))]
+    let _ = rewritten_loopback_origin;
+    validate_preset_download_url(response_url)
+}
+
+async fn write_response_chunks_to_temp(
+    ctx: &crate::core::task::TaskContext,
+    mut response: reqwest::Response,
+    temp_path: &std::path::Path,
+    content_length: u64,
+) -> Result<u64, String> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut file = tokio::fs::File::create(temp_path)
+        .await
+        .map_err(|e| format!("Failed to create temporary download file: {}", e))?;
+    let mut downloaded = 0u64;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("Chunk error: {}", e))?
+    {
+        if ctx.is_cancelled() {
+            return Err("Cancelled".to_string());
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("Write error: {}", e))?;
+        downloaded += chunk.len() as u64;
+        ctx.update_progress(downloaded, content_length, "Downloading...")
+            .await;
+    }
+    file.flush()
+        .await
+        .map_err(|e| format!("Flush error: {}", e))?;
+    Ok(downloaded)
 }
 
 async fn download_mod_file_task(
@@ -6625,21 +7559,13 @@ async fn download_mod_file_task(
     url: &str,
     target_path: &std::path::Path,
 ) -> Result<(), String> {
-    use futures_util::StreamExt;
-    use tokio::io::AsyncWriteExt;
-
-    // Validate URL scheme and host
-    let parsed_url = reqwest::Url::parse(url).map_err(|e| format!("Invalid download URL: {}", e))?;
-    validate_preset_download_url(&parsed_url)?;
-
-    let mut response = client
+    let (parsed_url, rewritten_loopback_origin) = parse_and_validate_mod_url(url)?;
+    let response = client
         .get(parsed_url)
         .send()
         .await
         .map_err(|e| format!("Failed to download file: {}", e))?;
-
-    // Validate URL after any redirects
-    validate_preset_download_url(response.url())?;
+    validate_mod_response_url(response.url(), rewritten_loopback_origin.as_deref())?;
 
     if !response.status().is_success() {
         return Err(format!(
@@ -6652,52 +7578,30 @@ async fn download_mod_file_task(
     ctx.update_progress(0, content_length, "Starting download...")
         .await;
 
-    let target_dir = target_path.parent().ok_or_else(|| "Invalid target path parent".to_string())?;
-    tokio::fs::create_dir_all(target_dir).await.map_err(|e| e.to_string())?;
+    let target_dir = target_path
+        .parent()
+        .ok_or_else(|| "Invalid target path parent".to_string())?;
+    tokio::fs::create_dir_all(target_dir)
+        .await
+        .map_err(|e| e.to_string())?;
 
     let file_stem = target_path.file_name().unwrap_or_default().to_string_lossy();
     let temp_path = target_dir.join(format!(".{}_{}.tmp", file_stem, uuid::Uuid::new_v4().simple()));
 
-    let mut file = match tokio::fs::File::create(&temp_path).await {
-        Ok(f) => f,
-        Err(e) => return Err(format!("Failed to create temporary download file: {}", e)),
-    };
-
-    let mut downloaded = 0;
-    let write_res: Result<(), String> = async {
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| format!("Chunk error: {}", e))?
-        {
-            if ctx.is_cancelled() {
-                return Err("Cancelled".to_string());
-            }
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| format!("Write error: {}", e))?;
-
-            downloaded += chunk.len() as u64;
-            ctx.update_progress(downloaded, content_length, "Downloading...")
-                .await;
+    let downloaded = match write_response_chunks_to_temp(ctx, response, &temp_path, content_length).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Err(e);
         }
-
-        file.flush()
-            .await
-            .map_err(|e| format!("Flush error: {}", e))?;
-
-        drop(file);
-        Ok(())
-    }.await;
-
-    if let Err(e) = write_res {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(e);
-    }
+    };
 
     if content_length > 0 && downloaded != content_length {
         let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(format!("Download incomplete: expected {} bytes, got {}", content_length, downloaded));
+        return Err(format!(
+            "Download incomplete: expected {} bytes, got {}",
+            content_length, downloaded
+        ));
     }
 
     if target_path.is_dir() {

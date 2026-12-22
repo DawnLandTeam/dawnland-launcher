@@ -17,6 +17,7 @@ import { useLogStore } from "./composables/useLogStore";
 import TaskCenter from "./components/TaskCenter.vue";
 import TaskDetailModal from "./components/TaskDetailModal.vue";
 import NotificationCenter from "./components/NotificationCenter.vue";
+import AnnouncementCenter from "./components/AnnouncementCenter.vue";
 import Toaster from "./components/Toaster.vue";
 import DropInstallOverlay from "./components/DropInstallOverlay.vue";
 import DeepLinkReceiveModal, { type DeepLinkData } from "./components/DeepLinkReceiveModal.vue";
@@ -27,6 +28,7 @@ import { trackEvent, sanitizeTrackingUrl, getErrorType } from "./utils/analytics
 import { normalizeUpdateChannel, isLauncherUpdateAllowed } from "./utils/updateChannel";
 import { initGlobalLaunchState } from "./composables/useLaunchState";
 import { initBackgroundSettings } from "./composables/useBackgroundSettings";
+import { announcementStore } from "./composables/useAnnouncementStore";
 
 // isUpdateModalOpen managed globally in useUpdate
 // updateInfo managed globally in useUpdate
@@ -45,6 +47,7 @@ onMounted(async () => {
   // Show window immediately to prevent blank startup if subsequent awaits fail
   getCurrentWindow().show().catch(err => logger.error("Failed to show window:", err));
   void initBackgroundSettings();
+  void announcementStore.fetchAnnouncements();
 
   // Check Privacy Policy & initial UI language sync
   try {
@@ -155,62 +158,92 @@ function handlePrivacyResolved() {
 }
 
 // Handle Deep Link Confirmation
+interface DeepLinkModpackVersion {
+  id: string | number;
+  name?: string;
+  displayName?: string;
+  download_url: string;
+}
+
+function findMatchingModpackVersion(
+  versions: DeepLinkModpackVersion[],
+  versionId: string,
+): DeepLinkModpackVersion | undefined {
+  return (
+    versions.find((v) => v.id.toString() === versionId) ||
+    versions.find((v) => v.name === versionId) ||
+    versions.find((v) => typeof v.name === 'string' && v.name.includes(versionId))
+  );
+}
+
+async function handleModpackDeepLink(payload: Record<string, string>) {
+  const { projectId, source, versionId, name } = payload;
+  toast.info(t('deepLink.fetching', 'Fetching modpack details...'));
+  try {
+    const fetchVersions = source === 'modrinth' ? 'get_modrinth_modpack_versions' : 'get_curseforge_modpack_versions';
+    const versions = await invoke<DeepLinkModpackVersion[]>(fetchVersions, { projectId });
+    const targetVersion = findMatchingModpackVersion(versions, versionId);
+
+    if (!targetVersion) {
+      toast.error(t('deepLink.installFailed', 'Installation failed'), t('deepLink.versionNotFound', 'Modpack version not found'));
+      trackEvent("Error Occurred", { context: "deeplink_modpack_install", error_type: "VersionNotFound" });
+      return;
+    }
+
+    const rawName = name || targetVersion.name || targetVersion.displayName || 'Shared Modpack';
+    const finalName = rawName.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_');
+    const rawPackVersionId = targetVersion.id || versionId;
+    const packVersionId = rawPackVersionId ? String(rawPackVersionId) : null;
+
+    await invoke("download_and_install_online_modpack", {
+      url: targetVersion.download_url,
+      instanceName: finalName,
+      source: source,
+      projectId: projectId,
+      versionId: versionId,
+      isUpdate: false,
+      packVersionId,
+    });
+    trackEvent("Modpack Install Completed", {
+      name: targetVersion.name || targetVersion.displayName || name || 'Shared Modpack',
+      projectId,
+    });
+    toast.success(t('deepLink.installStarted', 'Modpack installation started'), t('deepLink.installStartedDesc', 'Check progress in the Task Center'));
+  } catch (e) {
+    toast.error(t('deepLink.installFailed', 'Installation failed'), String(e));
+    trackEvent("Error Occurred", {
+      context: "deeplink_modpack_install",
+      error_type: getErrorType(e),
+    });
+  }
+}
+
+function handleAuthlibDeepLink(url: string) {
+  invoke("add_authlib_server", { url })
+    .then(() => {
+      globalThis.dispatchEvent(new CustomEvent('authlib-servers-updated'));
+      alert(t('settings.authlib.addSuccess', { url }));
+      trackEvent("Authlib Added", { type: "deeplink_authlib", api: sanitizeTrackingUrl(url) });
+    })
+    .catch((err) => {
+      alert(t('settings.authlib.addFailed', { error: String(err) }));
+      trackEvent("Error Occurred", {
+        context: "deeplink_authlib",
+        error_type: getErrorType(err),
+        api: sanitizeTrackingUrl(url),
+      });
+    });
+}
+
 const handleDeepLinkConfirm = async (data: DeepLinkData) => {
   if (data.type === 'modpack') {
-    const { projectId, source, versionId, name } = data.payload;
-    toast.info(t('deepLink.fetching', 'Fetching modpack details...'));
-    try {
-      const fetchVersions = source === 'modrinth' ? 'get_modrinth_modpack_versions' : 'get_curseforge_modpack_versions';
-      const versions: any = await invoke(fetchVersions, { projectId });
-      let targetVersion = versions.find((v: any) => v.id.toString() === versionId);
-      if (!targetVersion) targetVersion = versions.find((v: any) => v.name === versionId);
-      if (!targetVersion) targetVersion = versions.find((v: any) => typeof v.name === 'string' && v.name.includes(versionId));
-      
-      if (targetVersion) {
-        const rawName = name || targetVersion.name || targetVersion.displayName || 'Shared Modpack';
-        const finalName = rawName.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_');
-        
-        await invoke("download_and_install_online_modpack", {
-          url: targetVersion.download_url,
-          instanceName: finalName,
-          source: source,
-          projectId: projectId,
-          versionId: versionId,
-          isUpdate: false,
-          packVersionId: targetVersion.id ? String(targetVersion.id) : (versionId ? String(versionId) : null),
-        });
-        trackEvent("Modpack Install Completed", { name: targetVersion.name || targetVersion.displayName || name || 'Shared Modpack', projectId });
-        toast.success(t('deepLink.installStarted', 'Modpack installation started'), t('deepLink.installStartedDesc', 'Check progress in the Task Center'));
-      } else {
-        toast.error(t('deepLink.installFailed', 'Installation failed'), t('deepLink.versionNotFound', 'Modpack version not found'));
-        trackEvent("Error Occurred", { context: "deeplink_modpack_install", error_type: "VersionNotFound" });
-      }
-    } catch (e) {
-      toast.error(t('deepLink.installFailed', 'Installation failed'), String(e));
-      trackEvent("Error Occurred", { 
-        context: "deeplink_modpack_install", 
-        error_type: getErrorType(e) 
-      });
-    }
+    await handleModpackDeepLink(data.payload);
   } else if (data.type === 'authlib') {
-    invoke("add_authlib_server", { url: data.payload.url })
-      .then(() => {
-        window.dispatchEvent(new CustomEvent('authlib-servers-updated'));
-        alert(t('settings.authlib.addSuccess', { url: data.payload.url }));
-        trackEvent("Authlib Added", { type: "deeplink_authlib", api: sanitizeTrackingUrl(data.payload.url) });
-      })
-      .catch(err => {
-        alert(t('settings.authlib.addFailed', { error: String(err) }));
-        trackEvent("Error Occurred", { 
-          context: "deeplink_authlib", 
-          error_type: getErrorType(err), 
-          api: sanitizeTrackingUrl(data.payload.url) 
-        });
-      });
+    handleAuthlibDeepLink(data.payload.url);
   } else if (data.type === 'server') {
     router.push({
       path: '/servers',
-      query: { view_id: data.payload.id }
+      query: { view_id: data.payload.id },
     });
   }
 };
@@ -238,7 +271,7 @@ const handleDrop = async (e: DragEvent) => {
       const url = decodeURIComponent(match[1]);
       try {
         await invoke("add_authlib_server", { url: url.trim() });
-        window.dispatchEvent(new CustomEvent('authlib-servers-updated'));
+        globalThis.dispatchEvent(new CustomEvent('authlib-servers-updated'));
         alert(t('settings.authlib.addSuccess', { url }));
         trackEvent("Authlib Added", { type: "deeplink_authlib_drop", api: sanitizeTrackingUrl(url) });
       } catch (err) {
@@ -270,6 +303,7 @@ onUnmounted(() => {
   <TaskCenter />
   <TaskDetailModal />
   <NotificationCenter />
+  <AnnouncementCenter />
   <DeepLinkReceiveModal v-model:open="showDeepLinkModal" :data="incomingLinkData" @confirm="handleDeepLinkConfirm" />
   <Toaster />
   <DropInstallOverlay />

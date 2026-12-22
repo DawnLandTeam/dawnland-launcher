@@ -43,8 +43,20 @@ fn write_windows_manifest() -> std::io::Result<PathBuf> {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=DAWNLAND_RELEASE_BUILD");
+    if std::env::var_os("DAWNLAND_RELEASE_BUILD").is_some()
+        && std::env::var_os("CARGO_FEATURE_E2E").is_some()
+    {
+        eprintln!(
+            "error: the `e2e` Cargo feature must never be enabled when DAWNLAND_RELEASE_BUILD is set"
+        );
+        std::process::exit(1);
+    }
+
     println!("cargo:rerun-if-env-changed=APTABASE_KEY");
     println!("cargo:rerun-if-env-changed=APTABASE_URL");
+    println!("cargo:rerun-if-env-changed=VITE_WEB_BACKEND_URL");
+    println!("cargo:rerun-if-env-changed=VITE_WEB_BACKEND_FALLBACK_URL");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();

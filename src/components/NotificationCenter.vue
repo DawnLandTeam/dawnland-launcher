@@ -3,7 +3,9 @@ import { notificationStore } from '../composables/useNotificationStore';
 import { onClickOutside } from '@vueuse/core';
 import { Trash2, X, CheckCircle2, AlertCircle, Info } from '@lucide/vue';
 import { ref, computed } from 'vue';
+import { useI18n } from 'vue-i18n';
 
+const { t } = useI18n();
 const notifications = computed(() => notificationStore.notifications.value);
 const canClear = computed(() => notifications.value.some(n => n.status === 'read'));
 const centerRef = ref(null);
@@ -38,13 +40,13 @@ const formatTime = (ts: number) => {
     >
       <!-- Header -->
       <div class="flex items-center justify-between p-4 border-b border-black/10 dark:border-white/10 shrink-0">
-        <h3 class="font-semibold text-neutral-800 dark:text-neutral-200">通知中心</h3>
+        <h3 class="font-semibold text-neutral-800 dark:text-neutral-200">{{ t('notifications.title') }}</h3>
         <div class="flex items-center gap-2">
           <button 
             v-if="canClear"
             @click="notificationStore.clearExpired()"
             class="p-1.5 rounded-lg text-neutral-500 hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-200 hover:bg-black/10 dark:hover:bg-white/10 transition-colors"
-            title="清除已读通知"
+            :title="t('notifications.clearRead')"
           >
             <Trash2 class="w-4 h-4" />
           </button>
@@ -60,7 +62,7 @@ const formatTime = (ts: number) => {
       <!-- List -->
       <div class="flex-1 overflow-y-auto p-2 pb-4 space-y-2 minimal-scrollbar">
         <div v-if="notifications.length === 0" class="py-8 text-center text-sm text-neutral-500 dark:text-neutral-400">
-          暂无通知
+          {{ t('notifications.empty') }}
         </div>
         <div 
           v-for="notif in notifications" 
@@ -92,7 +94,7 @@ const formatTime = (ts: number) => {
           <button 
             @click="notificationStore.removeNotification(notif.id)"
             class="shrink-0 p-1 -mr-1 -mt-1 rounded-md opacity-0 group-hover:opacity-100 hover:bg-black/10 dark:hover:bg-white/10 text-neutral-400 transition-all absolute right-2 bottom-2 bg-white/50 dark:bg-black/50 backdrop-blur-sm"
-            title="删除"
+            :title="t('common.delete')"
           >
             <X class="w-3.5 h-3.5" />
           </button>

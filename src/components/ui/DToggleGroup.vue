@@ -23,6 +23,7 @@ const selectOption = (value: string | number) => {
     <button
       v-for="option in options"
       :key="option.value"
+      type="button"
       @click="selectOption(option.value)"
       role="radio"
       :aria-checked="modelValue === option.value"

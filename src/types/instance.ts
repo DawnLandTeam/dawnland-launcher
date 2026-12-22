@@ -3,6 +3,7 @@ export type InstanceStatus =
   | 'running'
   | 'installing'
   | 'cancellingInstall'
+  | 'installFailed'
   | 'updating'
   | 'cancellingUpdate';
 
@@ -69,11 +70,12 @@ export const INSTANCE_STATUS_LABELS: Record<InstanceStatus, string> = {
   running: 'instances.running',
   installing: 'instances.installing',
   cancellingInstall: 'instances.cancellingInstall',
+  installFailed: 'instances.installFailed',
   updating: 'instances.updating',
   cancellingUpdate: 'instances.cancellingUpdate',
 };
 
-export function getInstanceStatusLabel(status: InstanceStatus | string | undefined | null): string {
+export function getInstanceStatusLabel(status: InstanceStatus | (string & {}) | undefined | null): string {
   if (!status) return '';
   return (INSTANCE_STATUS_LABELS as Record<string, string>)[status] || '';
 }

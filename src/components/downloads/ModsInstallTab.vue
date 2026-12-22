@@ -286,11 +286,11 @@ const getValidMcVersions = (f: UnifiedModFile): string[] => {
 
 const getLoaderName = (f: UnifiedModFile) => {
   const versions = f.mc_versions || [];
-  const lowerVers = versions.map(v => v.toLowerCase());
-  if (lowerVers.includes('forge')) return 'Forge';
-  if (lowerVers.includes('neoforge')) return 'NeoForge';
-  if (lowerVers.includes('fabric')) return 'Fabric';
-  if (lowerVers.includes('quilt')) return 'Quilt';
+  const lowerVers = new Set(versions.map(v => v.toLowerCase()));
+  if (lowerVers.has('forge')) return 'Forge';
+  if (lowerVers.has('neoforge')) return 'NeoForge';
+  if (lowerVers.has('fabric')) return 'Fabric';
+  if (lowerVers.has('quilt')) return 'Quilt';
   return 'Unknown';
 };
 
@@ -433,7 +433,7 @@ async function performSearch(isLoadMore = false) {
     };
 
     if (args.mcVersions.length > 0 && args.loaders.length === 0) {
-      toast.error("查询受限", "在使用游戏版本进行精确过滤时，必须同时选择至少一个模组加载器 (Mod Loader)", { transient: true });
+      toast.error(t('downloads.queryRestrictedTitle'), t('downloads.queryRestrictedDesc'), { transient: true });
       if (!isLoadMore) hasSearched.value = false;
       return;
     }
@@ -827,7 +827,7 @@ onUnmounted(() => {
       <!-- Loading State (Initial Search) -->
       <div v-if="isSearching && searchResults.length === 0" class="py-20 flex flex-col items-center justify-center text-neutral-500 dark:text-zinc-400">
         <Loader2 class="h-10 w-10 animate-spin text-emerald-600 dark:text-emerald-500 mb-4 drop-shadow-sm" />
-        <p class="text-sm font-medium animate-pulse">{{ $t('install.loading', '加载中...') }}</p>
+        <p class="text-sm font-medium animate-pulse">{{ $t('install.loading') }}</p>
       </div>
 
       <!-- Search Results -->
@@ -918,7 +918,7 @@ onUnmounted(() => {
           <!-- Version Selector -->
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div class="space-y-2">
-              <label class="text-sm font-medium text-neutral-700 dark:text-neutral-300">游戏版本 (MC Version)</label>
+              <span class="block text-sm font-medium text-neutral-700 dark:text-neutral-300">{{ $t('downloads.mcVersion') }}</span>
               <DSelect
                 v-model="selectedGroupVersion"
                 :options="mcVersionOptions"
@@ -926,7 +926,7 @@ onUnmounted(() => {
               />
             </div>
             <div class="space-y-2">
-              <label class="text-sm font-medium text-neutral-700 dark:text-neutral-300">{{ $t('downloads.modFileVersion') }}</label>
+              <span class="block text-sm font-medium text-neutral-700 dark:text-neutral-300">{{ $t('downloads.modFileVersion') }}</span>
               <DSelect
                 v-model="selectedFileId"
                 :options="filteredFileOptions"
@@ -949,7 +949,7 @@ onUnmounted(() => {
             </div>
             
             <div v-else-if="pendingDependencies.length > 0" class="space-y-2">
-              <label class="text-sm font-medium text-neutral-700 dark:text-neutral-300">{{ $t('downloads.detectedDependencies') }}</label>
+              <span class="block text-sm font-medium text-neutral-700 dark:text-neutral-300">{{ $t('downloads.detectedDependencies') }}</span>
               <div class="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800/50 rounded-lg p-3 space-y-2 max-h-40 overflow-y-auto">
                 <div v-for="dep in pendingDependencies" :key="dep.project_id" class="flex items-center gap-2 text-sm text-amber-800 dark:text-amber-300">
                   <Info class="h-4 w-4 shrink-0" />

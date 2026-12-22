@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, nextTick } from 'vue';
+import { ref, watch, onMounted, onUnmounted, nextTick } from 'vue';
 
 export interface TooltipProps {
   content?: string;
@@ -33,8 +33,8 @@ const calculatePosition = () => {
   const offset = 8;
   const viewportPadding = 8;
 
-  const winWidth = typeof window !== 'undefined' ? (window.innerWidth || 1024) : 1024;
-  const winHeight = typeof window !== 'undefined' ? (window.innerHeight || 768) : 768;
+  const winWidth = globalThis.window === undefined ? 1024 : (globalThis.window.innerWidth || 1024);
+  const winHeight = globalThis.window === undefined ? 768 : (globalThis.window.innerHeight || 768);
 
   let top = 0;
   let left = 0;
@@ -105,6 +105,29 @@ const hide = () => {
   isPositioned.value = false;
 };
 
+watch(
+  () => props.disabled,
+  (disabled) => {
+    if (disabled) {
+      hide();
+    }
+  },
+);
+
+const handleFocusIn = (event: FocusEvent) => {
+  const target = event.target as HTMLElement | null;
+  if (target) {
+    try {
+      if (!target.matches(':focus-visible')) {
+        return;
+      }
+    } catch {
+      // Fallback in environments where :focus-visible selector is unsupported
+    }
+  }
+  show();
+};
+
 const handleWindowUpdate = () => {
   if (isVisible.value) {
     calculatePosition();
@@ -112,14 +135,14 @@ const handleWindowUpdate = () => {
 };
 
 onMounted(() => {
-  window.addEventListener('resize', handleWindowUpdate, { passive: true });
-  window.addEventListener('scroll', handleWindowUpdate, { capture: true, passive: true });
+  globalThis.addEventListener('resize', handleWindowUpdate, { passive: true });
+  globalThis.addEventListener('scroll', handleWindowUpdate, { capture: true, passive: true });
 });
 
 onUnmounted(() => {
   if (timer) clearTimeout(timer);
-  window.removeEventListener('resize', handleWindowUpdate);
-  window.removeEventListener('scroll', handleWindowUpdate, true);
+  globalThis.removeEventListener('resize', handleWindowUpdate);
+  globalThis.removeEventListener('scroll', handleWindowUpdate, true);
 });
 </script>
 
@@ -129,7 +152,8 @@ onUnmounted(() => {
     class="inline-flex items-center"
     @mouseenter="show"
     @mouseleave="hide"
-    @focusin="show"
+    @mousedown="hide"
+    @focusin="handleFocusIn"
     @focusout="hide"
   >
     <slot />
@@ -149,7 +173,7 @@ onUnmounted(() => {
         ref="tooltipRef"
         role="tooltip"
         :class="[
-          'fixed z-[9999] pointer-events-none rounded-lg px-3 py-2 text-xs font-normal leading-relaxed text-zinc-100 dark:text-zinc-100 bg-zinc-900/95 dark:bg-zinc-800/95 backdrop-blur-md border border-white/10 dark:border-white/10 shadow-xl break-words',
+          'fixed z-[100000] pointer-events-none rounded-lg px-3 py-2 text-xs font-normal leading-relaxed text-neutral-800 dark:text-zinc-100 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md border border-black/10 dark:border-white/10 shadow-lg dark:shadow-xl break-words',
           maxWidth,
           isPositioned ? 'opacity-100' : 'opacity-0'
         ]"

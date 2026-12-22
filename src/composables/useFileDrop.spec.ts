@@ -59,7 +59,7 @@ describe('useFileDrop helpers & state', () => {
 
   it('finds [data-drop-instance-id] ancestor via elementFromPoint', () => {
     const card = document.createElement('div');
-    card.setAttribute('data-drop-instance-id', 'fabric-1.20.1');
+    card.dataset.dropInstanceId = 'fabric-1.20.1';
     const innerSpan = document.createElement('span');
     card.appendChild(innerSpan);
     document.body.appendChild(card);
@@ -79,12 +79,12 @@ describe('useFileDrop helpers & state', () => {
 
   it('updates drag state and invokes drop callback across enter/over/drop events', async () => {
     const card = document.createElement('div');
-    card.setAttribute('data-drop-instance-id', 'neoforge-1.21.1');
+    card.dataset.dropInstanceId = 'neoforge-1.21.1';
     document.body.appendChild(card);
 
     const inspectedSample: InspectedDropFile[] = [
       {
-        path: 'C:\\mods\\sodium.jar',
+        path: String.raw`C:\mods\sodium.jar`,
         filename: 'sodium.jar',
         size: 1024,
         isDir: false,
@@ -114,7 +114,7 @@ describe('useFileDrop helpers & state', () => {
 
       await handleDragDropPayload({
         type: 'enter',
-        paths: ['C:\\mods\\sodium.jar'],
+        paths: [String.raw`C:\mods\sodium.jar`],
         position: { x: 10, y: 20 },
       } as never);
 
@@ -125,7 +125,7 @@ describe('useFileDrop helpers & state', () => {
 
       await handleDragDropPayload({
         type: 'drop',
-        paths: ['C:\\mods\\sodium.jar'],
+        paths: [String.raw`C:\mods\sodium.jar`],
         position: { x: 10, y: 20 },
       } as never);
 
@@ -149,7 +149,7 @@ describe('useFileDrop helpers & state', () => {
     const listener = (e: Event) => {
       received.push((e as CustomEvent<InstanceAssetsUpdatedDetail>).detail);
     };
-    window.addEventListener(INSTANCE_ASSETS_UPDATED_EVENT, listener);
+    globalThis.addEventListener(INSTANCE_ASSETS_UPDATED_EVENT, listener);
     try {
       emitInstanceAssetsUpdated('fabric-1.20.1', ['Mod', 'ShaderPack']);
       expect(received).toEqual([
@@ -159,7 +159,7 @@ describe('useFileDrop helpers & state', () => {
         },
       ]);
     } finally {
-      window.removeEventListener(INSTANCE_ASSETS_UPDATED_EVENT, listener);
+      globalThis.removeEventListener(INSTANCE_ASSETS_UPDATED_EVENT, listener);
     }
   });
 
@@ -187,5 +187,44 @@ describe('useFileDrop helpers & state', () => {
 
     expect(unlistenMock).toHaveBeenCalledTimes(1);
     spy.mockRestore();
+  });
+
+  it('imports dropped files and emits instance-assets-updated event for succeeded items', async () => {
+    mockInvoke.mockResolvedValueOnce({
+      succeeded: [
+        { path: 'a.jar', kind: 'Mod' },
+        { path: 'b.zip', kind: 'ResourcePack' },
+      ],
+      failed: [],
+      skipped: [],
+    });
+
+    const events: InstanceAssetsUpdatedDetail[] = [];
+    const listener = (e: Event) => {
+      events.push((e as CustomEvent<InstanceAssetsUpdatedDetail>).detail);
+    };
+    globalThis.addEventListener(INSTANCE_ASSETS_UPDATED_EVENT, listener);
+    try {
+      const { importFilesToInstance } = useFileDrop();
+      const report = await importFilesToInstance('inst-drop', [
+        { path: 'a.jar', filename: 'a.jar', size: 1, isDir: false, kind: 'Mod' },
+        { path: 'b.unknown', filename: 'b.unknown', size: 1, isDir: false, kind: 'Unknown' },
+      ]);
+      expect(report.succeeded).toHaveLength(2);
+      expect(mockInvoke).toHaveBeenCalledWith('import_dropped_files_to_instance', {
+        instanceId: 'inst-drop',
+        items: [
+          { path: 'a.jar', kindOverride: 'Mod' },
+          { path: 'b.unknown', kindOverride: null },
+        ],
+        targetWorld: null,
+        overwrite: false,
+      });
+      expect(events).toEqual([
+        { instanceId: 'inst-drop', kinds: ['Mod', 'ResourcePack'] },
+      ]);
+    } finally {
+      globalThis.removeEventListener(INSTANCE_ASSETS_UPDATED_EVENT, listener);
+    }
   });
 });

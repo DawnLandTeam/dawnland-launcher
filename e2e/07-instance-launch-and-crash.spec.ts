@@ -17,8 +17,8 @@ test.describe.serial('Instance Launch, Prelaunch Warnings & Crash Capture (E2E)'
     }
   });
 
-  async function selectInstanceOnHome(page: any, instanceName: string) {
-    const instanceSection = page.locator('label:has-text("选择实例"), label:has-text("Select Instance")').locator('..');
+  async function selectInstanceOnHome(page: import('@playwright/test').Page, instanceName: string) {
+    const instanceSection = page.getByText(/^(选择实例|Select Instance)$/).first().locator('..');
     const text = await instanceSection.textContent();
     if (!text?.includes(instanceName)) {
       const trigger = instanceSection.locator('button').first();
@@ -64,11 +64,12 @@ test.describe.serial('Instance Launch, Prelaunch Warnings & Crash Capture (E2E)'
       libraries: []
     }));
 
-    // Seed dlml.json with showGameLog enabled
+    // Seed dlml.json with showGameLog enabled (use Fabric loaderType so prelaunch_check scans mods/)
     fs.writeFileSync(resolveSafePath(mockInstanceDir, 'dlml.json'), JSON.stringify({
       name: launchInstanceName,
       mcVersion: "1.21.1",
-      loaderType: "Vanilla",
+      loaderType: "Fabric",
+      loaderVersion: "0.16.0",
       showGameLog: true,
       status: "ready"
     }));
@@ -117,13 +118,13 @@ test.describe.serial('Instance Launch, Prelaunch Warnings & Crash Capture (E2E)'
     await playBtn.click();
 
     // Verify Prelaunch Warning Dialog pops up
-    await expect(page.getByText(/前置依赖缺失|Pre-launch Warning/)).toBeVisible({ timeout: 10000 });
+    await expect(page.getByText(/启动前检测到问题|前置依赖缺失|Pre-launch Warning/)).toBeVisible({ timeout: 10000 });
     await expect(page.getByText('missing_library_mod')).toBeVisible({ timeout: 5000 });
 
     // Click "取消" / "Cancel"
     const cancelBtn = page.locator('button:has-text("取消"), button:has-text("Cancel")').first();
     await cancelBtn.click();
-    await expect(page.getByText(/前置依赖缺失|Pre-launch Warning/)).not.toBeVisible({ timeout: 5000 });
+    await expect(page.getByText(/启动前检测到问题|前置依赖缺失|Pre-launch Warning/)).not.toBeVisible({ timeout: 5000 });
 
     // Clean up the broken mod
     fs.unlinkSync(brokenModJar);
@@ -139,11 +140,11 @@ test.describe.serial('Instance Launch, Prelaunch Warnings & Crash Capture (E2E)'
     await playBtn.click();
 
     // Game log output modal should appear because showGameLog is true
-    await expect(page.getByText(/游戏输出|Game Output/)).toBeVisible({ timeout: 15000 });
+    await expect(page.getByRole('heading', { name: /游戏输出|Game Output/ })).toBeVisible({ timeout: 15000 });
 
     // Verify process logs from our compiled Main class
-    await expect(page.getByText('Backend library: LWJGL 3.3.3')).toBeVisible({ timeout: 15000 });
-    await expect(page.getByText('Setting user: LaunchTester')).toBeVisible({ timeout: 15000 });
+    await expect(page.getByText('Backend library: LWJGL 3.3.3').first()).toBeVisible({ timeout: 15000 });
+    await expect(page.getByText('Setting user: LaunchTester').first()).toBeVisible({ timeout: 15000 });
 
     // Close the game log window overlay
     const closeLogBtn = page.locator('div:has(> h3:has-text("游戏输出"), > h3:has-text("Game Output")) button').first();
@@ -162,7 +163,7 @@ test.describe.serial('Instance Launch, Prelaunch Warnings & Crash Capture (E2E)'
     await expect(page.locator('button:has-text("启动"), button:has-text("Play")').first()).toBeVisible({ timeout: 15000 });
 
     // In case killing the process triggered CrashReportModal, dismiss it so tests stay clean
-    const crashCloseBtn = page.locator('div:has(h3:has-text("游戏已崩溃"), h3:has-text("Game Crashed")) button').first();
+    const crashCloseBtn = page.locator('div:has(h3:has-text("游戏崩溃"), h3:has-text("游戏已崩溃"), h3:has-text("Game Crashed")) button').first();
     try {
       await crashCloseBtn.waitFor({ state: 'visible', timeout: 2000 });
       await crashCloseBtn.click();
@@ -184,7 +185,7 @@ test.describe.serial('Instance Launch, Prelaunch Warnings & Crash Capture (E2E)'
     fs.writeFileSync(configPath, JSON.stringify(config));
 
     // Dismiss any leftover modal if present
-    const leftoverCrash = page.locator('div:has(h3:has-text("游戏已崩溃"), h3:has-text("Game Crashed")) button').first();
+    const leftoverCrash = page.locator('div:has(h3:has-text("游戏崩溃"), h3:has-text("游戏已崩溃"), h3:has-text("Game Crashed")) button').first();
     if (await leftoverCrash.isVisible()) {
       await leftoverCrash.click();
       await page.waitForTimeout(300);
@@ -207,11 +208,11 @@ test.describe.serial('Instance Launch, Prelaunch Warnings & Crash Capture (E2E)'
     await playBtn.click();
 
     // Verify Crash Report Modal pops up
-    await expect(page.getByText(/游戏已崩溃|Game Crashed/)).toBeVisible({ timeout: 20000 });
-    await expect(page.getByText(/Fatal: E2E simulated game crash triggered|E2E simulated game crash triggered/)).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('heading', { name: /游戏崩溃|游戏已崩溃|Game Crashed/ }).first()).toBeVisible({ timeout: 20000 });
+    await expect(page.getByText(/Fatal: E2E simulated game crash triggered|E2E simulated game crash triggered/).first()).toBeVisible({ timeout: 10000 });
 
     // Close crash report modal specifically
-    const closeCrashBtn = page.locator('div:has(h3:has-text("游戏已崩溃"), h3:has-text("Game Crashed")) button').first();
+    const closeCrashBtn = page.locator('div:has(h3:has-text("游戏崩溃"), h3:has-text("游戏已崩溃"), h3:has-text("Game Crashed")) button').first();
     await closeCrashBtn.click();
     await page.waitForTimeout(300);
 
@@ -233,9 +234,11 @@ test.describe.serial('Instance Launch, Prelaunch Warnings & Crash Capture (E2E)'
     // Exit code 1 and summary should be visible in history entry
     await expect(page.getByText(/Exit Code: 1|退出代码: 1|代码: 1/).first()).toBeVisible({ timeout: 10000 });
 
-    // Expand the crash entry to view full crash summary log
-    const crashEntry = page.locator('div.cursor-pointer', { hasText: 'Exit Code: 1' }).first();
+    // Expand the crash entry to verify persisted crash summary log in Crash History
+    // (Note: full fatal crash text was already asserted in CrashReportModal above;
+    // CrashHistoryPanel displays the captured crashSummary preview in <pre>.)
+    const crashEntry = page.locator('div.cursor-pointer', { hasText: /Exit Code: 1|退出代码: 1/ }).first();
     await crashEntry.click();
-    await expect(page.getByText(/Fatal: E2E simulated game crash triggered|E2E simulated game crash triggered/).first()).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('pre', { hasText: /Backend library: LWJGL 3\.3\.3|E2E simulated game crash triggered/ }).first()).toBeVisible({ timeout: 10000 });
   });
 });

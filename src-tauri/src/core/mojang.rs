@@ -944,28 +944,28 @@ pub async fn install_vanilla_version(
         return Err("Invalid instance name or Minecraft version".to_string());
     }
 
+    let Some(_startup_guard) = task_manager.try_start_instance_install(&instance_id) else {
+        return Err(format!("CONFLICTING_TASK:{}", instance_id));
+    };
+
+    let is_dep = is_dependency.unwrap_or(false);
+    crate::core::mod_loader::ensure_instance_install_allowed(
+        &app,
+        &task_manager,
+        &instance_id,
+        !is_dep,
+    )
+    .await?;
+
     // Pre-create instance directory and dlml.json so frontend can detect it immediately
     let base_dir = crate::core::mojang::get_minecraft_base();
-    let version_dir = if is_dependency.unwrap_or(false) {
+    let version_dir = if is_dep {
         crate::core::mojang::get_dawnland_cache().join(&version_id)
     } else {
-        let dir = base_dir.join("versions").join(&instance_id);
-        if dir.exists() {
-            return Err(format!("Instance with name '{}' already exists", instance_id));
-        }
-        dir
+        base_dir.join("versions").join(&instance_id)
     };
-    let _startup_guard = task_manager.start_instance_install(&instance_id);
-    let dir_existed = version_dir.exists();
-    let config_path = version_dir.join("dlml.json");
-    let config_existed = config_path.exists();
-    let _ = tokio::fs::create_dir_all(&version_dir).await;
-    let mut pre_config = crate::core::launcher::InstanceConfig {
-        hidden: is_dependency.unwrap_or(false),
-        ..Default::default()
-    };
-    pre_config.set_status(crate::core::launcher::InstanceStatus::Installing);
-    crate::core::launcher::write_instance_config_atomic(&config_path, &pre_config).await?;
+    let (dir_existed, config_existed, previous_status) =
+        crate::core::launcher::prepare_fresh_install_dir(&version_dir, &instance_id, is_dep).await?;
 
     let task = InstallVanillaTask {
         options: VanillaInstallOptions {
@@ -995,6 +995,7 @@ pub async fn install_vanilla_version(
                 dir_existed,
                 config_existed,
                 false,
+                previous_status,
             )
             .await;
             return Err(e.to_string());

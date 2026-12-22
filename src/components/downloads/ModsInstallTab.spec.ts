@@ -49,9 +49,15 @@ vi.mock('../../composables/useInstances', () => ({
 }));
 
 class MockIntersectionObserver {
-  observe() {}
-  disconnect() {}
-  unobserve() {}
+  observe() {
+    // Mock no-op
+  }
+  disconnect() {
+    // Mock no-op
+  }
+  unobserve() {
+    // Mock no-op
+  }
 }
 
 const litematicaProject: EnrichedModProject = {

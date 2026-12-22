@@ -1,6 +1,9 @@
 import { onMounted, onUnmounted } from 'vue';
+import { createLogger } from '../utils/logger';
 
-export type TaskStatus = 'Completed' | 'Failed' | 'Cancelled' | string;
+export type TaskStatus = 'Completed' | 'Failed' | 'Cancelled' | (string & {});
+
+const logger = createLogger('useTaskStatusReload');
 
 export function useTaskStatusReload(reloadFn: () => void | Promise<void>) {
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -11,7 +14,11 @@ export function useTaskStatusReload(reloadFn: () => void | Promise<void>) {
     }
     debounceTimer = setTimeout(() => {
       debounceTimer = null;
-      reloadFn();
+      void Promise.resolve()
+        .then(() => reloadFn())
+        .catch((err: unknown) => {
+          logger.warn('Debounced reload failed:', err);
+        });
     }, 250);
   };
 
@@ -28,8 +35,8 @@ export function useTaskStatusReload(reloadFn: () => void | Promise<void>) {
   };
 
   onMounted(() => {
-    window.addEventListener('task-status-changed', handleTaskStatusChanged);
-    window.addEventListener('instances-changed', handleInstancesChanged);
+    globalThis.addEventListener('task-status-changed', handleTaskStatusChanged);
+    globalThis.addEventListener('instances-changed', handleInstancesChanged);
   });
 
   onUnmounted(() => {
@@ -37,7 +44,7 @@ export function useTaskStatusReload(reloadFn: () => void | Promise<void>) {
       clearTimeout(debounceTimer);
       debounceTimer = null;
     }
-    window.removeEventListener('task-status-changed', handleTaskStatusChanged);
-    window.removeEventListener('instances-changed', handleInstancesChanged);
+    globalThis.removeEventListener('task-status-changed', handleTaskStatusChanged);
+    globalThis.removeEventListener('instances-changed', handleInstancesChanged);
   });
 }

@@ -26,7 +26,7 @@ describe('unified frontend logger', () => {
     registerLogUiSink(null);
     __resetLoggerForTest();
     vi.useRealTimers();
-    const win = window as unknown as Record<string, unknown>;
+    const win = globalThis as unknown as Record<string, unknown>;
     delete win.__TAURI_INTERNALS__;
   });
 
@@ -143,7 +143,7 @@ describe('unified frontend logger', () => {
     await __flushLoggerForTest();
     expect(invoke).not.toHaveBeenCalled();
 
-    const win = window as unknown as Record<string, unknown>;
+    const win = globalThis as unknown as Record<string, unknown>;
     win.__TAURI_INTERNALS__ = {};
     vi.mocked(invoke).mockRejectedValueOnce(new Error('IPC channel closed'));
 

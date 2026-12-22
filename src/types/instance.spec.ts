@@ -23,6 +23,9 @@ describe('instance state machine helpers', () => {
 
     expect(isInstanceBusy({ status: 'installing' })).toBe(true);
     expect(isInstanceBusy({ status: 'cancellingInstall' })).toBe(true);
+    expect(isInstanceBusy({ status: 'installFailed' })).toBe(false);
+    expect(isInstanceRunning({ status: 'installFailed' })).toBe(false);
+    expect(isInstanceReady({ status: 'installFailed' })).toBe(false);
     expect(isInstanceBusy({ status: 'updating' })).toBe(true);
     expect(isInstanceBusy({ status: 'cancellingUpdate' })).toBe(true);
   });
@@ -33,6 +36,7 @@ describe('instance state machine helpers', () => {
       'running',
       'installing',
       'cancellingInstall',
+      'installFailed',
       'updating',
       'cancellingUpdate',
     ];
@@ -45,6 +49,7 @@ describe('instance state machine helpers', () => {
     expect(INSTANCE_STATUS_LABELS.running).toBe('instances.running');
     expect(INSTANCE_STATUS_LABELS.installing).toBe('instances.installing');
     expect(INSTANCE_STATUS_LABELS.cancellingInstall).toBe('instances.cancellingInstall');
+    expect(INSTANCE_STATUS_LABELS.installFailed).toBe('instances.installFailed');
     expect(INSTANCE_STATUS_LABELS.updating).toBe('instances.updating');
     expect(INSTANCE_STATUS_LABELS.cancellingUpdate).toBe('instances.cancellingUpdate');
   });

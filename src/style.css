@@ -14,20 +14,6 @@ body {
   font-family: Inter, system-ui, -apple-system, sans-serif;
 }
 
-/* Marquee animation for notice bar */
-@keyframes marquee {
-  0% {
-    transform: translateX(0);
-  }
-  100% {
-    transform: translateX(-50%);
-  }
-}
-
-.animate-marquee {
-  animation: marquee 30s linear infinite;
-}
-
 /* Native drag region for Tauri - tells OS this is the title bar */
 .region-drag {
   -webkit-app-region: drag;

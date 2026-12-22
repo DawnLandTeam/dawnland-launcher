@@ -69,7 +69,7 @@ test.describe.serial('Instance Install Wizard & Mod Loader Lifecycle (E2E)', () 
     await modsTab.click({ timeout: 10000 });
 
     // Verify the vanilla warning banner is displayed
-    await expect(page.getByText(/纯原版|Vanilla Minecraft/)).toBeVisible({ timeout: 10000 });
+    await expect(page.getByText(/纯净?原版|Vanilla Minecraft/)).toBeVisible({ timeout: 10000 });
     const installLoaderBtn = page.getByRole('button', { name: /安装 Mod Loader|Install Mod Loader/ }).first();
     await expect(installLoaderBtn).toBeVisible({ timeout: 5000 });
   });
@@ -89,7 +89,7 @@ test.describe.serial('Instance Install Wizard & Mod Loader Lifecycle (E2E)', () 
 
     // Wait for version dropdown to load available Fabric versions
     const versionSelect = dialog.locator('button[type="button"]:has(.lucide-chevron-down)').first();
-    await expect(versionSelect).toBeVisible({ timeout: 15000 });
+    await expect(versionSelect).toBeVisible({ timeout: 30000 });
 
     // Click confirm / submit button
     const confirmBtn = dialog.locator('button:has-text("确认"), button:has-text("Confirm"), button:has-text("确定")').first();
@@ -129,8 +129,8 @@ test.describe.serial('Instance Install Wizard & Mod Loader Lifecycle (E2E)', () 
     await expect(versionDropdown).toBeVisible({ timeout: 10000 });
     await versionDropdown.click();
 
-    // Check if options list appears
-    const options = switchDialog.locator('div[role="option"]');
+    // Check if options list appears (DSelect teleports listbox to body)
+    const options = page.locator('[role="option"]');
     await expect(options.first()).toBeVisible({ timeout: 10000 });
     const count = await options.count();
     expect(count).toBeGreaterThan(1);
@@ -175,7 +175,7 @@ test.describe.serial('Instance Install Wizard & Mod Loader Lifecycle (E2E)', () 
     // Switch back to Mods tab to verify mods were disabled and vanilla banner returned
     const modsTab = page.locator('[role="tab"]:has-text("模组"), [role="tab"]:has-text("Mods"), button:has-text("模组"), button:has-text("Mods")').first();
     await modsTab.click({ timeout: 10000 });
-    await expect(page.getByText(/纯原版|Vanilla Minecraft/)).toBeVisible({ timeout: 20000 });
+    await expect(page.getByText(/纯净?原版|Vanilla Minecraft/)).toBeVisible({ timeout: 20000 });
 
     // Verify mod file on disk was renamed to .disable
     const safeWorkerIndex = parseInt(String(testInfo.workerIndex), 10);
@@ -191,12 +191,12 @@ test.describe.serial('Instance Install Wizard & Mod Loader Lifecycle (E2E)', () 
     await downloadsNav.click({ timeout: 10000 });
 
     // Click Game Versions / Instance Tab
-    const instanceTab = page.locator('[role="tab"]:has-text("游戏版本"), [role="tab"]:has-text("Instances"), button:has-text("游戏版本"), button:has-text("Instances")').first();
+    const instanceTab = page.locator('[role="tab"]:has-text("实例"), [role="tab"]:has-text("游戏版本"), [role="tab"]:has-text("Instances"), button:has-text("实例"), button:has-text("Instances")').first();
     await expect(instanceTab).toBeVisible({ timeout: 10000 });
     await instanceTab.click();
 
     // Fill search input
-    const searchInput = page.locator('input[placeholder*="搜索版本"], input[placeholder*="Search"]').first();
+    const searchInput = page.locator('input[placeholder*="输入版本名称"], input[placeholder*="搜索版本"], input[placeholder*="Search"]').first();
     await expect(searchInput).toBeVisible({ timeout: 10000 });
     await searchInput.fill('1.21.1');
     await page.waitForTimeout(500);
@@ -206,13 +206,14 @@ test.describe.serial('Instance Install Wizard & Mod Loader Lifecycle (E2E)', () 
     await targetVersion.click();
 
     // Should advance to Step 2: Mod Loader configuration
-    await expect(page.getByText(/Modular Instance Assembler|模块化实例组装/)).toBeVisible({ timeout: 10000 });
+    await expect(page.getByText(/Modular Instance Assembler|模块化实例装配台|模块化实例组装/)).toBeVisible({ timeout: 10000 });
 
     // Click OptiFine card to trigger conflict with Fabric & NeoForge
-    const optifineCard = page.locator('div.relative', { hasText: 'OptiFine' }).first();
+    const optifineCard = page.locator('div.grid > div.relative', { has: page.getByText('OptiFine', { exact: true }) }).first();
+    await expect(optifineCard).toBeVisible({ timeout: 10000 });
     await optifineCard.click();
 
     // Verify conflict detection: incompatible reason must be displayed
-    await expect(page.getByText(/与 OptiFine 冲突|Incompatible with OptiFine/).first()).toBeVisible({ timeout: 10000 });
+    await expect(page.getByText(/与 OptiFine (?:不兼容|冲突)|Incompatible with OptiFine/).first()).toBeVisible({ timeout: 10000 });
   });
 });

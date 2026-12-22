@@ -53,6 +53,14 @@ pub struct InstanceProcessHandle {
 
 pub struct RunningInstances(pub Arc<Mutex<HashMap<String, InstanceProcessHandle>>>);
 
+static AUTHLIB_INJECTOR_LOCK: std::sync::LazyLock<Mutex<()>> =
+    std::sync::LazyLock::new(|| Mutex::new(()));
+
+/// Coordinates instance launch startup (shared read lock) with portable JDK deletion
+/// (exclusive write lock) so a JDK cannot be removed while a launch is resolving or spawning it.
+pub(crate) static LAUNCH_STARTUP_LOCK: std::sync::LazyLock<tokio::sync::RwLock<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::RwLock::new(()));
+
 impl RunningInstances {
     /// Checks if an instance is running, and validates that the PID is actually still alive in the OS.
     /// If the process has already exited or crashed, it automatically purges the stale entry.
@@ -100,6 +108,36 @@ impl RunningInstances {
     /// Returns true if at least one tracked game process is still alive.
     pub async fn has_running_instances(&self) -> bool {
         !self.get_running_instances().await.is_empty()
+    }
+
+    /// Returns canonicalized executable paths for all currently alive tracked game processes.
+    pub async fn get_running_java_paths(&self) -> Vec<PathBuf> {
+        let mut map = self.0.lock().await;
+        let pids: Vec<(String, u32)> = map.iter().map(|(k, v)| (k.clone(), v.pid)).collect();
+        let mut dead = Vec::new();
+        let mut exe_paths = Vec::new();
+        if !pids.is_empty() {
+            let pid_objs: Vec<sysinfo::Pid> =
+                pids.iter().map(|(_, p)| sysinfo::Pid::from_u32(*p)).collect();
+            let mut sys = sysinfo::System::new();
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&pid_objs), true);
+            for (name, pid) in pids {
+                match sys.process(sysinfo::Pid::from_u32(pid)) {
+                    Some(proc_info) if pid > 0 => {
+                        if let Some(exe) = proc_info.exe() {
+                            exe_paths.push(exe.to_path_buf());
+                        }
+                    }
+                    _ => {
+                        dead.push(name);
+                    }
+                }
+            }
+        }
+        for name in dead {
+            map.remove(&name);
+        }
+        exe_paths
     }
 
     /// Removes the instance entry only if it still belongs to `launch_flag`.
@@ -838,6 +876,9 @@ impl InstanceConfig {
             "is_updating",
             "isCancelling",
             "is_cancelling",
+            "installFailed",
+            "install_failed",
+            "installFailedHiddenCompat",
         ] {
             if self.extra.remove(*key).is_some() {
                 removed = true;
@@ -846,9 +887,22 @@ impl InstanceConfig {
         removed
     }
 
-    /// Migrates any legacy status flags in `extra` to `status` if `status` is `Ready`,
-    /// and removes them from `extra` so they are not preserved in serialized JSON.
+    /// Migrates any legacy status flags or compatibility markers in `extra` to `status`,
+    /// and removes them from `extra` so they are not preserved directly in memory.
     pub fn cleanup_legacy_status_fields(&mut self) -> bool {
+        let persisted_install_failed = self
+            .extra
+            .remove("installFailed")
+            .or_else(|| self.extra.remove("install_failed"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let hidden_from_install_failed_compat = self
+            .extra
+            .remove("installFailedHiddenCompat")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
         let legacy_cancelling = self
             .extra
             .remove("isCancelling")
@@ -872,7 +926,12 @@ impl InstanceConfig {
 
         let had_active_legacy_flags = legacy_cancelling || legacy_updating || legacy_installing;
 
-        if self.status == InstanceStatus::Ready && had_active_legacy_flags {
+        if persisted_install_failed {
+            self.status = InstanceStatus::InstallFailed;
+            if hidden_from_install_failed_compat {
+                self.hidden = false;
+            }
+        } else if self.status == InstanceStatus::Ready && had_active_legacy_flags {
             if legacy_cancelling {
                 if legacy_updating {
                     self.status = InstanceStatus::CancellingUpdate;
@@ -888,7 +947,10 @@ impl InstanceConfig {
 
         let removed_others = self.remove_legacy_status_fields();
 
-        had_active_legacy_flags || removed_others
+        persisted_install_failed
+            || hidden_from_install_failed_compat
+            || had_active_legacy_flags
+            || removed_others
     }
 
     /// Checks if a raw JSON string contains any legacy status field keys or legacy "idle" status value.
@@ -953,11 +1015,31 @@ static INSTANCE_CONFIG_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// Atomically commits instance config to disk via temporary file and atomic rename.
+///
+/// Persists `InstanceStatus::InstallFailed` using backward-compatible fields
+/// (`"status": "installing"`, `"hidden": true`, `"installFailed": true`) so older clients
+/// that map unknown status strings to `Ready` cannot show or launch an incomplete install.
 pub async fn write_instance_config_atomic(
     config_path: &Path,
     config: &InstanceConfig,
 ) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(config)
+    let mut persisted = config.clone();
+    persisted.remove_legacy_status_fields();
+    if persisted.status == InstanceStatus::InstallFailed {
+        persisted.status = InstanceStatus::Installing;
+        persisted
+            .extra
+            .insert("installFailed".to_string(), serde_json::Value::Bool(true));
+        if !persisted.hidden {
+            persisted.hidden = true;
+            persisted.extra.insert(
+                "installFailedHiddenCompat".to_string(),
+                serde_json::Value::Bool(true),
+            );
+        }
+    }
+
+    let json = serde_json::to_string_pretty(&persisted)
         .map_err(|e| format!("Failed to serialize instance config: {}", e))?;
     crate::core::fs_utils::write_file_atomic(config_path, json.as_bytes())
         .await
@@ -1052,9 +1134,7 @@ impl InstanceConfig {
         }
         update_instance_config(instance_dir, |config| {
             config.set_status(InstanceStatus::Installing);
-            if is_dependency {
-                config.hidden = true;
-            }
+            config.hidden = is_dependency;
         })
         .await
         .map(|_| ())
@@ -1063,12 +1143,155 @@ impl InstanceConfig {
     pub async fn ensure_updating(
         instance_dir: &std::path::Path,
     ) -> Result<(), String> {
-        update_instance_config(instance_dir, |config| {
-            config.set_status(InstanceStatus::Updating);
-        })
-        .await
-        .map(|_| ())
+        let _guard = INSTANCE_CONFIG_LOCK.lock().await;
+        let config_path = instance_dir.join(CONFIG_FILENAME);
+        let mut config: InstanceConfig = if config_path.exists() {
+            let content = tokio::fs::read_to_string(&config_path)
+                .await
+                .map_err(|e| format!("Failed to read instance config: {}", e))?;
+            serde_json::from_str(&content)
+                .map_err(|e| format!("Failed to parse instance config: {}", e))?
+        } else {
+            InstanceConfig::default()
+        };
+
+        match config.effective_status() {
+            InstanceStatus::Ready | InstanceStatus::Updating => {}
+            InstanceStatus::InstallFailed => {
+                return Err("Cannot update instance because its installation failed".to_string());
+            }
+            InstanceStatus::Installing
+            | InstanceStatus::CancellingInstall
+            | InstanceStatus::CancellingUpdate => {
+                return Err(
+                    "Cannot update instance while another installation or cancellation is in progress"
+                        .to_string(),
+                );
+            }
+            InstanceStatus::Running => {
+                return Err("GAME_IS_RUNNING".to_string());
+            }
+        }
+
+        if config.window_width == 0 {
+            config.window_width = DEFAULT_WINDOW_WIDTH;
+        }
+        if config.window_height == 0 {
+            config.window_height = DEFAULT_WINDOW_HEIGHT;
+        }
+        if config.window_behavior.is_empty() {
+            config.window_behavior = default_window_behavior();
+        }
+        config.set_status(InstanceStatus::Updating);
+
+        if !instance_dir.exists() {
+            tokio::fs::create_dir_all(instance_dir)
+                .await
+                .map_err(|e| format!("Failed to create instance directory: {}", e))?;
+        }
+
+        write_instance_config_atomic(&config_path, &config).await
     }
+}
+
+/// Reads `status` from `dlml.json` under `INSTANCE_CONFIG_LOCK` if `dlml.json` exists and parses cleanly.
+/// Returns `None` when `dlml.json` does not exist (e.g. external-launcher instances) or cannot be parsed.
+pub async fn read_instance_status_if_present(instance_dir: &Path) -> Option<InstanceStatus> {
+    let _guard = INSTANCE_CONFIG_LOCK.lock().await;
+    let config_path = instance_dir.join(CONFIG_FILENAME);
+    if !tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
+        return None;
+    }
+    let content = tokio::fs::read_to_string(&config_path).await.ok()?;
+    let config: InstanceConfig = serde_json::from_str(&content).ok()?;
+    Some(config.effective_status())
+}
+
+/// Marks an existing `dlml.json` in `instance_dir` as `InstanceStatus::InstallFailed`.
+/// Never creates `dlml.json` in directories that do not already have one.
+pub async fn mark_instance_install_failed(instance_dir: &Path) {
+    let _ = update_instance_config_if(
+        instance_dir,
+        |_| true,
+        |config| {
+            config.set_status(InstanceStatus::InstallFailed);
+        },
+    )
+    .await;
+}
+
+/// Validates and prepares `instance_dir` for a fresh installation.
+///
+/// Only removes an existing non-dependency directory when it is explicitly owned by
+/// Dawnland and marked `InstanceStatus::InstallFailed` in `dlml.json`. External-launcher
+/// directories (missing `dlml.json`) and valid/busy Dawnland instances are strictly rejected.
+pub async fn prepare_fresh_install_dir(
+    instance_dir: &Path,
+    instance_name: &str,
+    is_dependency: bool,
+) -> Result<(bool, bool, Option<InstanceStatus>), String> {
+    prepare_fresh_install_dir_with_setup(instance_dir, instance_name, is_dependency, || {
+        InstanceConfig::ensure_installing(instance_dir, is_dependency)
+    })
+    .await
+}
+
+async fn prepare_fresh_install_dir_with_setup<F, Fut>(
+    instance_dir: &Path,
+    instance_name: &str,
+    is_dependency: bool,
+    init_config: F,
+) -> Result<(bool, bool, Option<InstanceStatus>), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let instance_lock = crate::core::drop_install::get_instance_lock(instance_name);
+    let _guard = instance_lock.lock().await;
+
+    if !is_dependency && tokio::fs::try_exists(instance_dir).await.unwrap_or(false) {
+        let existing_status = read_instance_status_if_present(instance_dir).await;
+        if existing_status == Some(InstanceStatus::InstallFailed) {
+            tracing::info!(
+                "Removing previous failed installation directory for '{}' before fresh install",
+                instance_name
+            );
+            tokio::fs::remove_dir_all(instance_dir).await.map_err(|e| {
+                format!(
+                    "Failed to clean up previous failed installation '{}': {}",
+                    instance_name, e
+                )
+            })?;
+        } else {
+            return Err(format!("Instance with name '{}' already exists", instance_name));
+        }
+    }
+
+    let dir_existed = tokio::fs::try_exists(instance_dir).await.unwrap_or(false);
+    let config_path = instance_dir.join(CONFIG_FILENAME);
+    let config_existed = tokio::fs::try_exists(&config_path).await.unwrap_or(false);
+    let previous_status = if config_existed {
+        read_instance_status_if_present(instance_dir).await
+    } else {
+        None
+    };
+
+    tokio::fs::create_dir_all(instance_dir)
+        .await
+        .map_err(|e| format!("Failed to create instance directory: {}", e))?;
+    if let Err(err) = init_config().await {
+        rollback_precreated_instance_status(
+            instance_dir,
+            dir_existed,
+            config_existed,
+            false,
+            previous_status,
+        )
+        .await;
+        return Err(err);
+    }
+
+    Ok((dir_existed, config_existed, previous_status))
 }
 
 /// Roll back pre-created or status-flagged instance metadata if spawning the backing task fails.
@@ -1077,6 +1300,7 @@ pub async fn rollback_precreated_instance_status(
     dir_existed: bool,
     config_existed: bool,
     is_update: bool,
+    previous_status: Option<InstanceStatus>,
 ) {
     if !is_update && !dir_existed {
         match tokio::fs::remove_dir_all(instance_dir).await {
@@ -1088,22 +1312,36 @@ pub async fn rollback_precreated_instance_status(
                     crate::logger::redact::redact_user_paths(&instance_dir.display().to_string()),
                     err
                 );
+                mark_instance_install_failed(instance_dir).await;
+                return;
             }
         }
     }
 
     let config_path = instance_dir.join(CONFIG_FILENAME);
     if !is_update && !config_existed {
-        let _ = tokio::fs::remove_file(&config_path).await;
+        if let Err(err) = tokio::fs::remove_file(&config_path).await {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                mark_instance_install_failed(instance_dir).await;
+            }
+        }
         return;
     }
 
-    if tokio::fs::try_exists(&config_path).await.unwrap_or(false) {
-        let _ = update_instance_config(instance_dir, |config| {
-            config.set_status(InstanceStatus::Ready);
-        })
-        .await;
-    }
+    let restore_status = match previous_status {
+        Some(s) if !s.is_busy() => s,
+        _ if is_update => InstanceStatus::Ready,
+        _ => InstanceStatus::InstallFailed,
+    };
+
+    let _ = update_instance_config_if(
+        instance_dir,
+        |_| true,
+        |config| {
+            config.set_status(restore_status);
+        },
+    )
+    .await;
 }
 
 fn default_window_width() -> u32 {
@@ -2966,61 +3204,26 @@ impl From<LaunchError> for AppError {
         }
     }
 }
-#[tauri::command]
-pub async fn launch_instance(
-    app: AppHandle,
-    version_id: String,
-    account_uuid: String,
+async fn ensure_instance_not_busy_for_launch(
+    app: &AppHandle,
+    version_id: &str,
+) -> Result<(), AppError> {
+    if let Some(task_manager) = app.try_state::<crate::core::task::TaskManager>() {
+        if task_manager.is_instance_busy(version_id).await
+            || task_manager.is_instance_starting(version_id)
+        {
+            return Err(DawnlandError::Unknown("INSTANCE_BUSY".to_string()).into());
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_and_inject_server_info(
+    instance_config: &InstanceConfig,
+    game_dir: &std::path::Path,
     mut server_ip: Option<String>,
     mut server_port: Option<u16>,
-) -> Result<(), AppError> {
-    if !validate_instance_id_for_launcher(&version_id).await {
-        return Err(DawnlandError::Unknown("Invalid version ID".to_string()).into());
-    }
-    tracing::info!(
-        "Launching instance {} with account {}",
-        version_id,
-        account_uuid
-    );
-
-    // Coordinate with active cache GC sweeps and protect shared assets/libraries until process exit.
-    let launch_permit = crate::core::cache::acquire_operation_permit(Some(&app)).await;
-
-    // Reject launching while an install, update, or other mutating task is active for this instance
-    if let Some(task_manager) = app.try_state::<crate::core::task::TaskManager>() {
-        if task_manager.is_instance_busy(&version_id).await || task_manager.is_instance_starting(&version_id) {
-            return Err(DawnlandError::Unknown("INSTANCE_BUSY".to_string()).into());
-        }
-    }
-
-    // Acquire per-instance lock shared with modpack install/update tasks
-    let instance_lock = crate::core::drop_install::get_instance_lock(&version_id);
-    let _instance_guard = instance_lock.lock().await;
-
-    // Re-verify that no install task began while waiting for the lock
-    if let Some(task_manager) = app.try_state::<crate::core::task::TaskManager>() {
-        if task_manager.is_instance_busy(&version_id).await || task_manager.is_instance_starting(&version_id) {
-            return Err(DawnlandError::Unknown("INSTANCE_BUSY".to_string()).into());
-        }
-    }
-
-    let base_dir = get_minecraft_base();
-
-    // Version isolation: Use instance-specific directory for game data
-    let instance_dir = base_dir.join("versions").join(&version_id);
-
-    // Apply global game settings before launch
-    apply_global_game_settings(&instance_dir).await;
-
-    // Verify and repair instance integrity before proceeding
-    verify_instance_integrity(&app, &instance_dir).await?;
-    let game_dir = instance_dir.clone();
-    let assets_dir = base_dir.join("assets");
-
-    // Load instance configuration early to get server_id if needed
-    let instance_config = get_instance_config(version_id.clone()).await?;
-
-    // If this instance is bound to a server, fetch it to get IP (if missing) and Name
+) -> (Option<String>, Option<u16>) {
     let mut actual_server_name = "Dawnland Server".to_string();
     if let Some(sid) = &instance_config.server_id {
         if let Ok(server) = crate::core::server::get_server(sid.clone()).await {
@@ -3038,70 +3241,55 @@ pub async fn launch_instance(
         }
     }
 
-    // If this is a server modpack (server_ip provided/resolved), ensure servers.dat exists
     if let Some(ip) = &server_ip {
         let port = server_port.unwrap_or(25565);
         let servers_dat_path = game_dir.join("servers.dat");
+        match inject_server_to_dat(&servers_dat_path, &actual_server_name, ip, port).await {
+            Ok(()) => tracing::info!("Injected server to servers.dat at {:?}", servers_dat_path),
+            Err(e) => tracing::warn!("Failed to write servers.dat: {}", e),
+        }
+
         let default_options_path = game_dir
             .join("config")
             .join("defaultoptions")
             .join("servers.dat");
-
-        // Inject into main servers.dat
-        if let Err(e) = inject_server_to_dat(&servers_dat_path, &actual_server_name, ip, port).await
-        {
-            tracing::warn!("Failed to write servers.dat: {}", e);
-        } else {
-            tracing::info!("Injected server to servers.dat at {:?}", servers_dat_path);
-        }
-
-        // Also inject into defaultoptions if the folder exists
-        if default_options_path
-            .parent()
-            .map(|p| p.exists())
-            .unwrap_or(false)
-        {
-            if let Err(e) =
-                inject_server_to_dat(&default_options_path, &actual_server_name, ip, port).await
-            {
-                tracing::warn!("Failed to write defaultoptions/servers.dat: {}", e);
-            } else {
-                tracing::info!("Injected server to defaultoptions/servers.dat");
+        if default_options_path.parent().is_some_and(|p| p.exists()) {
+            match inject_server_to_dat(&default_options_path, &actual_server_name, ip, port).await {
+                Ok(()) => tracing::info!("Injected server to defaultoptions/servers.dat"),
+                Err(e) => tracing::warn!("Failed to write defaultoptions/servers.dat: {}", e),
             }
         }
     }
 
-    // Load account
-    let accounts = crate::auth::load_accounts().await?;
+    (server_ip, server_port)
+}
+
+async fn prepare_launch_account(account_uuid: &str) -> Result<crate::auth::Account, AppError> {
+    let accounts = crate::auth::get_accounts().await?;
     let mut account = accounts
         .iter()
         .find(|a| a.id == account_uuid)
         .ok_or_else(|| "Account not found".to_string())?
         .clone();
 
-    // Auto-refresh Microsoft token before launch
     if account.account_type == crate::auth::AccountType::Microsoft {
-        tracing::debug!("Auto-refreshing Microsoft token before launch...");
-        match crate::auth::refresh_microsoft_token(&account.id).await {
-            Ok(updated_account) => {
-                account = updated_account;
-                tracing::debug!("Successfully refreshed Microsoft token");
+        tracing::debug!("Validating/refreshing Microsoft token before launch...");
+        match crate::auth::ensure_microsoft_token_valid(&account.id).await {
+            Ok(updated) => {
+                account = updated;
+                tracing::debug!("Microsoft token ready for launch");
             }
-            Err(e) => {
-                if e.code == "MICROSOFT_REAUTH_REQUIRED" {
-                    return Err(e); // Let UI handle this specific error variant
-                }
-                tracing::warn!("Failed to refresh Microsoft token: {}. Will try launching with existing token.", e.message);
-            }
+            Err(e) if e.code == "MICROSOFT_REAUTH_REQUIRED" => return Err(e),
+            Err(e) => tracing::warn!(
+                "Failed to validate/refresh Microsoft token: {}. Will try launching with existing token.",
+                e.message
+            ),
         }
-    }
-
-    // Auto-refresh Authlib token before launch
-    if account.account_type == crate::auth::AccountType::Authlib {
+    } else if account.account_type == crate::auth::AccountType::Authlib {
         tracing::debug!("Verifying Authlib token before launch...");
         match crate::auth::ensure_authlib_token_valid(&account.id).await {
-            Ok(updated_account) => {
-                account = updated_account;
+            Ok(updated) => {
+                account = updated;
                 tracing::debug!("Authlib token verified/refreshed successfully");
             }
             Err(e) => {
@@ -3111,98 +3299,178 @@ pub async fn launch_instance(
         }
     }
 
-    // Load version metadata
-    let version_json_path = base_dir
-        .join("versions")
-        .join(&version_id)
-        .join(format!("{}.json", version_id));
+    Ok(account)
+}
 
-    let mut version_json_content = match tokio::fs::read_to_string(&version_json_path).await {
-        Ok(c) => c,
+async fn read_version_json_with_repair(
+    app: &AppHandle,
+    version_id: &str,
+    json_path: &std::path::Path,
+) -> Result<String, AppError> {
+    match tokio::fs::read_to_string(json_path).await {
+        Ok(c) => Ok(c),
         Err(e) => {
             tracing::warn!(
                 "Failed to read version JSON for {}, attempting auto-repair... ({})",
                 version_id,
                 e
             );
-            auto_repair_missing_instance(&app, &version_id).await?;
-            tokio::fs::read_to_string(&version_json_path)
+            auto_repair_missing_instance(app, version_id).await?;
+            tokio::fs::read_to_string(json_path)
                 .await
                 .map_err(|e| {
-                    format!("Auto-repair succeeded but failed to read JSON again: {}", e)
-                })?
+                    format!("Auto-repair succeeded but failed to read JSON again: {}", e).into()
+                })
         }
+    }
+}
+
+async fn maybe_heal_vanilla_version_meta(
+    version_id: &str,
+    version_json_path: &std::path::Path,
+    instance_config: &InstanceConfig,
+    version_meta: &mut VersionMeta,
+) {
+    if instance_config.loader_type != Some(crate::models::instance::LoaderType::Vanilla) {
+        return;
+    }
+    let is_loader_main = version_meta.main_class.as_deref().is_some_and(|m| {
+        let lower = m.to_lowercase();
+        lower.contains("fabric") || lower.contains("knot") || lower.contains("bootstraplauncher")
+    });
+    let has_loader_inherits = version_meta.inherits_from.as_deref().is_some_and(|i| {
+        let lower = i.to_lowercase();
+        lower.contains("fabric") || lower.contains("forge") || lower.contains("neoforge")
+    });
+    if !is_loader_main && !has_loader_inherits {
+        return;
+    }
+
+    tracing::warn!(
+        "Instance {} is configured as Vanilla in dlml.json, but version JSON still contains loader components! Auto-repairing to pure vanilla...",
+        version_id
+    );
+    let mc_ver = instance_config
+        .mc_version
+        .clone()
+        .unwrap_or_else(|| version_id.to_string());
+    let Ok(pure_json) =
+        crate::core::mod_loader::acquire_pure_vanilla_json(&mc_ver, version_id).await
+    else {
+        return;
     };
-
-    let mut version_meta: VersionMeta = serde_json::from_str(&version_json_content)
-        .map_err(|e| format!("Failed to parse version JSON: {e}"))?;
-
-    // Self-healing check: If this instance is explicitly configured as Vanilla in dlml.json,
-    // but the version JSON on disk still has loader mainClass or loader inheritsFrom, auto-repair it!
-    if instance_config.loader_type == Some(crate::models::instance::LoaderType::Vanilla) {
-        let is_loader_main = version_meta
-            .main_class
-            .as_deref()
-            .map(|m| {
-                let lower = m.to_lowercase();
-                lower.contains("fabric") || lower.contains("knot") || lower.contains("bootstraplauncher")
-            })
-            .unwrap_or(false);
-
-        let has_loader_inherits = version_meta
-            .inherits_from
-            .as_deref()
-            .map(|i| {
-                let lower = i.to_lowercase();
-                lower.contains("fabric") || lower.contains("forge") || lower.contains("neoforge")
-            })
-            .unwrap_or(false);
-
-        if is_loader_main || has_loader_inherits {
-            tracing::warn!(
-                "Instance {} is configured as Vanilla in dlml.json, but version JSON still contains loader components! Auto-repairing to pure vanilla...",
-                version_id
-            );
-            let mc_ver = instance_config.mc_version.clone().unwrap_or_else(|| version_id.clone());
-            if let Ok(pure_json) = crate::core::mod_loader::acquire_pure_vanilla_json(&mc_ver, &version_id).await {
-                if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&pure_json) {
-                    if let Some(obj) = parsed.as_object_mut() {
-                        obj.insert("id".to_string(), serde_json::json!(version_id));
-                        obj.remove("inheritsFrom");
-                    }
-                    if let Ok(serialized) = serde_json::to_string_pretty(&parsed) {
-                        let write_res = crate::core::fs_utils::write_file_atomic(&version_json_path, serialized.as_bytes()).await;
-                        if let Err(ref e) = write_res {
-                            tracing::warn!("Failed to atomically save repaired version JSON for {}: {}", version_id, e);
-                        } else if let Ok(reloaded) = serde_json::from_str::<VersionMeta>(&serialized) {
-                            version_meta = reloaded;
-                            tracing::info!("Auto-repaired version JSON for {} to pure vanilla successfully", version_id);
-                        }
-                    }
-                }
-            }
-        }
+    let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&pure_json) else {
+        return;
+    };
+    if let Some(obj) = parsed.as_object_mut() {
+        obj.insert("id".to_string(), serde_json::json!(version_id));
+        obj.remove("inheritsFrom");
     }
-
-    // Merge libraries from inheritsFrom
-    let mut merged_libraries = version_meta.libraries.clone().unwrap_or_default();
-
-    let mut current_inherits = version_meta.inherits_from.clone();
-    let mut final_base_version = version_id.clone();
-    let mut forge_version_id = None;
-
-    if version_meta.main_class.as_deref() == Some("cpw.mods.bootstraplauncher.BootstrapLauncher")
-        || version_meta
-            .main_class
-            .as_deref()
-            .unwrap_or("")
-            .contains("forge")
+    let Ok(serialized) = serde_json::to_string_pretty(&parsed) else {
+        return;
+    };
+    if let Err(e) =
+        crate::core::fs_utils::write_file_atomic(version_json_path, serialized.as_bytes()).await
     {
-        forge_version_id = Some(version_id.clone());
+        tracing::warn!(
+            "Failed to atomically save repaired version JSON for {}: {}",
+            version_id,
+            e
+        );
+    } else if let Ok(reloaded) = serde_json::from_str::<VersionMeta>(&serialized) {
+        *version_meta = reloaded;
+        tracing::info!(
+            "Auto-repaired version JSON for {} to pure vanilla successfully",
+            version_id
+        );
+    }
+}
+
+fn is_forge_main_class(main_class: Option<&str>) -> bool {
+    main_class == Some("cpw.mods.bootstraplauncher.BootstrapLauncher")
+        || main_class.unwrap_or("").contains("forge")
+}
+
+fn merge_arg_json_values(
+    parent_opt: Option<serde_json::Value>,
+    child_opt: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    match (parent_opt, child_opt) {
+        (Some(parent), Some(child)) => match (parent, child) {
+            (serde_json::Value::Array(mut p_arr), serde_json::Value::Array(c_arr)) => {
+                p_arr.extend(c_arr);
+                Some(serde_json::Value::Array(p_arr))
+            }
+            (serde_json::Value::Array(mut p_arr), other) => {
+                p_arr.push(other);
+                Some(serde_json::Value::Array(p_arr))
+            }
+            (other, serde_json::Value::Array(c_arr)) => {
+                let mut combined = vec![other];
+                combined.extend(c_arr);
+                Some(serde_json::Value::Array(combined))
+            }
+            (other, _) => Some(other),
+        },
+        (Some(parent), None) => Some(parent),
+        (None, Some(child)) => Some(child),
+        (None, None) => None,
+    }
+}
+
+fn merge_parent_version_meta(version_meta: &mut VersionMeta, mut parent_meta: VersionMeta) {
+    if version_meta.main_class.is_none() {
+        version_meta.main_class = parent_meta.main_class;
+    }
+    if version_meta.minecraft_arguments.is_none() {
+        version_meta.minecraft_arguments = parent_meta.minecraft_arguments;
+    }
+    if let Some(parent_args) = parent_meta.arguments.take() {
+        if let Some(child_args) = version_meta.arguments.take() {
+            version_meta.arguments = Some(crate::core::mojang::Arguments {
+                game: merge_arg_json_values(parent_args.game, child_args.game),
+                jvm: merge_arg_json_values(parent_args.jvm, child_args.jvm),
+            });
+        } else {
+            version_meta.arguments = Some(parent_args);
+        }
+        version_meta.assets = parent_meta.assets;
+    }
+    if version_meta.asset_index.is_none() {
+        version_meta.asset_index = parent_meta.asset_index;
+    }
+    if version_meta.downloads.is_none() {
+        version_meta.downloads = parent_meta.downloads;
+    }
+    if version_meta.java_version.is_none() {
+        version_meta.java_version = parent_meta.java_version;
+    }
+    if version_meta.release_time.is_none() {
+        version_meta.release_time = parent_meta.release_time;
+    }
+    if version_meta.time.is_none() {
+        version_meta.time = parent_meta.time;
     }
 
-    // Handle inheritsFrom recursively (used by Modpacks, Fabric, Forge, etc.)
+    let mut merged_libs = parent_meta.libraries.unwrap_or_default();
+    if let Some(current_libs) = version_meta.libraries.take() {
+        merged_libs.extend(current_libs);
+    }
+    version_meta.libraries = Some(merged_libs);
+}
+
+async fn resolve_inherited_version_chain(
+    app: &AppHandle,
+    base_dir: &std::path::Path,
+    version_id: &str,
+    version_meta: &mut VersionMeta,
+) -> Result<Option<String>, AppError> {
+    let mut current_inherits = version_meta.inherits_from.clone();
+    let mut final_base_version = version_id.to_string();
+    let mut forge_version_id =
+        is_forge_main_class(version_meta.main_class.as_deref()).then(|| version_id.to_string());
     let mut visited_parents = std::collections::HashSet::new();
+
     while let Some(parent_version) = current_inherits.take() {
         if !visited_parents.insert(parent_version.clone()) || visited_parents.len() > 8 {
             tracing::warn!(
@@ -3220,407 +3488,185 @@ pub async fn launch_instance(
         let cache_json_path = crate::core::mojang::get_dawnland_cache()
             .join(&parent_version)
             .join(format!("{}.json", parent_version));
-
         let parent_json_path = if parent_version == version_id && cache_json_path.exists() {
             cache_json_path
         } else {
-            verify_instance_integrity(&app, &parent_dir).await?;
+            verify_instance_integrity(app, &parent_dir).await?;
             parent_dir.join(format!("{}.json", parent_version))
         };
 
-        let parent_content = match tokio::fs::read_to_string(&parent_json_path).await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to read parent JSON for {}, attempting auto-repair... ({})",
-                    parent_version,
-                    e
-                );
-                auto_repair_missing_instance(&app, &parent_version).await?;
-                tokio::fs::read_to_string(&parent_json_path)
-                    .await
-                    .map_err(|e| {
-                        format!("Auto-repair succeeded but failed to read JSON again: {}", e)
-                    })?
-            }
-        };
-
-        let mut parent_meta: VersionMeta = serde_json::from_str(&parent_content)
+        let parent_content =
+            read_version_json_with_repair(app, &parent_version, &parent_json_path).await?;
+        let parent_meta: VersionMeta = serde_json::from_str(&parent_content)
             .map_err(|e| format!("Failed to parse parent version JSON: {e}"))?;
 
-        if parent_meta.main_class.as_deref() == Some("cpw.mods.bootstraplauncher.BootstrapLauncher")
-            || parent_meta
-                .main_class
-                .as_deref()
-                .unwrap_or("")
-                .contains("forge")
-        {
+        if is_forge_main_class(parent_meta.main_class.as_deref()) {
             forge_version_id = Some(parent_version.clone());
         }
-
-        merged_libraries.extend(parent_meta.libraries.clone().unwrap_or_default());
-
-        // Merge parent data into version_meta
-        // Use parent's data if current version doesn't have it
-        if version_meta.main_class.is_none() {
-            version_meta.main_class = parent_meta.main_class;
-        }
-        if version_meta.minecraft_arguments.is_none() {
-            version_meta.minecraft_arguments = parent_meta.minecraft_arguments;
-        }
-
-        // Deep merge arguments: parent first, then child appends
-        if let Some(parent_args) = parent_meta.arguments.take() {
-            if let Some(child_args) = version_meta.arguments.take() {
-                // Both have arguments - deep merge
-                let mut merged = parent_args;
-
-                // Merge game args: parent first, then child
-                // Use merged.game since merged now holds parent_args
-                if let Some(parent_game) = merged.game.take() {
-                    let mut game_list = parent_game.clone();
-                    if let Some(child_game) = child_args.game {
-                        // Extend game args - child appends after parent
-                        match (game_list.clone(), child_game) {
-                            (
-                                serde_json::Value::Array(mut parent_arr),
-                                serde_json::Value::Array(child_arr),
-                            ) => {
-                                parent_arr.extend(child_arr);
-                                game_list = serde_json::Value::Array(parent_arr);
-                            }
-                            (serde_json::Value::Array(mut parent_arr), other) => {
-                                parent_arr.push(other);
-                                game_list = serde_json::Value::Array(parent_arr);
-                            }
-                            (other, serde_json::Value::Array(child_arr)) => {
-                                let mut combined = vec![other];
-                                combined.extend(child_arr);
-                                game_list = serde_json::Value::Array(combined);
-                            }
-                            _ => {}
-                        }
-                    }
-                    merged.game = Some(game_list);
-                } else if let Some(child_game) = child_args.game {
-                    merged.game = Some(child_game);
-                }
-
-                // Merge JVM args: parent first, then child
-                // Use merged.jvm since merged now holds parent_args
-                if let Some(parent_jvm) = merged.jvm.take() {
-                    let mut jvm_list = parent_jvm.clone();
-                    if let Some(child_jvm) = child_args.jvm {
-                        match (jvm_list.clone(), child_jvm) {
-                            (
-                                serde_json::Value::Array(mut parent_arr),
-                                serde_json::Value::Array(child_arr),
-                            ) => {
-                                parent_arr.extend(child_arr);
-                                jvm_list = serde_json::Value::Array(parent_arr);
-                            }
-                            (serde_json::Value::Array(mut parent_arr), other) => {
-                                parent_arr.push(other);
-                                jvm_list = serde_json::Value::Array(parent_arr);
-                            }
-                            (other, serde_json::Value::Array(child_arr)) => {
-                                let mut combined = vec![other];
-                                combined.extend(child_arr);
-                                jvm_list = serde_json::Value::Array(combined);
-                            }
-                            _ => {}
-                        }
-                    }
-                    merged.jvm = Some(jvm_list);
-                } else if let Some(child_jvm) = child_args.jvm {
-                    merged.jvm = Some(child_jvm);
-                }
-
-                version_meta.arguments = Some(merged);
-            } else {
-                // Child has no arguments, use parent's
-                version_meta.arguments = Some(parent_args);
-            }
-            version_meta.assets = parent_meta.assets;
-        }
-        if version_meta.asset_index.is_none() {
-            version_meta.asset_index = parent_meta.asset_index;
-        }
-        if version_meta.downloads.is_none() {
-            version_meta.downloads = parent_meta.downloads;
-        }
-        if version_meta.java_version.is_none() {
-            version_meta.java_version = parent_meta.java_version;
-        }
-        if version_meta.release_time.is_none() {
-            version_meta.release_time = parent_meta.release_time;
-        }
-        if version_meta.time.is_none() {
-            version_meta.time = parent_meta.time;
-        }
-
-        // Merge libraries: parent libraries + current libraries
-        let mut merged_libs = parent_meta.libraries.clone().unwrap_or_default();
-        if let Some(current_libs) = version_meta.libraries.take() {
-            merged_libs.extend(current_libs);
-        }
-        version_meta.libraries = Some(merged_libs);
-
+        let next_inherits = parent_meta.inherits_from.clone();
+        merge_parent_version_meta(version_meta, parent_meta);
         final_base_version = parent_version;
-        current_inherits = parent_meta.inherits_from;
-
+        current_inherits = next_inherits;
         tracing::debug!("Successfully merged parent version into {}", version_id);
     }
 
     if final_base_version != version_id {
         version_meta.inherits_from = Some(final_base_version);
     }
+    Ok(forge_version_id)
+}
 
-    // Get main class
-    let main_class = version_meta
-        .main_class
-        .clone()
-        .unwrap_or_else(|| "net.minecraft.client.main.Main".to_string());
+fn find_fml_loader_version(version_meta: &VersionMeta) -> Option<&str> {
+    let arr = version_meta.arguments.as_ref()?.game.as_ref()?.as_array()?;
+    let mut expect_version = false;
+    for arg in arr {
+        let Some(s) = arg.as_str() else {
+            continue;
+        };
+        if s == "--fml.neoForgeVersion" || s == "--fml.forgeVersion" {
+            expect_version = true;
+            continue;
+        }
+        if expect_version {
+            return Some(s);
+        }
+    }
+    None
+}
 
-    // Get libraries
-    let libraries = version_meta.libraries.as_deref().unwrap_or(&[]);
-
-    // ========== Pre-flight Check: Verify and Auto-repair Missing Files ==========
-    let jar_version = version_meta.inherits_from.as_deref().unwrap_or(&version_id);
-
-    let missing_files = verify_and_collect_missing_files(&version_meta, jar_version).await?;
-
-    let mut requires_forge_repair = false;
-    if forge_version_id.is_some() {
-        if let Some(args) = &version_meta.arguments {
-            if let Some(game_args) = &args.game {
-                if let Some(arr) = game_args.as_array() {
-                    let mut is_forge_arg = false;
-                    for arg in arr {
-                        if let Some(s) = arg.as_str() {
-                            if s == "--fml.neoForgeVersion" || s == "--fml.forgeVersion" {
-                                is_forge_arg = true;
-                                continue;
-                            }
-                            if is_forge_arg {
-                                let neoforge_dir = base_dir
-                                    .join("libraries")
-                                    .join("net")
-                                    .join("neoforged")
-                                    .join("neoforge")
-                                    .join(s);
-                                let mut forge_found = false;
-
-                                let forge_base = base_dir
-                                    .join("libraries")
-                                    .join("net")
-                                    .join("minecraftforge")
-                                    .join("forge");
-                                if forge_base.exists() {
-                                    if let Ok(mut entries) = tokio::fs::read_dir(&forge_base).await
-                                    {
-                                        while let Ok(Some(entry)) = entries.next_entry().await {
-                                            if entry.file_name().to_string_lossy().contains(s) {
-                                                forge_found = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if !neoforge_dir.exists() && !forge_found {
-                                    tracing::warn!(
-                                        "Forge/NeoForge core directory for version {} is missing!",
-                                        s
-                                    );
-                                    requires_forge_repair = true;
-                                }
-                                break;
-                            }
-                        }
-                    }
+async fn check_forge_core_repair_needed(
+    base_dir: &std::path::Path,
+    version_meta: &VersionMeta,
+    forge_version_id: Option<&str>,
+) -> bool {
+    if forge_version_id.is_none() {
+        return false;
+    }
+    let Some(fml_ver) = find_fml_loader_version(version_meta) else {
+        return false;
+    };
+    let neoforge_dir = base_dir
+        .join("libraries")
+        .join("net")
+        .join("neoforged")
+        .join("neoforge")
+        .join(fml_ver);
+    if neoforge_dir.exists() {
+        return false;
+    }
+    let forge_base = base_dir
+        .join("libraries")
+        .join("net")
+        .join("minecraftforge")
+        .join("forge");
+    if forge_base.exists() {
+        if let Ok(mut entries) = tokio::fs::read_dir(&forge_base).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                if entry.file_name().to_string_lossy().contains(fml_ver) {
+                    return false;
                 }
             }
         }
     }
+    tracing::warn!(
+        "Forge/NeoForge core directory for version {} is missing!",
+        fml_ver
+    );
+    true
+}
 
-    if !missing_files.is_empty() || requires_forge_repair {
-        tracing::info!(
-            "Detected {} missing libraries and forge_repair={}. Starting auto-repair...",
-            missing_files.len(),
-            requires_forge_repair
-        );
+async fn run_preflight_auto_repair(
+    app: &AppHandle,
+    version_id: &str,
+    missing_files: Vec<crate::downloader::DownloadTask>,
+    forge_repair_id: Option<&str>,
+) -> Result<(), AppError> {
+    if missing_files.is_empty() && forge_repair_id.is_none() {
+        return Ok(());
+    }
+    tracing::info!(
+        "Detected {} missing libraries and forge_repair={}. Starting auto-repair...",
+        missing_files.len(),
+        forge_repair_id.is_some()
+    );
 
-        // Notify frontend: entering repairing state
-        let _ = app.emit(
-            "instance-state-changed",
-            serde_json::json!({
-                "versionId": version_id,
-                "status": "repairing",
-                "missingCount": missing_files.len()
-            }),
-        );
+    let _ = app.emit(
+        "instance-state-changed",
+        serde_json::json!({
+            "versionId": version_id,
+            "status": "repairing",
+            "missingCount": missing_files.len()
+        }),
+    );
 
-        if !missing_files.is_empty() {
-            // Download missing files
-            let app_for_download = app.clone();
-            if let Err(e) = run_batch_download(
-                missing_files,
-                app_for_download,
-                crate::core::mojang::get_cancel_flag(),
-            )
-            .await
-            {
-                return Err(DawnlandError::Unknown(format!(
-                    "Failed to auto-repair missing files: {}",
-                    e
-                ))
-                .into());
-            }
+    if !missing_files.is_empty() {
+        if let Err(e) = run_batch_download(
+            missing_files,
+            app.clone(),
+            crate::core::mojang::get_cancel_flag(),
+        )
+        .await
+        {
+            return Err(DawnlandError::Unknown(format!(
+                "Failed to auto-repair missing files: {}",
+                e
+            ))
+            .into());
         }
-
-        if requires_forge_repair {
-            if let Some(forge_id) = forge_version_id {
-                tracing::warn!("Forge/NeoForge core files were missing. Re-running FML installer for safety...");
-                auto_repair_missing_instance(&app, &forge_id).await?;
-            }
-        }
-
-        // Notify frontend: repairing complete
-        let _ = app.emit(
-            "instance-state-changed",
-            serde_json::json!({
-                "versionId": version_id,
-                "status": "repairing_complete"
-            }),
-        );
-
-        tracing::info!("Auto-repair complete. Proceeding with launch...");
     }
 
-    // Extract natives
-    let natives_dir = extract_natives(&version_id, libraries).await?;
-    tracing::debug!("Natives extracted to: {:?}", natives_dir);
+    if let Some(forge_id) = forge_repair_id {
+        tracing::warn!(
+            "Forge/NeoForge core files were missing. Re-running FML installer for safety..."
+        );
+        auto_repair_missing_instance(app, forge_id).await?;
+    }
 
-    // Build classpath
-    tracing::debug!("Building classpath for version: {}", version_id);
-    let classpath = build_classpath(&version_id, &version_meta, libraries)?;
-    tracing::debug!("Classpath built with {} entries", classpath.len());
+    let _ = app.emit(
+        "instance-state-changed",
+        serde_json::json!({
+            "versionId": version_id,
+            "status": "repairing_complete"
+        }),
+    );
+    tracing::info!("Auto-repair complete. Proceeding with launch...");
+    Ok(())
+}
 
-    // Create launch config
-    let window_width = if instance_config.window_width > 0 {
-        instance_config.window_width
-    } else {
-        DEFAULT_WINDOW_WIDTH
-    };
-    let window_height = if instance_config.window_height > 0 {
-        instance_config.window_height
-    } else {
-        DEFAULT_WINDOW_HEIGHT
-    };
-    let config = LaunchConfig {
-        version_id: version_id.clone(),
-        account: account.clone(),
-        game_directory: game_dir.clone(),
-        assets_directory: assets_dir.clone(),
-        natives_directory: natives_dir.clone(),
-        classpath: classpath.clone(),
-        main_class: main_class.clone(),
-        jvm_args: Vec::new(),
-        game_args: Vec::new(),
-        server_ip: server_ip.clone(), // use the resolved mutable server_ip
-        server_port,
-        window_width,
-        window_height,
-    };
-
-    // Determine Java executable path: instance config > recommended matching java > system default
+async fn resolve_and_validate_java(
+    instance_config: &InstanceConfig,
+    version_meta: &VersionMeta,
+) -> Result<(String, u32, bool), AppError> {
     let java_executable = match &instance_config.java_path {
         Some(path) if !path.is_empty() => path.clone(),
-        _ => {
-            let recommended_major = version_meta
-                .java_version
-                .as_ref()
-                .map(|v| v.major_version)
-                .unwrap_or_else(|| {
-                    let mc_version = version_meta
-                        .inherits_from
-                        .as_ref()
-                        .unwrap_or(&version_meta.id);
-                    let major = crate::core::java::get_recommended_java(mc_version);
-                    tracing::debug!(
-                        "Recommended Java major version for MC {}: {}",
-                        mc_version,
-                        major
-                    );
-                    major
-                });
-
-            if version_meta.java_version.is_some() {
-                tracing::debug!("Using Java major version from JSON: {}", recommended_major);
-            }
-
-            // Try to find a scanned Java that matches the recommended version, or a newer one
-            let local_javas = crate::core::java::scan_local_javas()
-                .await
-                .unwrap_or_default();
-
-            let matched_java = local_javas
-                .iter()
-                .find(|j| j.major_version == recommended_major)
-                .or_else(|| {
-                    local_javas
-                        .iter()
-                        .find(|j| j.major_version > recommended_major)
-                });
-
-            if let Some(j) = matched_java {
-                tracing::debug!(
-                    "Found compatible Java: {} (Version {})",
-                    j.path,
-                    j.major_version
-                );
-                j.path.clone()
-            } else {
-                tracing::error!("Could not find compatible Java >= {}", recommended_major);
-                return Err(AppError::from(LaunchError::NoCompatibleJava {
-                    required_version: recommended_major,
-                }));
-            }
-        }
+        _ => select_compatible_local_java(version_meta).await?,
     };
-
     tracing::debug!("Using Java executable: {}", java_executable);
 
-    // ========== Pre-flight Check: Validate Java & Detect Version ==========
     let java_check = crate::core::utils::create_hidden_command(&java_executable)
         .arg("-version")
         .output()
         .await;
 
-    let mut java_major_version: u32 = 8; // Default to Java 8 for safety
-    let mut is_openj9 = false;
-
-    match java_check {
+    let (java_major_version, is_openj9) = match java_check {
         Ok(output) if output.status.success() => {
-            // Parse Java version from stderr (Java prints version to stderr)
             let stderr_output = String::from_utf8_lossy(&output.stderr);
             tracing::debug!(
                 "Java version check output: {}",
                 stderr_output.lines().next().unwrap_or("unknown")
             );
-
-            // Try to extract major version from output like "openjdk version \"21.0.8\""
-            let major_version = crate::core::java::extract_major_version(&stderr_output);
-            if major_version > 0 {
-                java_major_version = major_version;
-                tracing::debug!("Detected Java Major Version: {}", java_major_version);
-            }
-
-            if crate::core::java::is_openj9(&stderr_output) {
-                is_openj9 = true;
+            let major = crate::core::java::extract_major_version(&stderr_output);
+            let resolved_major = if major > 0 {
+                tracing::debug!("Detected Java Major Version: {}", major);
+                major
+            } else {
+                8
+            };
+            let openj9 = crate::core::java::is_openj9(&stderr_output);
+            if openj9 {
                 tracing::debug!("Detected OpenJ9 JVM");
             }
+            (resolved_major, openj9)
         }
         Ok(output) => {
             let stderr_output = String::from_utf8_lossy(&output.stderr);
@@ -3634,21 +3680,17 @@ pub async fn launch_instance(
             return Err(DawnlandError::ProcessError(format!(
                 "Failed to execute Java at '{}': {}\nPlease ensure Java is installed and the path is valid.",
                 java_executable, e
-            )).into());
+            ))
+            .into());
         }
-    }
-
-    // Validate Java version compatibility
-    // Use asset_index.id if available (e.g. "1.20", "1.16") to better guess MC version for custom pack names
-    let mc_version_for_check = if let Some(asset_index) = &version_meta.asset_index {
-        &asset_index.id
-    } else {
-        version_meta
-            .inherits_from
-            .as_ref()
-            .unwrap_or(&version_meta.id)
     };
 
+    let mc_version_for_check = version_meta
+        .asset_index
+        .as_ref()
+        .map(|ai| &ai.id)
+        .or(version_meta.inherits_from.as_ref())
+        .unwrap_or(&version_meta.id);
     let required_java = crate::core::java::get_recommended_java(mc_version_for_check);
     if java_major_version < required_java {
         return Err(AppError::from(format!(
@@ -3656,151 +3698,267 @@ pub async fn launch_instance(
             mc_version_for_check, required_java, java_major_version
         )));
     }
+    Ok((java_executable, java_major_version, is_openj9))
+}
 
-    // ========== Authlib Injector Setup ==========
-    if account.account_type == crate::auth::AccountType::Authlib {
-        let injector_path = base_dir.join("authlib-injector.jar");
-        if !injector_path.exists() {
-            tracing::info!("Fetching latest authlib-injector...");
-            if let Ok(res) = crate::core::utils::get_http_client()
-                .get("https://authlib-injector.yushi.moe/artifact/latest.json")
-                .send()
-                .await
-            {
-                if let Ok(json) = res.json::<serde_json::Value>().await {
-                    if let Some(download_url) = json.get("download_url").and_then(|v| v.as_str()) {
-                        let expected_sha256 = json
-                            .get("checksums")
-                            .and_then(|c| c.get("sha256"))
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty());
-                        tracing::info!("Downloading authlib-injector from {}", download_url);
-                        let _ = app.emit(
-                            "instance-state-changed",
-                            serde_json::json!({
-                                "versionId": version_id,
-                                "status": "downloading_authlib_injector"
-                            }),
-                        );
-                        let mut missing = Vec::new();
-                        missing.push(crate::downloader::DownloadTask::new(
-                            download_url.to_string(),
-                            injector_path.to_string_lossy().to_string(),
-                            None,
-                            None,
-                        ));
-                        if let Err(e) = crate::downloader::run_batch_download(
-                            missing,
-                            app.clone(),
-                            crate::core::mojang::get_cancel_flag(),
-                        )
-                        .await
-                        {
-                            tracing::warn!("Failed to download authlib-injector: {}", e);
-                        } else if let Some(ref exp_sha256) = expected_sha256 {
-                            match crate::core::fs_utils::compute_sha256(&injector_path).await {
-                                Ok(actual) if actual.eq_ignore_ascii_case(exp_sha256) => {
-                                    tracing::info!("Verified authlib-injector SHA-256 successfully");
-                                }
-                                Ok(actual) => {
-                                    let _ = tokio::fs::remove_file(&injector_path).await;
-                                    return Err(DawnlandError::Unknown(format!(
-                                        "authlib-injector SHA-256 mismatch: expected {}, got {}",
-                                        exp_sha256, actual
-                                    ))
-                                    .into());
-                                }
-                                Err(e) => {
-                                    let _ = tokio::fs::remove_file(&injector_path).await;
-                                    return Err(DawnlandError::Unknown(format!(
-                                        "Failed to verify authlib-injector SHA-256: {}",
-                                        e
-                                    ))
-                                    .into());
-                                }
-                            }
-                        } else {
-                            let _ = tokio::fs::remove_file(&injector_path).await;
-                            return Err(DawnlandError::Unknown(
-                                "Missing checksums.sha256 for authlib-injector".to_string(),
-                            )
-                            .into());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Parse JVM args
-    let mut jvm_args = parse_jvm_arguments(&version_meta, &config)?;
-
-    // Add authlib-injector javaagent
-    if account.account_type == crate::auth::AccountType::Authlib {
-        let injector_path = base_dir.join("authlib-injector.jar");
-        if injector_path.exists() {
-            if let Some(authlib_url) = &account.authlib_url {
-                jvm_args.insert(
-                    0,
-                    format!(
-                        "-javaagent:{}={}",
-                        injector_path.to_string_lossy(),
-                        authlib_url
-                    ),
-                );
-                tracing::info!("Injected authlib-injector for URL: {}", authlib_url);
-            }
-        } else {
-            tracing::warn!("Authlib injector not found at {:?}, game may fail to connect to custom skin server.", injector_path);
-        }
-    }
-
-    // ========== Dynamic JVM Args Filtering ==========
-    // For Java < 23, filter out unsupported parameters (Java 23+ only)
-    if java_major_version < 23 {
-        let original_count = jvm_args.len();
-        jvm_args.retain(|arg| {
-            // Filter out --sun-misc-unsafe-memory-access and related parameters
-            if arg.starts_with("--sun-misc-unsafe-memory-access") {
-                tracing::warn!(
-                    "Filtering unsupported JVM arg for Java {}: {}",
-                    java_major_version,
-                    arg
-                );
-                return false;
-            }
-            true
+async fn select_compatible_local_java(version_meta: &VersionMeta) -> Result<String, AppError> {
+    let recommended_major = version_meta
+        .java_version
+        .as_ref()
+        .map(|v| {
+            tracing::debug!("Using Java major version from JSON: {}", v.major_version);
+            v.major_version
+        })
+        .unwrap_or_else(|| {
+            let mc_version = version_meta
+                .inherits_from
+                .as_ref()
+                .unwrap_or(&version_meta.id);
+            let major = crate::core::java::get_recommended_java(mc_version);
+            tracing::debug!(
+                "Recommended Java major version for MC {}: {}",
+                mc_version,
+                major
+            );
+            major
         });
 
-        if jvm_args.len() < original_count {
-            tracing::info!(
-                "Filtered {} JVM args not supported by Java {}",
-                original_count - jvm_args.len(),
-                java_major_version
-            );
-        }
+    let local_javas = crate::core::java::scan_local_javas()
+        .await
+        .unwrap_or_default();
+    let matched_java = local_javas
+        .iter()
+        .find(|j| j.major_version == recommended_major)
+        .or_else(|| {
+            local_javas
+                .iter()
+                .find(|j| j.major_version > recommended_major)
+        });
+
+    if let Some(j) = matched_java {
+        tracing::debug!(
+            "Found compatible Java: {} (Version {})",
+            j.path,
+            j.major_version
+        );
+        Ok(j.path.clone())
+    } else {
+        tracing::error!("Could not find compatible Java >= {}", recommended_major);
+        Err(AppError::from(LaunchError::NoCompatibleJava {
+            required_version: recommended_major,
+        }))
+    }
+}
+
+async fn ensure_authlib_injector_if_needed(
+    app: &AppHandle,
+    base_dir: &std::path::Path,
+    version_id: &str,
+    account: &crate::auth::Account,
+) -> Result<(), AppError> {
+    if account.account_type != crate::auth::AccountType::Authlib {
+        return Ok(());
+    }
+    let injector_path = base_dir.join("authlib-injector.jar");
+    if injector_path.exists() {
+        return Ok(());
+    }
+    let _injector_guard = AUTHLIB_INJECTOR_LOCK.lock().await;
+    if injector_path.exists() {
+        return Ok(());
     }
 
-    // Apply custom max memory if configured, otherwise use global setting or recommended default
+    tracing::info!("Fetching latest authlib-injector...");
+    let Ok(res) = crate::core::utils::get_http_client()
+        .get("https://authlib-injector.yushi.moe/artifact/latest.json")
+        .send()
+        .await
+    else {
+        return Ok(());
+    };
+    let Ok(json) = res.json::<serde_json::Value>().await else {
+        return Ok(());
+    };
+    let Some(download_url) = json.get("download_url").and_then(|v| v.as_str()) else {
+        return Ok(());
+    };
+    let expected_sha256 = json
+        .get("checksums")
+        .and_then(|c| c.get("sha256"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    tracing::info!("Downloading authlib-injector from {}", download_url);
+    let _ = app.emit(
+        "instance-state-changed",
+        serde_json::json!({
+            "versionId": version_id,
+            "status": "downloading_authlib_injector"
+        }),
+    );
+    let missing = vec![crate::downloader::DownloadTask::new(
+        download_url.to_string(),
+        injector_path.to_string_lossy().to_string(),
+        None,
+        None,
+    )];
+    if let Err(e) = crate::downloader::run_batch_download(
+        missing,
+        app.clone(),
+        crate::core::mojang::get_cancel_flag(),
+    )
+    .await
+    {
+        tracing::warn!("Failed to download authlib-injector: {}", e);
+        return Ok(());
+    }
+
+    verify_authlib_injector_sha256(&injector_path, expected_sha256.as_deref()).await
+}
+
+async fn verify_authlib_injector_sha256(
+    injector_path: &std::path::Path,
+    expected_sha256: Option<&str>,
+) -> Result<(), AppError> {
+    let Some(exp_sha256) = expected_sha256 else {
+        let _ = tokio::fs::remove_file(injector_path).await;
+        return Err(DawnlandError::Unknown(
+            "Missing checksums.sha256 for authlib-injector".to_string(),
+        )
+        .into());
+    };
+    match crate::core::fs_utils::compute_sha256(injector_path).await {
+        Ok(actual) if actual.eq_ignore_ascii_case(exp_sha256) => {
+            tracing::info!("Verified authlib-injector SHA-256 successfully");
+            Ok(())
+        }
+        Ok(actual) => {
+            let _ = tokio::fs::remove_file(injector_path).await;
+            Err(DawnlandError::Unknown(format!(
+                "authlib-injector SHA-256 mismatch: expected {}, got {}",
+                exp_sha256, actual
+            ))
+            .into())
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(injector_path).await;
+            Err(DawnlandError::Unknown(format!(
+                "Failed to verify authlib-injector SHA-256: {}",
+                e
+            ))
+            .into())
+        }
+    }
+}
+
+fn inject_authlib_javaagent(
+    base_dir: &std::path::Path,
+    account: &crate::auth::Account,
+    jvm_args: &mut Vec<String>,
+) {
+    if account.account_type != crate::auth::AccountType::Authlib {
+        return;
+    }
+    let injector_path = base_dir.join("authlib-injector.jar");
+    if !injector_path.exists() {
+        tracing::warn!(
+            "Authlib injector not found at {:?}, game may fail to connect to custom skin server.",
+            injector_path
+        );
+        return;
+    }
+    if let Some(authlib_url) = &account.authlib_url {
+        jvm_args.insert(
+            0,
+            format!(
+                "-javaagent:{}={}",
+                injector_path.to_string_lossy(),
+                authlib_url
+            ),
+        );
+        tracing::info!("Injected authlib-injector for URL: {}", authlib_url);
+    }
+}
+
+fn filter_unsupported_jvm_args(jvm_args: &mut Vec<String>, java_major_version: u32) {
+    if java_major_version >= 23 {
+        return;
+    }
+    let original_count = jvm_args.len();
+    jvm_args.retain(|arg| {
+        if arg.starts_with("--sun-misc-unsafe-memory-access") {
+            tracing::warn!(
+                "Filtering unsupported JVM arg for Java {}: {}",
+                java_major_version,
+                arg
+            );
+            return false;
+        }
+        true
+    });
+    if jvm_args.len() < original_count {
+        tracing::info!(
+            "Filtered {} JVM args not supported by Java {}",
+            original_count - jvm_args.len(),
+            java_major_version
+        );
+    }
+}
+
+fn resolve_tuned_jvm_args(
+    instance_config: &InstanceConfig,
+    global_tuner_enabled: bool,
+    max_mem: u32,
+    java_major_version: u32,
+    is_openj9: bool,
+) -> Vec<String> {
+    if !instance_config.jvm_tuner_mode.resolves_to(global_tuner_enabled) {
+        return Vec::new();
+    }
+    let tuning_input = crate::core::jvm_tuner::TuningInput {
+        max_memory_mb: max_mem,
+        java_major: java_major_version,
+        is_openj9,
+        cpu_cores: std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(4),
+    };
+    let result = crate::core::jvm_tuner::generate_tuned_args(&tuning_input);
+    tracing::debug!(
+        "JVM tuner active: profile={:?}, generated {} flags",
+        result.profile,
+        result.args.len()
+    );
+    result.args
+}
+
+async fn build_final_jvm_args(
+    base_dir: &std::path::Path,
+    instance_config: &InstanceConfig,
+    version_meta: &VersionMeta,
+    launch_config: &LaunchConfig,
+    java_major_version: u32,
+    is_openj9: bool,
+) -> Result<(Vec<String>, u32, u32), AppError> {
+    let mut jvm_args = parse_jvm_arguments(version_meta, launch_config)?;
+    inject_authlib_javaagent(base_dir, &launch_config.account, &mut jvm_args);
+    filter_unsupported_jvm_args(&mut jvm_args, java_major_version);
+
     let launcher_settings = crate::core::settings::get_launcher_settings().await;
     let configured_max_mem = instance_config
         .max_memory
         .or(launcher_settings.global_max_memory)
-        .map(|m| m.max(512)) // At least 512MB
+        .map(|m| m.max(512))
         .unwrap_or_else(get_recommended_max_memory);
     let user_extra_args = instance_config.jvm_args_extra.as_deref().unwrap_or(&[]);
-    let max_mem = crate::core::jvm_tuner::resolve_effective_max_memory_mb(
-        configured_max_mem,
-        user_extra_args,
-    );
+    let max_mem =
+        crate::core::jvm_tuner::resolve_effective_max_memory_mb(configured_max_mem, user_extra_args);
     let min_mem = (max_mem / 4).clamp(512, 2048).min(max_mem);
 
-    // Remove any existing -Xmx/-Xms flags and insert our custom ones at the front
     jvm_args.retain(|arg| !arg.starts_with("-Xmx") && !arg.starts_with("-Xms"));
     jvm_args.insert(0, format!("-Xmx{}M", max_mem));
     jvm_args.insert(0, format!("-Xms{}M", min_mem));
-
     tracing::debug!(
         "Memory allocation: -Xms{}M -Xmx{}M (system recommended: {}MB)",
         min_mem,
@@ -3808,97 +3966,248 @@ pub async fn launch_instance(
         get_recommended_max_memory()
     );
 
-    // ========== Smart JVM Tuning ==========
-    // The strategy (see core::jvm_tuner) only depends on the resolved heap
-    // size, the runtime-detected Java major version, the CPU core count and
-    // the JVM vendor - all of which are already available here.
-    let global_tuner_enabled = launcher_settings.enable_jvm_tuner;
-    let tuner_enabled = instance_config
-        .jvm_tuner_mode
-        .resolves_to(global_tuner_enabled);
-
-    let tuned_args = if tuner_enabled {
-        let tuning_input = crate::core::jvm_tuner::TuningInput {
-            max_memory_mb: max_mem,
-            java_major: java_major_version,
-            is_openj9,
-            cpu_cores: std::thread::available_parallelism()
-                .map(|n| n.get() as u32)
-                .unwrap_or(4),
-        };
-        let result = crate::core::jvm_tuner::generate_tuned_args(&tuning_input);
-        tracing::debug!(
-            "JVM tuner active: profile={:?}, generated {} flags",
-            result.profile,
-            result.args.len()
-        );
-        result.args
-    } else {
-        Vec::new()
-    };
-
-    // merge_args keeps the legacy ordering / dedup semantics while giving
-    // user extras the highest precedence: a user -XX flag shadows every
-    // engine flag with the same key so the JVM never sees conflicting flags.
-    jvm_args = crate::core::jvm_tuner::merge_args(
-        jvm_args,
-        &tuned_args,
-        user_extra_args,
-    );
-
-    // Parse game args
-    let game_args = parse_game_arguments(&version_meta, &config)?;
-
-    let redacted_jvm_args = crate::logger::redact::redact_cli_args(&jvm_args);
-    let redacted_game_args = crate::logger::redact::redact_cli_args(&game_args);
-    tracing::debug!("Full JVM args: {:?}", redacted_jvm_args);
-    tracing::debug!("Game args: {:?}", redacted_game_args);
-
-    // Get the main window for behavior control
-    let window = app
-        .get_webview_window("main")
-        .ok_or_else(|| DawnlandError::Unknown("Failed to get main window".to_string()))?;
-
-    // Determine window behavior after game starts
-    let window_behavior = instance_config.window_behavior.clone();
-    let should_hide = window_behavior == "hide";
-    let should_minimize = window_behavior == "minimize";
-
-    // Spawn the process using the resolved Java executable
-    tracing::info!(
-        "Spawning Minecraft (java={}, java_major={}, mem=-Xms{}M/-Xmx{}M, main_class={}, game_dir={:?}, jvm_args={}, game_args={}, classpath={})",
-        java_executable,
-        java_major_version,
-        min_mem,
+    let tuned_args = resolve_tuned_jvm_args(
+        instance_config,
+        launcher_settings.enable_jvm_tuner,
         max_mem,
-        main_class,
-        game_dir,
-        jvm_args.len(),
-        game_args.len(),
-        classpath.len()
+        java_major_version,
+        is_openj9,
     );
+    let merged = crate::core::jvm_tuner::merge_args(jvm_args, &tuned_args, user_extra_args);
+    Ok((merged, min_mem, max_mem))
+}
 
-    let mut cmd = crate::core::utils::create_hidden_command(&java_executable);
-    cmd.current_dir(&game_dir)
-        .args(&jvm_args)
-        .arg(&main_class)
-        .args(&game_args)
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GameLogPayload {
+    version_id: String,
+    #[serde(rename = "type")]
+    stream_type: &'static str,
+    line: String,
+}
+
+fn spawn_game_log_batch_emitter(
+    app: AppHandle,
+    mut gl_rx: tokio::sync::mpsc::Receiver<GameLogPayload>,
+) {
+    tokio::spawn(async move {
+        let mut batch = Vec::with_capacity(64);
+        while let Some(item) = gl_rx.recv().await {
+            batch.push(item);
+            while let Ok(next) = gl_rx.try_recv() {
+                batch.push(next);
+                if batch.len() >= 100 {
+                    break;
+                }
+            }
+            let hit_cap = batch.len() >= 100;
+            if batch.len() == 1 {
+                let _ = app.emit("game-log", &batch[0]);
+            } else {
+                let _ = app.emit("game-logs-batch", &batch);
+            }
+            batch.clear();
+            if !hit_cap {
+                tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+            }
+        }
+    });
+}
+
+fn spawn_game_stream_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+    reader: R,
+    gl_tx: tokio::sync::mpsc::Sender<GameLogPayload>,
+    version_id: String,
+    stream_type: &'static str,
+) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if gl_tx
+                .send(GameLogPayload {
+                    version_id: version_id.clone(),
+                    stream_type,
+                    line,
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+}
+
+fn spawn_game_log_forwarders(
+    app: &AppHandle,
+    version_id: &str,
+    stdout: tokio::process::ChildStdout,
+    stderr: tokio::process::ChildStderr,
+) {
+    let (gl_tx, gl_rx) = tokio::sync::mpsc::channel::<GameLogPayload>(1024);
+    spawn_game_log_batch_emitter(app.clone(), gl_rx);
+    spawn_game_stream_reader(stdout, gl_tx.clone(), version_id.to_string(), "stdout");
+    spawn_game_stream_reader(stderr, gl_tx, version_id.to_string(), "stderr");
+}
+
+struct ExitGuardianCtx {
+    app: AppHandle,
+    version_id: String,
+    window: tauri::WebviewWindow,
+    game_dir: PathBuf,
+    is_openj9: bool,
+    intentionally_killed: Arc<AtomicBool>,
+}
+
+async fn record_exit_playtime_if_succeeded(
+    app: &AppHandle,
+    version_id: &str,
+    start_time: std::time::SystemTime,
+    wait_succeeded: bool,
+) {
+    if !wait_succeeded {
+        return;
+    }
+    let elapsed = start_time.elapsed().unwrap_or_default().as_secs();
+    if let Some(stats_db) = app.try_state::<crate::core::statistics::StatisticsDb>() {
+        if let Err(e) = stats_db
+            .add_playtime(version_id.to_string(), elapsed as i64)
+            .await
+        {
+            tracing::warn!("Failed to add playtime statistics: {}", e);
+        }
+    }
+}
+
+async fn finalize_exited_instance_ui_and_crash(
+    ctx: &ExitGuardianCtx,
+    exit_code: i32,
+    wait_succeeded: bool,
+    start_time: std::time::SystemTime,
+) {
+    let _ = ctx.window.show();
+    let _ = ctx.window.unminimize();
+    let _ = ctx.window.set_focus();
+
+    let was_intentionally_killed = ctx.intentionally_killed.load(Ordering::SeqCst);
+    let mut crash_report_content: Option<String> = None;
+    if wait_succeeded && !was_intentionally_killed {
+        let (report_content, is_real_crash) =
+            crate::core::ai::get_latest_crash_report(&ctx.game_dir, start_time).await;
+        if exit_code != 0 || is_real_crash {
+            crash_report_content = report_content;
+        }
+    }
+
+    let mut payload = serde_json::json!({
+        "versionId": ctx.version_id,
+        "status": "exited",
+        "exitCode": exit_code,
+        "isOpenJ9": ctx.is_openj9,
+        "intentionallyKilled": was_intentionally_killed
+    });
+    if wait_succeeded {
+        payload["crashReport"] = match crash_report_content {
+            Some(report) => serde_json::Value::String(report),
+            None => serde_json::Value::Null,
+        };
+    }
+    let _ = ctx.app.emit("instance-state-changed", payload);
+}
+
+fn spawn_game_exit_guardian(
+    mut child: tokio::process::Child,
+    ctx: ExitGuardianCtx,
+    launch_permit: crate::core::cache::GcOperationPermit,
+) {
+    let start_time = std::time::SystemTime::now();
+    tokio::spawn(async move {
+        let _launch_permit = launch_permit;
+        let (exit_code, wait_succeeded) = match child.wait().await {
+            Ok(status) => {
+                let code = status.code().unwrap_or(-1);
+                tracing::info!("Game exited with code: {}", code);
+                (code, true)
+            }
+            Err(e) => {
+                tracing::error!("Failed to wait for game process: {}", e);
+                (-1, false)
+            }
+        };
+
+        record_exit_playtime_if_succeeded(&ctx.app, &ctx.version_id, start_time, wait_succeeded)
+            .await;
+
+        let is_replaced = if let Some(state) = ctx.app.try_state::<RunningInstances>() {
+            state
+                .cleanup_exited_launch(&ctx.version_id, &ctx.intentionally_killed)
+                .await
+        } else {
+            false
+        };
+
+        if !is_replaced {
+            finalize_exited_instance_ui_and_crash(&ctx, exit_code, wait_succeeded, start_time).await;
+        } else {
+            tracing::info!(
+                "Skipping exit cleanup for instance '{}' (replaced by a newer launch)",
+                ctx.version_id
+            );
+        }
+
+        drop(_launch_permit);
+        crate::core::cache::on_active_task_finished(ctx.app);
+    });
+}
+
+async fn check_disk_status_before_launch(instance_dir: &std::path::Path) -> Result<(), AppError> {
+    let Some(disk_status) = read_instance_status_if_present(instance_dir).await else {
+        return Ok(());
+    };
+    if disk_status.is_busy() {
+        return Err(DawnlandError::Unknown("INSTANCE_BUSY".to_string()).into());
+    }
+    if disk_status.is_install_failed() {
+        return Err(DawnlandError::Unknown("INSTANCE_INSTALL_FAILED".to_string()).into());
+    }
+    Ok(())
+}
+
+fn spawn_minecraft_child(
+    java_executable: &str,
+    game_dir: &std::path::Path,
+    jvm_args: &[String],
+    main_class: &str,
+    game_args: &[String],
+    window: &tauri::WebviewWindow,
+) -> Result<tokio::process::Child, AppError> {
+    let mut cmd = crate::core::utils::create_hidden_command(java_executable);
+    cmd.current_dir(game_dir)
+        .args(jvm_args)
+        .arg(main_class)
+        .args(game_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let mut child = match cmd.spawn()
-    {
-        Ok(c) => c,
+    match cmd.spawn() {
+        Ok(c) => Ok(c),
         Err(e) => {
             let _ = window.show();
             let _ = window.unminimize();
             let _ = window.set_focus();
-            return Err(format!("Failed to start JVM: {e}").into());
+            Err(format!("Failed to start JVM: {e}").into())
         }
-    };
+    }
+}
 
+async fn register_running_instance_process(
+    app: &AppHandle,
+    version_id: &str,
+    game_dir: &std::path::Path,
+    child: &tokio::process::Child,
+) -> Arc<AtomicBool> {
     let pid = child.id().unwrap_or(0);
     tracing::info!("Minecraft process spawned with PID: {}", pid);
 
@@ -3919,38 +4228,43 @@ pub async fn launch_instance(
     };
 
     let intentionally_killed = Arc::new(AtomicBool::new(false));
-    let intentionally_killed_for_waiter = intentionally_killed.clone();
-
     if let Some(state) = app.try_state::<RunningInstances>() {
         let mut map = state.0.lock().await;
         map.insert(
-            version_id.clone(),
+            version_id.to_string(),
             InstanceProcessHandle {
                 pid,
-                game_dir: game_dir.clone(),
-                intentionally_killed,
+                game_dir: game_dir.to_path_buf(),
+                intentionally_killed: intentionally_killed.clone(),
                 #[cfg(windows)]
                 job_handle,
             },
         );
     }
-    drop(_instance_guard);
+    intentionally_killed
+}
 
-    // Apply window behavior AFTER process is successfully spawned
-    if should_hide {
-        let _ = window.hide();
-    } else if should_minimize {
-        let _ = window.minimize();
+async fn apply_post_launch_window_and_stats(
+    app: &AppHandle,
+    window: &tauri::WebviewWindow,
+    version_id: &str,
+    window_behavior: &str,
+) {
+    match window_behavior {
+        "hide" => {
+            let _ = window.hide();
+        }
+        "minimize" => {
+            let _ = window.minimize();
+        }
+        _ => {}
     }
 
-    // Record launch count and time
     if let Some(stats_db) = app.try_state::<crate::core::statistics::StatisticsDb>() {
-        if let Err(e) = stats_db.record_launch(version_id.clone()).await {
+        if let Err(e) = stats_db.record_launch(version_id.to_string()).await {
             tracing::warn!("Failed to record instance launch statistics: {}", e);
         }
     }
-
-    // Emit "running" state to frontend
     let _ = app.emit(
         "instance-state-changed",
         serde_json::json!({
@@ -3958,8 +4272,159 @@ pub async fn launch_instance(
             "status": "running"
         }),
     );
+}
 
-    // Get stdout and stderr
+#[tauri::command]
+pub async fn launch_instance(
+    app: AppHandle,
+    version_id: String,
+    account_uuid: String,
+    server_ip: Option<String>,
+    server_port: Option<u16>,
+) -> Result<(), AppError> {
+    if !validate_instance_id_for_launcher(&version_id).await {
+        return Err(DawnlandError::Unknown("Invalid version ID".to_string()).into());
+    }
+    tracing::info!(
+        "Launching instance {} with account {}",
+        version_id,
+        account_uuid
+    );
+
+    let launch_permit = crate::core::cache::acquire_operation_permit(Some(&app)).await;
+    ensure_instance_not_busy_for_launch(&app, &version_id).await?;
+
+    let instance_lock = crate::core::drop_install::get_instance_lock(&version_id);
+    let _instance_guard = instance_lock.lock().await;
+    let _launch_startup_guard = LAUNCH_STARTUP_LOCK.read().await;
+    ensure_instance_not_busy_for_launch(&app, &version_id).await?;
+
+    let base_dir = get_minecraft_base();
+    let instance_dir = base_dir.join("versions").join(&version_id);
+    check_disk_status_before_launch(&instance_dir).await?;
+
+    apply_global_game_settings(&instance_dir).await;
+    verify_instance_integrity(&app, &instance_dir).await?;
+    let game_dir = instance_dir.clone();
+    let assets_dir = base_dir.join("assets");
+
+    let instance_config = get_instance_config(version_id.clone()).await?;
+    let (server_ip, server_port) =
+        resolve_and_inject_server_info(&instance_config, &game_dir, server_ip, server_port).await;
+    let account = prepare_launch_account(&account_uuid).await?;
+
+    let version_json_path = instance_dir.join(format!("{}.json", version_id));
+    let version_json_content =
+        read_version_json_with_repair(&app, &version_id, &version_json_path).await?;
+    let mut version_meta: VersionMeta = serde_json::from_str(&version_json_content)
+        .map_err(|e| format!("Failed to parse version JSON: {e}"))?;
+
+    maybe_heal_vanilla_version_meta(&version_id, &version_json_path, &instance_config, &mut version_meta).await;
+    let forge_version_id =
+        resolve_inherited_version_chain(&app, base_dir, &version_id, &mut version_meta).await?;
+
+    let main_class = version_meta
+        .main_class
+        .clone()
+        .unwrap_or_else(|| "net.minecraft.client.main.Main".to_string());
+    let jar_version = version_meta.inherits_from.as_deref().unwrap_or(&version_id);
+    let missing_files = verify_and_collect_missing_files(&version_meta, jar_version).await?;
+    let needs_forge_repair =
+        check_forge_core_repair_needed(base_dir, &version_meta, forge_version_id.as_deref()).await;
+    run_preflight_auto_repair(
+        &app,
+        &version_id,
+        missing_files,
+        needs_forge_repair.then_some(forge_version_id.as_deref()).flatten(),
+    )
+    .await?;
+
+    let libraries = version_meta.libraries.as_deref().unwrap_or(&[]);
+    let natives_dir = extract_natives(&version_id, libraries).await?;
+    tracing::debug!("Natives extracted to: {:?}", natives_dir);
+
+    tracing::debug!("Building classpath for version: {}", version_id);
+    let classpath = build_classpath(&version_id, &version_meta, libraries)?;
+    tracing::debug!("Classpath built with {} entries", classpath.len());
+
+    let window_width = if instance_config.window_width > 0 {
+        instance_config.window_width
+    } else {
+        DEFAULT_WINDOW_WIDTH
+    };
+    let window_height = if instance_config.window_height > 0 {
+        instance_config.window_height
+    } else {
+        DEFAULT_WINDOW_HEIGHT
+    };
+    let config = LaunchConfig {
+        version_id: version_id.clone(),
+        account: account.clone(),
+        game_directory: game_dir.clone(),
+        assets_directory: assets_dir,
+        natives_directory: natives_dir,
+        classpath: classpath.clone(),
+        main_class: main_class.clone(),
+        jvm_args: Vec::new(),
+        game_args: Vec::new(),
+        server_ip,
+        server_port,
+        window_width,
+        window_height,
+    };
+
+    let (java_executable, java_major_version, is_openj9) =
+        resolve_and_validate_java(&instance_config, &version_meta).await?;
+    ensure_authlib_injector_if_needed(&app, base_dir, &version_id, &account).await?;
+
+    let (jvm_args, min_mem, max_mem) = build_final_jvm_args(
+        base_dir,
+        &instance_config,
+        &version_meta,
+        &config,
+        java_major_version,
+        is_openj9,
+    )
+    .await?;
+    let game_args = parse_game_arguments(&version_meta, &config)?;
+
+    tracing::debug!("Full JVM args: {:?}", crate::logger::redact::redact_cli_args(&jvm_args));
+    tracing::debug!("Game args: {:?}", crate::logger::redact::redact_cli_args(&game_args));
+
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| DawnlandError::Unknown("Failed to get main window".to_string()))?;
+
+    tracing::info!(
+        "Spawning Minecraft (java={}, java_major={}, mem=-Xms{}M/-Xmx{}M, main_class={}, game_dir={:?}, jvm_args={}, game_args={}, classpath={})",
+        java_executable,
+        java_major_version,
+        min_mem,
+        max_mem,
+        main_class,
+        game_dir,
+        jvm_args.len(),
+        game_args.len(),
+        classpath.len()
+    );
+
+    let mut child = spawn_minecraft_child(
+        &java_executable,
+        &game_dir,
+        &jvm_args,
+        &main_class,
+        &game_args,
+        &window,
+    )?;
+
+    let intentionally_killed_for_waiter =
+        register_running_instance_process(&app, &version_id, &game_dir, &child).await;
+    drop(_launch_startup_guard);
+    drop(_instance_guard);
+
+    apply_post_launch_window_and_stats(&app, &window, &version_id, &instance_config.window_behavior)
+        .await;
+
     let stdout = child
         .stdout
         .take()
@@ -3968,167 +4433,20 @@ pub async fn launch_instance(
         .stderr
         .take()
         .ok_or_else(|| DawnlandError::ProcessError("Failed to capture stderr".to_string()))?;
+    spawn_game_log_forwarders(&app, &version_id, stdout, stderr);
 
-    // Spawn tasks to read output and forward via micro-batched IPC to prevent WebView flooding
-    #[derive(Clone, serde::Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct GameLogPayload {
-        version_id: String,
-        #[serde(rename = "type")]
-        stream_type: &'static str,
-        line: String,
-    }
-
-    let (gl_tx, mut gl_rx) = tokio::sync::mpsc::channel::<GameLogPayload>(1024);
-    let app_for_logs = app.clone();
-    tokio::spawn(async move {
-        let mut batch = Vec::with_capacity(64);
-        while let Some(item) = gl_rx.recv().await {
-            batch.push(item);
-            while let Ok(next) = gl_rx.try_recv() {
-                batch.push(next);
-                if batch.len() >= 100 {
-                    break;
-                }
-            }
-            let hit_cap = batch.len() >= 100;
-            if batch.len() == 1 {
-                let _ = app_for_logs.emit("game-log", &batch[0]);
-            } else {
-                let _ = app_for_logs.emit("game-logs-batch", &batch);
-            }
-            batch.clear();
-            // Only pace when the channel has been drained; keep draining immediately under heavy log bursts
-            // so stdout/stderr reader tasks do not back up and stall the JVM.
-            if !hit_cap {
-                tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-            }
-        }
-    });
-
-    let gl_tx_stdout = gl_tx.clone();
-    let version_id_log1 = version_id.clone();
-    tokio::spawn(async move {
-        let mut reader = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
-            if gl_tx_stdout
-                .send(GameLogPayload {
-                    version_id: version_id_log1.clone(),
-                    stream_type: "stdout",
-                    line,
-                })
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-
-    let gl_tx_stderr = gl_tx;
-    let version_id_log2 = version_id.clone();
-    tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
-            if gl_tx_stderr
-                .send(GameLogPayload {
-                    version_id: version_id_log2.clone(),
-                    stream_type: "stderr",
-                    line,
-                })
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-
-    // Lifecycle Guardian: Async wait for process exit
-    let app_handle_clone = app.clone();
-    let version_id_clone = version_id.clone();
-    let window_clone = window.clone();
-    let game_dir_clone = game_dir.clone();
-    let start_time = std::time::SystemTime::now();
-
-    tokio::spawn(async move {
-        let _launch_permit = launch_permit;
-        // Wait for process to exit
-        let (exit_code, wait_succeeded) = match child.wait().await {
-            Ok(status) => {
-                let code = status.code().unwrap_or(-1);
-                tracing::info!("Game exited with code: {}", code);
-                (code, true)
-            }
-            Err(e) => {
-                tracing::error!("Failed to wait for game process: {}", e);
-                (-1, false)
-            }
-        };
-
-        if wait_succeeded {
-            let elapsed = start_time.elapsed().unwrap_or_default().as_secs();
-            if let Some(stats_db) = app_handle_clone.try_state::<crate::core::statistics::StatisticsDb>() {
-                if let Err(e) = stats_db.add_playtime(version_id_clone.clone(), elapsed as i64).await {
-                    tracing::warn!("Failed to add playtime statistics: {}", e);
-                }
-            }
-        }
-
-        // Only remove state and emit exit if this waiter still owns the current entry
-        // (i.e. it has not been replaced by a newer launch of the same instance).
-        let is_replaced = if let Some(state) = app_handle_clone.try_state::<RunningInstances>() {
-            state
-                .cleanup_exited_launch(&version_id_clone, &intentionally_killed_for_waiter)
-                .await
-        } else {
-            false
-        };
-
-        if !is_replaced {
-            // Restore window visibility when game exits
-            let _ = window_clone.show();
-            let _ = window_clone.unminimize();
-            let _ = window_clone.set_focus();
-
-            // Read the retained flag directly so map purges cannot turn a forced stop into a crash
-            let was_intentionally_killed = intentionally_killed_for_waiter.load(Ordering::SeqCst);
-
-            let mut crash_report_content: Option<String> = None;
-            if wait_succeeded && !was_intentionally_killed {
-                let (report_content, is_real_crash) =
-                    crate::core::ai::get_latest_crash_report(&game_dir_clone, start_time).await;
-                if exit_code != 0 || is_real_crash {
-                    crash_report_content = report_content;
-                }
-            }
-
-            let mut payload = serde_json::json!({
-                "versionId": version_id_clone,
-                "status": "exited",
-                "exitCode": exit_code,
-                "isOpenJ9": is_openj9,
-                "intentionallyKilled": was_intentionally_killed
-            });
-            if wait_succeeded {
-                payload["crashReport"] = match crash_report_content {
-                    Some(report) => serde_json::Value::String(report),
-                    None => serde_json::Value::Null,
-                };
-            }
-
-            let _ = app_handle_clone.emit("instance-state-changed", payload);
-        } else {
-            tracing::info!(
-                "Skipping exit cleanup for instance '{}' (replaced by a newer launch)",
-                version_id_clone
-            );
-        }
-
-        drop(_launch_permit);
-        crate::core::cache::on_active_task_finished(app_handle_clone);
-    });
-
+    spawn_game_exit_guardian(
+        child,
+        ExitGuardianCtx {
+            app,
+            version_id,
+            window,
+            game_dir,
+            is_openj9,
+            intentionally_killed: intentionally_killed_for_waiter,
+        },
+        launch_permit,
+    );
     Ok(())
 }
 
@@ -4668,6 +4986,9 @@ mod tests {
                 authlib_email: None,
                 authlib_url: None,
                 authlib_server_name: None,
+                expires_at: None,
+                ms_auth_flow: None,
+                authlib_profile_bound: None,
             },
             game_directory: PathBuf::from("."),
             assets_directory: PathBuf::from("."),
@@ -4992,7 +5313,7 @@ mod tests {
         write_instance_config_atomic(&fresh_dir.join("dlml.json"), &fresh_cfg)
             .await
             .unwrap();
-        rollback_precreated_instance_status(&fresh_dir, false, false, false).await;
+        rollback_precreated_instance_status(&fresh_dir, false, false, false, None).await;
         assert!(!fresh_dir.exists());
 
         // Case 2: Update on an existing instance -> preserves directory and resets status to Ready.
@@ -5005,9 +5326,489 @@ mod tests {
         write_instance_config_atomic(&existing_dir.join("dlml.json"), &updating_cfg)
             .await
             .unwrap();
-        rollback_precreated_instance_status(&existing_dir, true, true, true).await;
+        rollback_precreated_instance_status(
+            &existing_dir,
+            true,
+            true,
+            true,
+            Some(InstanceStatus::Ready),
+        )
+        .await;
         assert!(existing_dir.exists());
         let loaded = get_instance_config_at(&existing_dir).await.unwrap();
         assert_eq!(loaded.status, InstanceStatus::Ready);
+
+        // Case 3: Retry on an InstallFailed instance -> preserves directory and restores InstallFailed.
+        let failed_dir = temp.path().join("failed_retry_inst");
+        tokio::fs::create_dir_all(&failed_dir).await.unwrap();
+        let retrying_cfg = InstanceConfig {
+            status: InstanceStatus::Installing,
+            ..Default::default()
+        };
+        write_instance_config_atomic(&failed_dir.join("dlml.json"), &retrying_cfg)
+            .await
+            .unwrap();
+        rollback_precreated_instance_status(
+            &failed_dir,
+            true,
+            true,
+            false,
+            Some(InstanceStatus::InstallFailed),
+        )
+        .await;
+        assert!(failed_dir.exists());
+        let loaded_failed = get_instance_config_at(&failed_dir).await.unwrap();
+        assert_eq!(loaded_failed.status, InstanceStatus::InstallFailed);
+    }
+
+    #[tokio::test]
+    async fn test_prepare_fresh_install_dir_respects_external_and_replaces_failed() {
+        use tempfile::tempdir;
+
+        let _cache_guard = crate::core::cache::CACHE_TEST_MUTEX.lock().await;
+        let temp = tempdir().expect("tempdir");
+
+        // 1. External-launcher directory (no dlml.json) must NEVER be overwritten or deleted
+        let external_dir = temp.path().join("external_inst");
+        tokio::fs::create_dir_all(&external_dir).await.unwrap();
+        tokio::fs::write(external_dir.join("external_inst.json"), r#"{"id":"external_inst"}"#)
+            .await
+            .unwrap();
+        let res = prepare_fresh_install_dir(&external_dir, "external_inst", false).await;
+        assert!(res.is_err());
+        assert!(external_dir.join("external_inst.json").exists());
+        assert!(!external_dir.join("dlml.json").exists());
+
+        // 2. Ready Dawnland instance must be rejected
+        let ready_dir = temp.path().join("ready_inst");
+        tokio::fs::create_dir_all(&ready_dir).await.unwrap();
+        write_instance_config_atomic(
+            &ready_dir.join("dlml.json"),
+            &InstanceConfig {
+                status: InstanceStatus::Ready,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(prepare_fresh_install_dir(&ready_dir, "ready_inst", false)
+            .await
+            .is_err());
+
+        // 3. InstallFailed Dawnland directory is safely replaced and marked Installing
+        let failed_dir = temp.path().join("failed_inst");
+        tokio::fs::create_dir_all(&failed_dir).await.unwrap();
+        tokio::fs::write(failed_dir.join("leftover.txt"), b"partial")
+            .await
+            .unwrap();
+        write_instance_config_atomic(
+            &failed_dir.join("dlml.json"),
+            &InstanceConfig {
+                status: InstanceStatus::InstallFailed,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (dir_existed, config_existed, prev) =
+            prepare_fresh_install_dir(&failed_dir, "failed_inst", false)
+                .await
+                .expect("should replace InstallFailed dir");
+        assert!(!dir_existed);
+        assert!(!config_existed);
+        assert_eq!(prev, None);
+        assert!(!failed_dir.join("leftover.txt").exists());
+        assert_eq!(
+            read_instance_status_if_present(&failed_dir).await,
+            Some(InstanceStatus::Installing)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_fresh_install_dir_serializes_concurrent_absent_calls() {
+        use tempfile::tempdir;
+
+        let _cache_guard = crate::core::cache::CACHE_TEST_MUTEX.lock().await;
+        let temp = tempdir().expect("tempdir");
+        let target_dir = temp.path().join("concurrent_absent_inst");
+        assert!(!target_dir.exists());
+
+        let (res1, res2) = tokio::join!(
+            prepare_fresh_install_dir(&target_dir, "concurrent_absent_inst", false),
+            prepare_fresh_install_dir(&target_dir, "concurrent_absent_inst", false),
+        );
+
+        let successes = [&res1, &res2].iter().filter(|r| r.is_ok()).count();
+        let failures: Vec<_> = [&res1, &res2]
+            .into_iter()
+            .filter_map(|r| r.as_ref().err())
+            .collect();
+
+        assert_eq!(successes, 1, "exactly one concurrent call may succeed");
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("already exists"), "unexpected err: {}", failures[0]);
+        assert_eq!(
+            read_instance_status_if_present(&target_dir).await,
+            Some(InstanceStatus::Installing)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_fresh_install_dir_rolls_back_replacement_on_config_write_failure() {
+        use tempfile::tempdir;
+
+        let _cache_guard = crate::core::cache::CACHE_TEST_MUTEX.lock().await;
+        let temp = tempdir().expect("tempdir");
+
+        // 1. Replacing an InstallFailed directory must remove the incomplete replacement dir on error
+        let failed_dir = temp.path().join("failed_rollback_inst");
+        tokio::fs::create_dir_all(&failed_dir).await.unwrap();
+        tokio::fs::write(failed_dir.join("leftover.txt"), b"partial")
+            .await
+            .unwrap();
+        write_instance_config_atomic(
+            &failed_dir.join("dlml.json"),
+            &InstanceConfig {
+                status: InstanceStatus::InstallFailed,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let err = prepare_fresh_install_dir_with_setup(
+            &failed_dir,
+            "failed_rollback_inst",
+            false,
+            || async { Err("simulated dlml.json write failure".to_string()) },
+        )
+        .await
+        .expect_err("config setup failure should propagate");
+        assert!(
+            err.contains("simulated dlml.json write failure"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(
+            !failed_dir.exists(),
+            "incomplete replacement directory without dlml.json must be removed"
+        );
+
+        // Subsequent fresh install must succeed rather than failing with "already exists"
+        prepare_fresh_install_dir(&failed_dir, "failed_rollback_inst", false)
+            .await
+            .expect("subsequent fresh install should succeed");
+        assert_eq!(
+            read_instance_status_if_present(&failed_dir).await,
+            Some(InstanceStatus::Installing)
+        );
+
+        // 2. Previously absent directory must also be removed if config setup fails
+        let absent_dir = temp.path().join("absent_rollback_inst");
+        let err = prepare_fresh_install_dir_with_setup(
+            &absent_dir,
+            "absent_rollback_inst",
+            false,
+            || async { Err("simulated write failure".to_string()) },
+        )
+        .await
+        .expect_err("absent config setup failure should propagate");
+        assert!(
+            err.contains("simulated write failure"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(
+            !absent_dir.exists(),
+            "newly created empty directory must be removed on setup failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ensure_updating_rejects_install_failed_and_preserves_status() {
+        use tempfile::tempdir;
+
+        let temp = tempdir().expect("tempdir");
+
+        // 1. InstallFailed -> rejected and status preserved
+        let failed_dir = temp.path().join("failed_inst");
+        tokio::fs::create_dir_all(&failed_dir).await.unwrap();
+        write_instance_config_atomic(
+            &failed_dir.join("dlml.json"),
+            &InstanceConfig {
+                status: InstanceStatus::InstallFailed,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let err = InstanceConfig::ensure_updating(&failed_dir)
+            .await
+            .expect_err("InstallFailed must reject ensure_updating");
+        assert!(err.contains("installation failed"), "unexpected error: {}", err);
+        assert_eq!(
+            read_instance_status_if_present(&failed_dir).await,
+            Some(InstanceStatus::InstallFailed)
+        );
+
+        // 2. Installing, CancellingInstall, CancellingUpdate, Running -> rejected and unchanged
+        for blocked_status in [
+            InstanceStatus::Installing,
+            InstanceStatus::CancellingInstall,
+            InstanceStatus::CancellingUpdate,
+            InstanceStatus::Running,
+        ] {
+            let dir = temp.path().join(format!("blocked_{:?}", blocked_status));
+            tokio::fs::create_dir_all(&dir).await.unwrap();
+            write_instance_config_atomic(
+                &dir.join("dlml.json"),
+                &InstanceConfig {
+                    status: blocked_status,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                InstanceConfig::ensure_updating(&dir).await.is_err(),
+                "{:?} must reject ensure_updating",
+                blocked_status
+            );
+            assert_eq!(
+                read_instance_status_if_present(&dir).await,
+                Some(blocked_status)
+            );
+        }
+
+        // 3. Ready -> transitions to Updating; Updating -> idempotent Ok(())
+        let ready_dir = temp.path().join("ready_inst");
+        tokio::fs::create_dir_all(&ready_dir).await.unwrap();
+        write_instance_config_atomic(
+            &ready_dir.join("dlml.json"),
+            &InstanceConfig {
+                status: InstanceStatus::Ready,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        InstanceConfig::ensure_updating(&ready_dir)
+            .await
+            .expect("Ready should transition to Updating");
+        assert_eq!(
+            read_instance_status_if_present(&ready_dir).await,
+            Some(InstanceStatus::Updating)
+        );
+        InstanceConfig::ensure_updating(&ready_dir)
+            .await
+            .expect("Updating should be idempotent");
+        assert_eq!(
+            read_instance_status_if_present(&ready_dir).await,
+            Some(InstanceStatus::Updating)
+        );
+
+        // 4. External-launcher directory (no dlml.json) -> transitions to Updating
+        let external_dir = temp.path().join("external_inst");
+        tokio::fs::create_dir_all(&external_dir).await.unwrap();
+        InstanceConfig::ensure_updating(&external_dir)
+            .await
+            .expect("external instance without dlml.json should allow update");
+        assert_eq!(
+            read_instance_status_if_present(&external_dir).await,
+            Some(InstanceStatus::Updating)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_install_failed_persists_backward_compatible_dlml_json() {
+        use tempfile::tempdir;
+
+        let temp = tempdir().expect("tempdir");
+        let dir = temp.path().join("compat_failed_inst");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let config_path = dir.join(CONFIG_FILENAME);
+
+        // 1. Write InstallFailed config; raw JSON must use backward-compatible Installing + hidden + marker
+        write_instance_config_atomic(
+            &config_path,
+            &InstanceConfig {
+                status: InstanceStatus::InstallFailed,
+                hidden: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let raw_content = tokio::fs::read_to_string(&config_path).await.unwrap();
+        let raw_json: serde_json::Value = serde_json::from_str(&raw_content).unwrap();
+        assert_eq!(raw_json["status"], serde_json::json!("installing"));
+        assert_eq!(raw_json["hidden"], serde_json::json!(true));
+        assert_eq!(raw_json["installFailed"], serde_json::json!(true));
+        assert_eq!(
+            raw_json["installFailedHiddenCompat"],
+            serde_json::json!(true)
+        );
+
+        // 2. Deserializes back to InstallFailed with hidden=false and without leaving marker keys in extra
+        let parsed: InstanceConfig = serde_json::from_str(&raw_content).unwrap();
+        assert_eq!(parsed.effective_status(), InstanceStatus::InstallFailed);
+        assert!(!parsed.hidden);
+        assert!(!parsed.extra.contains_key("installFailed"));
+        assert!(!parsed.extra.contains_key("installFailedHiddenCompat"));
+
+        // 2b. Dependency InstallFailed (hidden=true) omits installFailedHiddenCompat and preserves hidden=true
+        let dep_dir = temp.path().join("compat_failed_dep");
+        tokio::fs::create_dir_all(&dep_dir).await.unwrap();
+        let dep_config_path = dep_dir.join(CONFIG_FILENAME);
+        write_instance_config_atomic(
+            &dep_config_path,
+            &InstanceConfig {
+                status: InstanceStatus::InstallFailed,
+                hidden: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let dep_raw_content = tokio::fs::read_to_string(&dep_config_path).await.unwrap();
+        let dep_raw_json: serde_json::Value = serde_json::from_str(&dep_raw_content).unwrap();
+        assert_eq!(dep_raw_json["status"], serde_json::json!("installing"));
+        assert_eq!(dep_raw_json["hidden"], serde_json::json!(true));
+        assert_eq!(dep_raw_json["installFailed"], serde_json::json!(true));
+        assert!(dep_raw_json.get("installFailedHiddenCompat").is_none());
+        let dep_parsed: InstanceConfig = serde_json::from_str(&dep_raw_content).unwrap();
+        assert_eq!(dep_parsed.effective_status(), InstanceStatus::InstallFailed);
+        assert!(dep_parsed.hidden);
+
+        // 3. Even if an older client resets "status" to "ready" while preserving unknown fields,
+        // current client still recovers InstallFailed from the marker.
+        let mut legacy_reset = raw_json.clone();
+        legacy_reset["status"] = serde_json::json!("ready");
+        let parsed_after_legacy_reset: InstanceConfig =
+            serde_json::from_value(legacy_reset).unwrap();
+        assert_eq!(
+            parsed_after_legacy_reset.effective_status(),
+            InstanceStatus::InstallFailed
+        );
+        assert!(!parsed_after_legacy_reset.hidden);
+
+        // 4. Retrying clears both markers and compatibility hidden flag
+        InstanceConfig::ensure_installing(&dir, false)
+            .await
+            .expect("retry ensure_installing should succeed");
+        let retried_content = tokio::fs::read_to_string(&config_path).await.unwrap();
+        let retried_raw: serde_json::Value = serde_json::from_str(&retried_content).unwrap();
+        assert_eq!(retried_raw["status"], serde_json::json!("installing"));
+        assert_eq!(retried_raw["hidden"], serde_json::json!(false));
+        assert!(retried_raw.get("installFailed").is_none());
+        assert!(retried_raw.get("installFailedHiddenCompat").is_none());
+
+        let retried_cfg: InstanceConfig = serde_json::from_str(&retried_content).unwrap();
+        assert_eq!(retried_cfg.effective_status(), InstanceStatus::Installing);
+        assert!(!retried_cfg.hidden);
+
+        // 5. Direct "status": "installFailed" still deserializes to InstallFailed
+        let direct_failed: InstanceConfig =
+            serde_json::from_str(r#"{"status":"installFailed"}"#).unwrap();
+        assert_eq!(direct_failed.effective_status(), InstanceStatus::InstallFailed);
+    }
+
+    #[test]
+    fn test_merge_arg_json_values_and_parent_version_meta() {
+        assert!(is_forge_main_class(Some("cpw.mods.bootstraplauncher.BootstrapLauncher")));
+        assert!(is_forge_main_class(Some("net.minecraftforge.bootstrap.ForgeBootstrap")));
+        assert!(!is_forge_main_class(Some("net.fabricmc.loader.impl.launch.knot.KnotClient")));
+        assert!(!is_forge_main_class(None));
+
+        // All branches of merge_arg_json_values
+        assert_eq!(merge_arg_json_values(None, None), None);
+        assert_eq!(
+            merge_arg_json_values(Some(serde_json::json!(["a"])), None),
+            Some(serde_json::json!(["a"]))
+        );
+        assert_eq!(
+            merge_arg_json_values(None, Some(serde_json::json!(["b"]))),
+            Some(serde_json::json!(["b"]))
+        );
+        assert_eq!(
+            merge_arg_json_values(Some(serde_json::json!(["a"])), Some(serde_json::json!(["b"]))),
+            Some(serde_json::json!(["a", "b"]))
+        );
+        assert_eq!(
+            merge_arg_json_values(Some(serde_json::json!(["a"])), Some(serde_json::json!("b"))),
+            Some(serde_json::json!(["a", "b"]))
+        );
+        assert_eq!(
+            merge_arg_json_values(Some(serde_json::json!("a")), Some(serde_json::json!(["b"]))),
+            Some(serde_json::json!(["a", "b"]))
+        );
+        assert_eq!(
+            merge_arg_json_values(Some(serde_json::json!("a")), Some(serde_json::json!("b"))),
+            Some(serde_json::json!("a"))
+        );
+
+        let mut child: VersionMeta = serde_json::from_str(
+            r#"{
+                "id": "child",
+                "arguments": {"game": ["--child-game"], "jvm": ["-Dchild=1"]},
+                "libraries": [{"name": "child:lib:1"}]
+            }"#,
+        )
+        .unwrap();
+        let parent: VersionMeta = serde_json::from_str(
+            r#"{
+                "id": "parent",
+                "mainClass": "net.minecraft.client.main.Main",
+                "assets": "17",
+                "arguments": {"game": ["--fml.forgeVersion", "47.2.0"], "jvm": ["-Dparent=1"]},
+                "libraries": [{"name": "parent:lib:1"}]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(find_fml_loader_version(&parent), Some("47.2.0"));
+        assert_eq!(find_fml_loader_version(&child), None);
+        merge_parent_version_meta(&mut child, parent);
+        assert_eq!(child.main_class.as_deref(), Some("net.minecraft.client.main.Main"));
+        assert_eq!(child.assets.as_deref(), Some("17"));
+        assert_eq!(child.libraries.as_ref().unwrap().len(), 2);
+        assert_eq!(find_fml_loader_version(&child), Some("47.2.0"));
+    }
+
+    #[tokio::test]
+    async fn test_check_forge_core_repair_and_verify_authlib_sha256() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path();
+        let meta: VersionMeta = serde_json::from_str(
+            r#"{
+                "id": "forge-pack",
+                "arguments": {"game": ["--fml.forgeVersion", "47.2.0"]}
+            }"#,
+        )
+        .unwrap();
+
+        assert!(!check_forge_core_repair_needed(base_dir, &meta, None).await);
+        assert!(check_forge_core_repair_needed(base_dir, &meta, Some("forge-pack")).await);
+
+        let forge_dir = base_dir.join("libraries/net/minecraftforge/forge/1.20.1-47.2.0");
+        tokio::fs::create_dir_all(&forge_dir).await.unwrap();
+        assert!(!check_forge_core_repair_needed(base_dir, &meta, Some("forge-pack")).await);
+
+        // verify_authlib_injector_sha256
+        let jar = tmp.path().join("authlib-injector.jar");
+        tokio::fs::write(&jar, b"hello").await.unwrap();
+        let expected_sha256 = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        assert!(verify_authlib_injector_sha256(&jar, Some(expected_sha256)).await.is_ok());
+        assert!(jar.exists());
+
+        // Missing checksum removes file
+        assert!(verify_authlib_injector_sha256(&jar, None).await.is_err());
+        assert!(!jar.exists());
+
+        // Mismatch removes file
+        tokio::fs::write(&jar, b"tampered").await.unwrap();
+        assert!(verify_authlib_injector_sha256(&jar, Some(expected_sha256)).await.is_err());
+        assert!(!jar.exists());
     }
 }

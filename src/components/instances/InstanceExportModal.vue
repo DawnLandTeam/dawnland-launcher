@@ -161,7 +161,7 @@ async function autoResolveAll() {
   
   for (const mod of modsToResolve) {
     if (!isAutoResolvingAll.value) break; // User stopped it? (Optional, currently no stop button, but good to have)
-    if (!unmatchedMods.value.find(m => m.filename === mod.filename)) continue;
+    if (!unmatchedMods.value.some(m => m.filename === mod.filename)) continue;
     
     // Auto-Scroll to the item
     const elId = `unmatched-${mod.filename.replace(/[^a-zA-Z0-9]/g, '_')}`;
@@ -263,10 +263,10 @@ function handleClose() {
 function formatBytes(bytes: number, decimals = 2) {
     if (!+bytes) return '0 Bytes'
     const k = 1024
-    const dm = decimals < 0 ? 0 : decimals
+    const dm = Math.max(0, decimals)
     const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB', 'ZB', 'YB']
     const i = Math.floor(Math.log(bytes) / Math.log(k))
-    return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`
+    return `${Number.parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`
 }
 </script>
 
@@ -285,29 +285,29 @@ function formatBytes(bytes: number, decimals = 2) {
     <!-- IDLE (Config) State -->
     <div v-if="currentState === 'IDLE'" class="grid gap-4 py-4">
       <div class="grid gap-2">
-        <label class="text-sm font-medium" :class="{ 'text-red-500': !form.name }">
+        <label for="export-modpack-name" class="text-sm font-medium" :class="{ 'text-red-500': !form.name }">
           {{ $t('instances.export.name', 'Modpack Name') }} <span v-if="!form.name">*</span>
         </label>
-        <DInput v-model="form.name" :class="{ '!border-red-500 !ring-red-500': !form.name }" />
+        <DInput id="export-modpack-name" v-model="form.name" :class="{ '!border-red-500 !ring-red-500': !form.name }" />
       </div>
       
       <div class="grid grid-cols-2 gap-4">
         <div class="grid gap-2">
-          <label class="text-sm font-medium" :class="{ 'text-red-500': !form.version }">
+          <label for="export-modpack-version" class="text-sm font-medium" :class="{ 'text-red-500': !form.version }">
             {{ $t('instances.export.version', 'Version') }} <span v-if="!form.version">*</span>
           </label>
-          <DInput v-model="form.version" :class="{ '!border-red-500 !ring-red-500': !form.version }" />
+          <DInput id="export-modpack-version" v-model="form.version" :class="{ '!border-red-500 !ring-red-500': !form.version }" />
         </div>
         <div class="grid gap-2">
-          <label class="text-sm font-medium" :class="{ 'text-red-500': !form.author }">
+          <label for="export-modpack-author" class="text-sm font-medium" :class="{ 'text-red-500': !form.author }">
             {{ $t('instances.export.author', 'Author') }} <span v-if="!form.author">*</span>
           </label>
-          <DInput v-model="form.author" :class="{ '!border-red-500 !ring-red-500': !form.author }" />
+          <DInput id="export-modpack-author" v-model="form.author" :class="{ '!border-red-500 !ring-red-500': !form.author }" />
         </div>
       </div>
 
       <div class="grid gap-2 mt-2">
-        <label class="text-sm font-medium">{{ $t('instances.export.format', 'Format') }}</label>
+        <span class="text-sm font-medium">{{ $t('instances.export.format', 'Format') }}</span>
         <div class="flex gap-2">
           <div 
             @click="form.format = 'modrinth'"

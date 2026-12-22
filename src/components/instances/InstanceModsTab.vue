@@ -7,7 +7,7 @@
       </h3>
     </div>
 
-    <div class="flex-1 overflow-y-auto overflow-x-hidden p-6 flex flex-col gap-4 minimal-scrollbar">
+    <div class="flex-shrink-0 px-6 pt-6 pb-4 flex flex-col gap-4">
       <!-- Vanilla Instance Warning Banner -->
       <div
         v-if="isVanilla"
@@ -35,19 +35,22 @@
         </DInput>
 
         <DButton
+          v-if="autoRenameEnabled"
           variant="outline"
           @click="showRenameModal = true"
-          :disabled="!resourceNamingSettings.enableOnlineTranslation"
-          :title="!resourceNamingSettings.enableOnlineTranslation
-            ? $t('instances.resourceNaming.disabledTip', '已在设置中关闭译名与重命名功能')
-            : $t('instances.resourceNaming.batchRenameBtnTip', '按设置重命名或还原原始文件名')"
+          :title="$t('instances.resourceNaming.batchRenameBtnTip')"
         >
           <FolderSync class="w-4 h-4 mr-1.5" />
-          {{ $t('instances.resourceNaming.batchRenameBtn', '整理文件名') }}
+          {{ $t('instances.resourceNaming.batchRenameBtn') }}
+        </DButton>
+
+        <DButton variant="outline" @click="showPresetModal = true">
+          <Layers class="w-4 h-4 mr-1.5" />
+          {{ $t('instances.applyPreset') }}
         </DButton>
         
-        <DButton variant="outline" @click="loadMods" class="px-3" :disabled="loading">
-          <RefreshCw class="w-4 h-4" :class="{ 'animate-spin': loading }" />
+        <DButton variant="outline" @click="loadMods({ silent: true })" class="px-3" :disabled="loading || refreshing">
+          <RefreshCw class="w-4 h-4" :class="{ 'animate-spin': loading || refreshing }" />
         </DButton>
         
         <DButton variant="primary" @click="handleDownloadMore">
@@ -55,82 +58,91 @@
           {{ $t('instances.downloadMoreMods', 'Download More Mods') }}
         </DButton>
       </div>
+    </div>
 
-      <div v-if="loading" class="flex justify-center items-center py-12">
-        <div class="w-8 h-8 border-4 border-primary border-t-transparent rounded-full animate-spin"></div>
-      </div>
+    <div v-if="loading" class="flex-1 min-h-0 flex justify-center items-center py-12">
+      <div class="w-8 h-8 border-4 border-primary border-t-transparent rounded-full animate-spin"></div>
+    </div>
       
-      <div v-else-if="filteredMods.length === 0" class="flex flex-col items-center justify-center py-16 text-center text-muted-foreground">
-        <Package class="w-16 h-16 mb-4 opacity-20" />
-        <p class="text-lg font-medium">{{ $t('instances.noLocalMods', 'No mods installed for this instance') }}</p>
-      </div>
+    <div v-else-if="displayMods.length === 0" class="flex-1 min-h-0 flex flex-col items-center justify-center py-16 text-center text-muted-foreground">
+      <Package class="w-16 h-16 mb-4 opacity-20" />
+      <p class="text-lg font-medium">{{ $t('instances.noLocalMods', 'No mods installed for this instance') }}</p>
+    </div>
       
-      <div v-else class="grid gap-3">
-        <div 
-          v-for="mod in filteredMods" 
-          :key="mod.filename"
-          class="flex items-center gap-4 p-3 rounded-lg border bg-card text-card-foreground shadow-sm transition-all hover:shadow-md"
-          :class="{'opacity-60': !mod.enabled}"
+    <div v-else v-bind="containerProps" class="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-6 pb-6 minimal-scrollbar">
+      <div v-bind="wrapperProps">
+        <div
+          v-for="{ data: item } in virtualMods"
+          :key="item.mod.filename"
+          class="h-[86px] pb-3"
         >
-          <div class="w-12 h-12 rounded bg-muted flex items-center justify-center overflow-hidden flex-shrink-0 border">
-            <img
-              v-if="mod.iconUrl && !mod.iconError"
-              :src="convertFileSrc(mod.iconUrl)"
-              class="w-full h-full object-cover"
-              @error="mod.iconError = true"
-            />
-            <Puzzle v-else class="w-6 h-6 text-muted-foreground" />
-          </div>
-          
-          <div class="flex-1 min-w-0">
-            <div class="font-medium text-sm truncate" :title="getModDisplay(mod).primaryTitle">
-              {{ getModDisplay(mod).primaryTitle }}
+          <div
+            class="h-full flex items-center gap-4 px-3 rounded-lg border bg-card text-card-foreground shadow-sm transition-all hover:shadow-md"
+            :class="{'opacity-60': !item.mod.enabled}"
+          >
+            <div class="w-12 h-12 rounded bg-muted flex items-center justify-center overflow-hidden flex-shrink-0 border">
+              <img
+                v-if="item.mod.iconUrl && !item.mod.iconError"
+                :src="convertFileSrc(item.mod.iconUrl)"
+                :alt="item.display.primaryTitle"
+                loading="lazy"
+                decoding="async"
+                class="w-full h-full object-cover"
+                @error="item.mod.iconError = true"
+              />
+              <Puzzle v-else class="w-6 h-6 text-muted-foreground" />
             </div>
-            <div class="text-xs text-muted-foreground mt-1 flex items-center gap-2">
-              <span v-if="mod.managedByModpack" class="bg-primary/10 text-primary px-1.5 py-0.5 rounded text-[10px] border border-primary/20">{{ $t('instances.modpack', 'Modpack') }}</span>
-              <span v-else class="bg-secondary text-secondary-foreground px-1.5 py-0.5 rounded text-[10px] border">{{ $t('instances.manual', 'Manual') }}</span>
-              <span v-if="mod.version && !mod.version.includes('${')" class="bg-secondary px-1.5 py-0.5 rounded">{{ mod.version }}</span>
-              <span class="truncate" :title="getModDisplay(mod).secondaryDetail || mod.filename">
-                {{ getModDisplay(mod).secondaryDetail || mod.filename }}
-              </span>
-            </div>
-          </div>
-          
-          <div class="flex items-center gap-2 flex-shrink-0">
-            <DButton
-              v-if="resourceNamingSettings.enableOnlineTranslation"
-              variant="ghost"
-              size="sm"
-              class="px-2"
-              :title="$t('instances.resourceNaming.editTranslationTitle', '自定义中文译名')"
-              @click="openEditTranslation(mod)"
-            >
-              <Languages class="w-4 h-4 text-muted-foreground" />
-            </DButton>
-
-            <DButton 
-              :variant="mod.enabled ? 'outline' : 'secondary'"
-              size="sm"
-              @click="toggleMod(mod)"
-              :disabled="mod.isToggling"
-              class="w-20"
-            >
-              <template v-if="mod.isToggling">
-                <div class="w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin"></div>
-              </template>
-              <template v-else>
-                {{ mod.enabled ? $t('instances.disable', 'Disable') : $t('instances.enable', 'Enable') }}
-              </template>
-            </DButton>
             
-            <DButton 
-              variant="danger" 
-              size="sm" 
-              class="px-2"
-              @click="confirmDelete(mod)"
-            >
-              <Trash2 class="w-4 h-4" />
-            </DButton>
+            <div class="flex-1 min-w-0">
+              <div class="font-medium text-sm truncate" :title="item.display.primaryTitle">
+                {{ item.display.primaryTitle }}
+              </div>
+              <div class="text-xs text-muted-foreground mt-1 flex items-center gap-2">
+                <span v-if="item.mod.managedByModpack" class="bg-primary/10 text-primary px-1.5 py-0.5 rounded text-[10px] border border-primary/20">{{ $t('instances.modpack', 'Modpack') }}</span>
+                <span v-else class="bg-secondary text-secondary-foreground px-1.5 py-0.5 rounded text-[10px] border">{{ $t('instances.manual', 'Manual') }}</span>
+                <span v-if="item.mod.version && !item.mod.version.includes('${')" class="bg-secondary px-1.5 py-0.5 rounded">{{ item.mod.version }}</span>
+                <span class="truncate" :title="item.display.secondaryDetail || item.mod.filename">
+                  {{ item.display.secondaryDetail || item.mod.filename }}
+                </span>
+              </div>
+            </div>
+            
+            <div class="flex items-center gap-2 flex-shrink-0">
+              <DButton
+                v-if="resourceNamingSettings.enableOnlineTranslation"
+                variant="ghost"
+                size="sm"
+                class="px-2"
+                :title="$t('instances.resourceNaming.editTranslationTitle')"
+                @click="openEditTranslation(item.mod)"
+              >
+                <Languages class="w-4 h-4 text-muted-foreground" />
+              </DButton>
+
+              <DButton 
+                :variant="item.mod.enabled ? 'outline' : 'secondary'"
+                size="sm"
+                @click="toggleMod(item.mod)"
+                :disabled="item.mod.isToggling"
+                class="w-20"
+              >
+                <template v-if="item.mod.isToggling">
+                  <div class="w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin"></div>
+                </template>
+                <template v-else>
+                  {{ item.mod.enabled ? $t('instances.disable', 'Disable') : $t('instances.enable', 'Enable') }}
+                </template>
+              </DButton>
+              
+              <DButton 
+                variant="danger" 
+                size="sm" 
+                class="px-2"
+                @click="confirmDelete(item.mod)"
+              >
+                <Trash2 class="w-4 h-4" />
+              </DButton>
+            </div>
           </div>
         </div>
       </div>
@@ -173,31 +185,41 @@
       :instance-id="instanceId"
       :categories="['Mod']"
       @update:open="showRenameModal = $event"
-      @applied="loadMods"
+      @applied="loadMods({ silent: true })"
     />
 
     <ResourceTranslationEditModal
       :open="showEditTranslationModal"
       :target="editingTranslationTarget"
       @update:open="showEditTranslationModal = $event"
-      @saved="loadMods"
+      @saved="loadMods({ silent: true })"
+    />
+
+    <InstancePresetModal
+      :open="showPresetModal"
+      :instance-id="instanceId"
+      category="mods"
+      @update:open="showPresetModal = $event"
+      @applied="loadMods({ silent: true })"
     />
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted, onActivated } from 'vue';
+import { useVirtualList } from '@vueuse/core';
 import { useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { Package, Search, Puzzle, Download, Trash2, RefreshCw, AlertCircle, FolderSync, Languages } from '@lucide/vue';
+import { Package, Search, Puzzle, Download, Trash2, RefreshCw, AlertCircle, FolderSync, Languages, Layers } from '@lucide/vue';
 import { AlertDialog, AlertDialogTitle, AlertDialogDescription } from '../ui/alert-dialog';
 import DInput from '../ui/DInput.vue';
 import DButton from '../ui/DButton.vue';
 import ModLoaderInstallDialog from './ModLoaderInstallDialog.vue';
 import ResourceRenameModal from './ResourceRenameModal.vue';
 import ResourceTranslationEditModal, { type TranslationEditTarget } from './ResourceTranslationEditModal.vue';
+import InstancePresetModal from './InstancePresetModal.vue';
 import { useInstances } from '../../composables/useInstances';
 import { formatResourceDisplay, useResourceNaming } from '../../composables/useResourceNaming';
 import { toast } from '../../composables/useToast';
@@ -215,9 +237,10 @@ const props = defineProps<{
 }>();
 
 const { instances, fetchInstances } = useInstances();
-const { resourceNamingSettings, refreshResourceNamingSettings } = useResourceNaming();
+const { resourceNamingSettings, autoRenameEnabled, refreshResourceNamingSettings } = useResourceNaming();
 const showInstallDialog = ref(false);
 const showRenameModal = ref(false);
+const showPresetModal = ref(false);
 const showEditTranslationModal = ref(false);
 const editingTranslationTarget = ref<TranslationEditTarget | null>(null);
 
@@ -245,6 +268,7 @@ interface LocalMod extends LocalModItem {
 
 const mods = ref<LocalMod[]>([]);
 const loading = ref(false);
+const refreshing = ref(false);
 const searchQuery = ref('');
 
 const showDeleteConfirm = ref(false);
@@ -287,17 +311,43 @@ const filteredMods = computed(() => {
   );
 });
 
+const displayMods = computed(() =>
+  filteredMods.value.map((mod) => ({
+    mod,
+    display: getModDisplay(mod),
+  }))
+);
+
+const {
+  list: virtualMods,
+  containerProps,
+  wrapperProps,
+  scrollTo,
+} = useVirtualList(displayMods, {
+  itemHeight: 86,
+  overscan: 6,
+});
+
+watch(searchQuery, () => {
+  scrollTo(0);
+});
+
 let loadSeq = 0;
 
-async function loadMods() {
+async function loadMods(options?: { silent?: boolean }) {
   const currentInstanceId = props.instanceId;
   if (!currentInstanceId) {
     mods.value = [];
     return;
   }
-  
+
   const seq = ++loadSeq;
-  loading.value = true;
+  const isSilent = Boolean(options?.silent && mods.value.length > 0);
+  if (isSilent) {
+    refreshing.value = true;
+  } else {
+    loading.value = true;
+  }
   try {
     const result = await invoke<LocalModItem[]>('get_installed_mods', { versionId: currentInstanceId });
     if (seq !== loadSeq || props.instanceId !== currentInstanceId) {
@@ -320,19 +370,21 @@ async function loadMods() {
   } finally {
     if (seq === loadSeq && props.instanceId === currentInstanceId) {
       loading.value = false;
+      refreshing.value = false;
     }
   }
 }
 
 watch(() => props.instanceId, () => {
   searchQuery.value = '';
+  mods.value = [];
   loadMods();
 }, { immediate: true });
 
 function handleAssetsUpdated(event: Event) {
   const detail = (event as CustomEvent<InstanceAssetsUpdatedDetail>).detail;
   if (detail && detail.instanceId === props.instanceId && detail.kinds.includes('Mod')) {
-    loadMods();
+    loadMods({ silent: true });
   }
 }
 
@@ -343,12 +395,12 @@ function handleNamingSettingsUpdated() {
 let unlistenTranslationUpdate: UnlistenFn | null = null;
 
 onMounted(async () => {
-  window.addEventListener(INSTANCE_ASSETS_UPDATED_EVENT, handleAssetsUpdated);
-  window.addEventListener(RESOURCE_NAMING_UPDATED_EVENT, handleNamingSettingsUpdated);
+  globalThis.addEventListener(INSTANCE_ASSETS_UPDATED_EVENT, handleAssetsUpdated);
+  globalThis.addEventListener(RESOURCE_NAMING_UPDATED_EVENT, handleNamingSettingsUpdated);
   try {
     unlistenTranslationUpdate = await listen<{ instanceId: string }>('instance-translations-updated', (ev) => {
       if (ev.payload?.instanceId === props.instanceId) {
-        loadMods();
+        loadMods({ silent: true });
       }
     });
   } catch {
@@ -358,12 +410,12 @@ onMounted(async () => {
 
 onActivated(() => {
   refreshResourceNamingSettings();
-  loadMods();
+  loadMods({ silent: true });
 });
 
 onUnmounted(() => {
-  window.removeEventListener(INSTANCE_ASSETS_UPDATED_EVENT, handleAssetsUpdated);
-  window.removeEventListener(RESOURCE_NAMING_UPDATED_EVENT, handleNamingSettingsUpdated);
+  globalThis.removeEventListener(INSTANCE_ASSETS_UPDATED_EVENT, handleAssetsUpdated);
+  globalThis.removeEventListener(RESOURCE_NAMING_UPDATED_EVENT, handleNamingSettingsUpdated);
   if (unlistenTranslationUpdate) {
     unlistenTranslationUpdate();
     unlistenTranslationUpdate = null;

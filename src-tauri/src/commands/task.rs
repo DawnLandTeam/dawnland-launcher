@@ -1,6 +1,6 @@
 use crate::core::task::{TaskError, TaskManager, TaskState};
 use crate::error::{AppError, DawnlandError};
-use tauri::State;
+use tauri::{Manager, State};
 
 #[tauri::command]
 pub async fn get_task_history(
@@ -47,11 +47,103 @@ struct RetryInstancePrecreate {
     dir_existed: bool,
     config_existed: bool,
     is_update: bool,
+    previous_status: Option<crate::models::instance::InstanceStatus>,
     _startup_guard: crate::core::task::manager::InstanceStartupGuard,
+}
+
+async fn ensure_instance_not_running(
+    running_instances: Option<&crate::core::launcher::RunningInstances>,
+    instance_name: &str,
+) -> Result<(), AppError> {
+    if let Some(running) = running_instances {
+        if running.is_instance_running(instance_name).await {
+            return Err(DawnlandError::Unknown("GAME_IS_RUNNING".to_string()).into());
+        }
+    }
+    Ok(())
+}
+
+async fn ensure_asset_target_allows_modification(
+    versions_dir: &std::path::Path,
+    instance_id: Option<&str>,
+    target_dir: Option<&str>,
+) -> Result<(), AppError> {
+    let status = if let Some(id) = instance_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if !crate::core::fs_utils::is_safe_single_name(id) {
+            return Err(DawnlandError::Unknown("Invalid instance name".to_string()).into());
+        }
+        crate::core::launcher::read_instance_status_if_present(&versions_dir.join(id)).await
+    } else if let Some(td) = target_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut found = None;
+        for ancestor in std::path::Path::new(td).ancestors().take(4) {
+            if let Some(s) =
+                crate::core::launcher::read_instance_status_if_present(ancestor).await
+            {
+                found = Some(s);
+                break;
+            }
+        }
+        found
+    } else {
+        None
+    };
+
+    if let Some(status) = status {
+        if status.is_install_failed() {
+            return Err(DawnlandError::Unknown(
+                "Cannot modify instance because its installation failed".to_string(),
+            )
+            .into());
+        }
+        if status.is_busy() {
+            return Err(DawnlandError::Unknown(
+                "Instance is currently installing or updating".to_string(),
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+async fn prepare_retry_dir_locked(
+    dir: &std::path::Path,
+    target_name: &str,
+    is_dependency: bool,
+    is_update: bool,
+    running_instances: Option<&crate::core::launcher::RunningInstances>,
+) -> Result<(bool, bool, Option<crate::models::instance::InstanceStatus>), AppError> {
+    let instance_lock = crate::core::drop_install::get_instance_lock(target_name);
+    let _guard = instance_lock.lock().await;
+    if !is_dependency {
+        ensure_instance_not_running(running_instances, target_name).await?;
+    }
+    let dir_existed = dir.exists();
+    let config_existed = dir.join("dlml.json").exists();
+    let previous_status = if config_existed {
+        crate::core::launcher::read_instance_status_if_present(dir).await
+    } else {
+        None
+    };
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|e| DawnlandError::Unknown(format!("Failed to create instance directory: {}", e)))?;
+    let setup_res = if is_update {
+        crate::core::launcher::InstanceConfig::ensure_updating(dir).await
+    } else {
+        crate::core::launcher::InstanceConfig::ensure_installing(dir, is_dependency).await
+    };
+    if let Err(err) = setup_res {
+        if !dir_existed {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
+        return Err(DawnlandError::Unknown(err).into());
+    }
+    Ok((dir_existed, config_existed, previous_status))
 }
 
 async fn prepare_retry_instance_dir(
     task_manager: &TaskManager,
+    running_instances: Option<&crate::core::launcher::RunningInstances>,
     target_name: &str,
     is_dependency: bool,
     is_update: bool,
@@ -59,7 +151,31 @@ async fn prepare_retry_instance_dir(
     if !crate::core::fs_utils::is_safe_single_name(target_name) {
         return Err(DawnlandError::Unknown("Invalid instance name".to_string()).into());
     }
-    let startup_guard = task_manager.start_instance_install(target_name);
+    let Some(startup_guard) = task_manager.try_start_instance_install(target_name) else {
+        return Err(DawnlandError::Unknown(format!("CONFLICTING_TASK:{}", target_name)).into());
+    };
+    if !is_dependency {
+        ensure_instance_not_running(running_instances, target_name).await?;
+    }
+    if task_manager.is_instance_busy(target_name).await {
+        return Err(DawnlandError::Unknown(format!("CONFLICTING_TASK:{}", target_name)).into());
+    }
+    if let Ok(all_tasks) = task_manager.load_history().await {
+        for t in all_tasks {
+            if t.status.is_active()
+                && t.task_type
+                    .instance_id()
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(target_name))
+            {
+                return Err(DawnlandError::Unknown(format!(
+                    "CONFLICTING_TASK:{}",
+                    t.task_type.name()
+                ))
+                .into());
+            }
+        }
+    }
     let dir = if is_dependency {
         crate::core::mojang::get_dawnland_cache().join(target_name)
     } else {
@@ -67,21 +183,20 @@ async fn prepare_retry_instance_dir(
             .join("versions")
             .join(target_name)
     };
-    let dir_existed = dir.exists();
-    let config_existed = dir.join("dlml.json").exists();
-    let _ = tokio::fs::create_dir_all(&dir).await;
-    if is_update {
-        let _ = crate::core::launcher::InstanceConfig::ensure_updating(&dir).await;
-    } else {
-        crate::core::launcher::InstanceConfig::ensure_installing(&dir, is_dependency)
-            .await
-            .map_err(DawnlandError::Unknown)?;
-    }
+    let (dir_existed, config_existed, previous_status) = prepare_retry_dir_locked(
+        &dir,
+        target_name,
+        is_dependency,
+        is_update,
+        running_instances,
+    )
+    .await?;
     Ok(RetryInstancePrecreate {
         dir,
         dir_existed,
         config_existed,
         is_update,
+        previous_status,
         _startup_guard: startup_guard,
     })
 }
@@ -104,6 +219,7 @@ async fn spawn_retry_with_rollback<T: crate::core::task::ExecutableTask + 'stati
                 prep.dir_existed,
                 prep.config_existed,
                 prep.is_update,
+                prep.previous_status,
             )
             .await;
             Err(DawnlandError::Unknown(e.to_string()).into())
@@ -133,6 +249,10 @@ pub async fn retry_task(
 
     use crate::core::task::TaskType;
 
+    let running_instances_state = app.try_state::<crate::core::launcher::RunningInstances>();
+    let running_instances = running_instances_state.as_deref();
+    let versions_dir = crate::core::mojang::get_minecraft_base().join("versions");
+
     let _new_task_id = match task.task_type.clone() {
         TaskType::InstallVanilla {
             version_id,
@@ -149,7 +269,14 @@ pub async fn retry_task(
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(&version_id)
             };
-            let prep = prepare_retry_instance_dir(&task_manager, target_name, is_dep, false).await?;
+            let prep = prepare_retry_instance_dir(
+                &task_manager,
+                running_instances,
+                target_name,
+                is_dep,
+                false,
+            )
+            .await?;
 
             let executable = crate::core::mojang::InstallVanillaTask {
                 options: crate::core::mojang::VanillaInstallOptions {
@@ -176,9 +303,14 @@ pub async fn retry_task(
             is_dependency,
         } => {
             let is_dep = is_dependency.unwrap_or(false);
-            let prep =
-                prepare_retry_instance_dir(&task_manager, &custom_instance_name, is_dep, false)
-                    .await?;
+            let prep = prepare_retry_instance_dir(
+                &task_manager,
+                running_instances,
+                &custom_instance_name,
+                is_dep,
+                false,
+            )
+            .await?;
 
             let executable = crate::core::forge::InstallForgeTask {
                 options: crate::core::forge::InstallForgeOptions {
@@ -206,9 +338,14 @@ pub async fn retry_task(
             is_dependency,
         } => {
             let is_dep = is_dependency.unwrap_or(false);
-            let prep =
-                prepare_retry_instance_dir(&task_manager, &custom_instance_name, is_dep, false)
-                    .await?;
+            let prep = prepare_retry_instance_dir(
+                &task_manager,
+                running_instances,
+                &custom_instance_name,
+                is_dep,
+                false,
+            )
+            .await?;
 
             let executable = crate::core::fabric::InstallFabricTask {
                 options: crate::core::fabric::InstallFabricOptions {
@@ -237,9 +374,14 @@ pub async fn retry_task(
             pack_version_id,
             pack_file_name,
         } => {
-            let prep =
-                prepare_retry_instance_dir(&task_manager, &instance_name, false, is_update)
-                    .await?;
+            let prep = prepare_retry_instance_dir(
+                &task_manager,
+                running_instances,
+                &instance_name,
+                false,
+                is_update,
+            )
+            .await?;
 
             let executable = crate::commands::modpack::InstallModpackTask {
                 options: crate::commands::modpack::InstallModpackOptions {
@@ -276,6 +418,12 @@ pub async fn retry_task(
             original_filename,
             version_number,
         } => {
+            ensure_asset_target_allows_modification(
+                &versions_dir,
+                instance_id.as_deref(),
+                target_dir.as_deref(),
+            )
+            .await?;
             let executable = crate::core::manager::InstallModTask {
                 options: crate::core::manager::InstallModOptions {
                     source,
@@ -310,6 +458,12 @@ pub async fn retry_task(
             original_filename,
             version_number,
         } => {
+            ensure_asset_target_allows_modification(
+                &versions_dir,
+                instance_id.as_deref(),
+                target_dir.as_deref(),
+            )
+            .await?;
             let executable = crate::core::manager::InstallResourcepackTask {
                 options: crate::core::manager::InstallResourcepackOptions {
                     source,
@@ -338,9 +492,14 @@ pub async fn retry_task(
             pack_version_id,
             pack_file_name,
         } => {
-            let prep =
-                prepare_retry_instance_dir(&task_manager, &instance_name, false, is_update)
-                    .await?;
+            let prep = prepare_retry_instance_dir(
+                &task_manager,
+                running_instances,
+                &instance_name,
+                false,
+                is_update,
+            )
+            .await?;
 
             let executable = crate::commands::modpack::InstallOnlineModpackTask {
                 options: crate::commands::modpack::InstallOnlineModpackOptions {
@@ -374,6 +533,12 @@ pub async fn retry_task(
             original_filename,
             version_number,
         } => {
+            ensure_asset_target_allows_modification(
+                &versions_dir,
+                instance_id.as_deref(),
+                target_dir.as_deref(),
+            )
+            .await?;
             let executable = crate::core::manager::InstallShaderpackTask {
                 options: crate::core::manager::InstallShaderpackOptions {
                     source,
@@ -402,6 +567,12 @@ pub async fn retry_task(
             download_url,
             file_id,
         } => {
+            ensure_asset_target_allows_modification(
+                &versions_dir,
+                instance_id.as_deref(),
+                target_dir.as_deref(),
+            )
+            .await?;
             let executable = crate::core::manager::InstallWorldTask {
                 options: crate::core::manager::InstallWorldOptions {
                     source,
@@ -430,6 +601,12 @@ pub async fn retry_task(
             original_filename,
             version_number,
         } => {
+            ensure_asset_target_allows_modification(
+                &versions_dir,
+                instance_id.as_deref(),
+                target_dir.as_deref(),
+            )
+            .await?;
             let executable = crate::core::manager::InstallDatapackTask {
                 options: crate::core::manager::InstallDatapackOptions {
                     source,
@@ -455,7 +632,16 @@ pub async fn retry_task(
             loader_type,
             loader_version,
         } => {
-            crate::core::mod_loader::spawn_loader_install_task(
+            let _ = crate::core::mod_loader::get_instance_dir(&instance_id)?;
+            let prep = prepare_retry_instance_dir(
+                &task_manager,
+                running_instances,
+                &instance_id,
+                false,
+                true,
+            )
+            .await?;
+            match crate::core::mod_loader::spawn_loader_install_task(
                 &task_manager,
                 Some(task_id.clone()),
                 instance_id,
@@ -465,7 +651,20 @@ pub async fn retry_task(
                 task.task_type,
             )
             .await
-            .map_err(|e| e.to_string())?
+            {
+                Ok(id) => id,
+                Err(e) => {
+                    crate::core::launcher::rollback_precreated_instance_status(
+                        &prep.dir,
+                        prep.dir_existed,
+                        prep.config_existed,
+                        prep.is_update,
+                        prep.previous_status,
+                    )
+                    .await;
+                    return Err(DawnlandError::Unknown(e).into());
+                }
+            }
         }
         TaskType::SwitchInstanceLoaderVersion {
             instance_id,
@@ -474,7 +673,16 @@ pub async fn retry_task(
             new_loader_version,
             ..
         } => {
-            crate::core::mod_loader::spawn_loader_install_task(
+            let _ = crate::core::mod_loader::get_instance_dir(&instance_id)?;
+            let prep = prepare_retry_instance_dir(
+                &task_manager,
+                running_instances,
+                &instance_id,
+                false,
+                true,
+            )
+            .await?;
+            match crate::core::mod_loader::spawn_loader_install_task(
                 &task_manager,
                 Some(task_id.clone()),
                 instance_id,
@@ -484,7 +692,20 @@ pub async fn retry_task(
                 task.task_type,
             )
             .await
-            .map_err(|e| e.to_string())?
+            {
+                Ok(id) => id,
+                Err(e) => {
+                    crate::core::launcher::rollback_precreated_instance_status(
+                        &prep.dir,
+                        prep.dir_existed,
+                        prep.config_existed,
+                        prep.is_update,
+                        prep.previous_status,
+                    )
+                    .await;
+                    return Err(DawnlandError::Unknown(e).into());
+                }
+            }
         }
         TaskType::UninstallInstanceLoader {
             instance_id,
@@ -492,6 +713,15 @@ pub async fn retry_task(
             mod_handling_mode,
             ..
         } => {
+            let _ = crate::core::mod_loader::get_instance_dir(&instance_id)?;
+            let prep = prepare_retry_instance_dir(
+                &task_manager,
+                running_instances,
+                &instance_id,
+                false,
+                true,
+            )
+            .await?;
             let executable = crate::core::mod_loader::UninstallInstanceLoaderTask {
                 options: crate::core::mod_loader::UninstallInstanceLoaderOptions {
                     instance_id,
@@ -499,10 +729,14 @@ pub async fn retry_task(
                     mc_version: Some(mc_version),
                 },
             };
-            task_manager
-                .spawn_task_with_id(task_id.clone(), task.task_type, executable)
-                .await
-                .map_err(|e| e.to_string())?
+            spawn_retry_with_rollback(
+                &task_manager,
+                task_id.clone(),
+                task.task_type,
+                executable,
+                prep,
+            )
+            .await?
         }
         TaskType::InstallPreset { .. } => {
             return Err(DawnlandError::Unknown("Cannot retry preset install task".to_string()).into())
@@ -525,11 +759,18 @@ pub async fn task_create(
     use crate::core::task::TaskType;
 
     tracing::info!("task_create: type={task_type}");
+    let versions_dir = crate::core::mojang::get_minecraft_base().join("versions");
 
     let task_id = match task_type.as_str() {
         "install-mod" => {
             let options: crate::core::manager::InstallModOptions = serde_json::from_value(payload)
                 .map_err(|e| DawnlandError::Unknown(format!("Invalid payload: {}", e)))?;
+            ensure_asset_target_allows_modification(
+                &versions_dir,
+                options.instance_id.as_deref(),
+                options.target_dir.as_deref(),
+            )
+            .await?;
 
             let task_type_enum = TaskType::InstallMod {
                 source: options.source.clone(),
@@ -557,6 +798,12 @@ pub async fn task_create(
             let options: crate::core::manager::InstallResourcepackOptions =
                 serde_json::from_value(payload)
                     .map_err(|e| DawnlandError::Unknown(format!("Invalid payload: {}", e)))?;
+            ensure_asset_target_allows_modification(
+                &versions_dir,
+                options.instance_id.as_deref(),
+                options.target_dir.as_deref(),
+            )
+            .await?;
 
             let task_type_enum = TaskType::InstallResourcepack {
                 source: options.source.clone(),
@@ -581,6 +828,12 @@ pub async fn task_create(
             let options: crate::core::manager::InstallDatapackOptions =
                 serde_json::from_value(payload)
                     .map_err(|e| DawnlandError::Unknown(format!("Invalid payload: {}", e)))?;
+            ensure_asset_target_allows_modification(
+                &versions_dir,
+                options.instance_id.as_deref(),
+                options.target_dir.as_deref(),
+            )
+            .await?;
 
             let task_type_enum = TaskType::InstallDatapack {
                 source: options.source.clone(),
@@ -605,6 +858,12 @@ pub async fn task_create(
             let options: crate::core::manager::InstallShaderpackOptions =
                 serde_json::from_value(payload)
                     .map_err(|e| DawnlandError::Unknown(format!("Invalid payload: {}", e)))?;
+            ensure_asset_target_allows_modification(
+                &versions_dir,
+                options.instance_id.as_deref(),
+                options.target_dir.as_deref(),
+            )
+            .await?;
 
             let task_type_enum = TaskType::InstallShaderpack {
                 source: options.source.clone(),
@@ -629,6 +888,12 @@ pub async fn task_create(
             let options: crate::core::manager::InstallWorldOptions =
                 serde_json::from_value(payload)
                     .map_err(|e| DawnlandError::Unknown(format!("Invalid payload: {}", e)))?;
+            ensure_asset_target_allows_modification(
+                &versions_dir,
+                options.instance_id.as_deref(),
+                options.target_dir.as_deref(),
+            )
+            .await?;
 
             let task_type_enum = TaskType::InstallWorld {
                 source: options.source.clone(),
@@ -650,6 +915,12 @@ pub async fn task_create(
             let options: crate::core::manager::InstallPresetOptions =
                 serde_json::from_value(payload)
                     .map_err(|e| DawnlandError::Unknown(format!("Invalid payload: {}", e)))?;
+            ensure_asset_target_allows_modification(
+                &versions_dir,
+                Some(options.instance_id.as_str()),
+                None,
+            )
+            .await?;
 
             let task_type_enum = TaskType::InstallPreset {
                 preset_name: options.preset_name.clone(),
@@ -682,4 +953,196 @@ pub async fn delete_task(
         .delete_task(task_id)
         .await
         .map_err(|e| DawnlandError::Unknown(e.to_string()).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prepare_retry_dir_locked;
+    use crate::core::launcher::{
+        read_instance_status_if_present, update_instance_config, InstanceProcessHandle,
+        InstanceStatus, RunningInstances,
+    };
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use tempfile::tempdir;
+    use tokio::sync::Mutex;
+
+    fn make_running_instances(instance_name: &str, game_dir: PathBuf) -> RunningInstances {
+        let mut map = HashMap::new();
+        map.insert(
+            instance_name.to_string(),
+            InstanceProcessHandle {
+                pid: std::process::id(),
+                game_dir,
+                intentionally_killed: Arc::new(AtomicBool::new(false)),
+                #[cfg(windows)]
+                job_handle: None,
+            },
+        );
+        RunningInstances(Arc::new(Mutex::new(map)))
+    }
+
+    #[tokio::test]
+    async fn test_prepare_retry_dir_locked_rejects_running_update_without_mutating_dlml() {
+        let _cache_guard = crate::core::cache::CACHE_TEST_MUTEX.lock().await;
+        let temp = tempdir().expect("tempdir");
+        let dir = temp.path().join("RunningPack");
+        update_instance_config(&dir, |cfg| cfg.set_status(InstanceStatus::Ready))
+            .await
+            .expect("seed dlml.json");
+
+        let running = make_running_instances("RunningPack", dir.clone());
+        let err = prepare_retry_dir_locked(&dir, "runningpack", false, true, Some(&running))
+            .await
+            .expect_err("running update retry must be rejected");
+        assert!(
+            err.message.contains("GAME_IS_RUNNING"),
+            "unexpected error message: {}",
+            err.message
+        );
+        assert_eq!(
+            read_instance_status_if_present(&dir).await,
+            Some(InstanceStatus::Ready)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_retry_dir_locked_rejects_running_fresh_install_without_mutating_dlml() {
+        let _cache_guard = crate::core::cache::CACHE_TEST_MUTEX.lock().await;
+        let temp = tempdir().expect("tempdir");
+        let dir = temp.path().join("RunningPack");
+        update_instance_config(&dir, |cfg| cfg.set_status(InstanceStatus::Ready))
+            .await
+            .expect("seed dlml.json");
+
+        let running = make_running_instances("RunningPack", dir.clone());
+        let err = prepare_retry_dir_locked(&dir, "RunningPack", false, false, Some(&running))
+            .await
+            .expect_err("running non-update retry must be rejected");
+        assert!(
+            err.message.contains("GAME_IS_RUNNING"),
+            "unexpected error message: {}",
+            err.message
+        );
+        assert_eq!(
+            read_instance_status_if_present(&dir).await,
+            Some(InstanceStatus::Ready)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_retry_dir_locked_allows_dependency_and_idle_update() {
+        let _cache_guard = crate::core::cache::CACHE_TEST_MUTEX.lock().await;
+        let temp = tempdir().expect("tempdir");
+        let dir = temp.path().join("RunningPack");
+        let dep_dir = temp.path().join("dep_cache");
+        update_instance_config(&dir, |cfg| cfg.set_status(InstanceStatus::Ready))
+            .await
+            .expect("seed dlml.json");
+
+        let running = make_running_instances("RunningPack", dir.clone());
+        prepare_retry_dir_locked(&dep_dir, "RunningPack", true, false, Some(&running))
+            .await
+            .expect("dependency retry should not be blocked by running instance");
+
+        {
+            let mut map = running.0.lock().await;
+            map.remove("RunningPack");
+        }
+        prepare_retry_dir_locked(&dir, "RunningPack", false, true, Some(&running))
+            .await
+            .expect("idle update retry should succeed");
+        assert_eq!(
+            read_instance_status_if_present(&dir).await,
+            Some(InstanceStatus::Updating)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ensure_asset_target_allows_modification_rejects_install_failed_and_busy() {
+        use super::ensure_asset_target_allows_modification;
+
+        let temp = tempdir().expect("tempdir");
+        let versions_dir = temp.path().join("versions");
+
+        // 1. InstallFailed instance targeted by instance_id or nested target_dir -> rejected
+        let failed_dir = versions_dir.join("failed_pack");
+        tokio::fs::create_dir_all(failed_dir.join("mods"))
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(failed_dir.join("saves").join("world1").join("datapacks"))
+            .await
+            .unwrap();
+        update_instance_config(&failed_dir, |cfg| {
+            cfg.set_status(InstanceStatus::InstallFailed)
+        })
+        .await
+        .expect("seed failed dlml.json");
+
+        let err = ensure_asset_target_allows_modification(&versions_dir, Some("failed_pack"), None)
+            .await
+            .expect_err("InstallFailed instance_id should be rejected");
+        assert!(
+            err.message.contains("installation failed"),
+            "unexpected error: {}",
+            err.message
+        );
+
+        for nested in [
+            failed_dir.join("mods"),
+            failed_dir.join("saves").join("world1").join("datapacks"),
+        ] {
+            let td = nested.to_string_lossy().to_string();
+            let err = ensure_asset_target_allows_modification(&versions_dir, None, Some(&td))
+                .await
+                .expect_err("InstallFailed target_dir should be rejected");
+            assert!(
+                err.message.contains("installation failed"),
+                "unexpected error for {}: {}",
+                td,
+                err.message
+            );
+        }
+
+        // 2. Installing / Updating instance -> rejected
+        for (name, busy_status) in [
+            ("busy_installing", InstanceStatus::Installing),
+            ("busy_updating", InstanceStatus::Updating),
+        ] {
+            let dir = versions_dir.join(name);
+            update_instance_config(&dir, |cfg| cfg.set_status(busy_status))
+                .await
+                .expect("seed busy dlml.json");
+            let err = ensure_asset_target_allows_modification(&versions_dir, Some(name), None)
+                .await
+                .expect_err("busy instance should be rejected");
+            assert!(
+                err.message.contains("currently installing or updating"),
+                "unexpected error for {}: {}",
+                name,
+                err.message
+            );
+        }
+
+        // 3. Ready instance -> allowed
+        let ready_dir = versions_dir.join("ready_pack");
+        update_instance_config(&ready_dir, |cfg| cfg.set_status(InstanceStatus::Ready))
+            .await
+            .expect("seed ready dlml.json");
+        ensure_asset_target_allows_modification(&versions_dir, Some("ready_pack"), None)
+            .await
+            .expect("Ready instance should be allowed");
+
+        // 4. External-launcher instance (no dlml.json) -> allowed without creating dlml.json
+        let external_dir = versions_dir.join("external_pack");
+        tokio::fs::create_dir_all(external_dir.join("mods"))
+            .await
+            .unwrap();
+        ensure_asset_target_allows_modification(&versions_dir, Some("external_pack"), None)
+            .await
+            .expect("external instance should be allowed");
+        assert!(!external_dir.join("dlml.json").exists());
+    }
 }

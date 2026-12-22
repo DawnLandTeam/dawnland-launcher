@@ -7,6 +7,7 @@ import {
   RESOURCE_NAMING_UPDATED_EVENT,
   type AssetCategory,
   type EnrichedModProject,
+  type ExperimentalSettings,
   type LauncherSettings,
   type ManagementDisplayStyle,
   type ResourceNamingSettings,
@@ -24,9 +25,15 @@ export const DEFAULT_RESOURCE_NAMING_SETTINGS: ResourceNamingSettings = {
   autoSyncTranslations: true,
 };
 
+export const DEFAULT_EXPERIMENTAL_SETTINGS: ExperimentalSettings = {
+  enableEmbeddedLlm: false,
+  enableAutoRenameResources: false,
+};
+
 const sharedNamingSettings = ref<ResourceNamingSettings>({
   ...DEFAULT_RESOURCE_NAMING_SETTINGS,
 });
+const sharedAutoRenameEnabled = ref<boolean>(false);
 let initialized = false;
 
 export function hasCjkCharacters(text: string): boolean {
@@ -36,12 +43,13 @@ export function hasCjkCharacters(text: string): boolean {
 export async function refreshResourceNamingSettings(): Promise<ResourceNamingSettings> {
   try {
     const settings = await invoke<LauncherSettings>('load_launcher_settings');
-    if (settings.resourceNaming) {
+    if (settings?.resourceNaming) {
       sharedNamingSettings.value = {
         ...DEFAULT_RESOURCE_NAMING_SETTINGS,
         ...settings.resourceNaming,
       };
     }
+    sharedAutoRenameEnabled.value = Boolean(settings?.experimental?.enableAutoRenameResources);
     initialized = true;
   } catch (err) {
     logger.warn('Failed to load resource naming settings:', err);
@@ -49,21 +57,28 @@ export async function refreshResourceNamingSettings(): Promise<ResourceNamingSet
   return sharedNamingSettings.value;
 }
 
-export function notifyResourceNamingUpdated(next?: ResourceNamingSettings): void {
+export function notifyResourceNamingUpdated(
+  next?: ResourceNamingSettings,
+  autoRename?: boolean,
+): void {
   if (next) {
     sharedNamingSettings.value = { ...DEFAULT_RESOURCE_NAMING_SETTINGS, ...next };
   }
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent(RESOURCE_NAMING_UPDATED_EVENT));
+  if (autoRename !== undefined) {
+    sharedAutoRenameEnabled.value = autoRename;
+  }
+  if (globalThis.window !== undefined) {
+    globalThis.window.dispatchEvent(new CustomEvent(RESOURCE_NAMING_UPDATED_EVENT));
   }
 }
 
 export function useResourceNaming() {
   if (!initialized) {
-    refreshResourceNamingSettings();
+    void refreshResourceNamingSettings();
   }
   return {
     resourceNamingSettings: sharedNamingSettings,
+    autoRenameEnabled: sharedAutoRenameEnabled,
     refreshResourceNamingSettings,
     notifyResourceNamingUpdated,
   };
@@ -92,7 +107,11 @@ export function formatResourceDisplay(
   const orig = options.originalFilename?.trim() || options.filename;
 
   if (style === 'filenameFirst') {
-    const detail = zh ? `${zh} · ${orig !== options.filename ? orig : ''}`.replace(/ · $/, '') : (orig !== options.filename ? orig : '');
+    const origPart = orig === options.filename ? '' : orig;
+    let detail = origPart;
+    if (zh) {
+      detail = origPart ? `${zh} · ${origPart}` : zh;
+    }
     return {
       primaryTitle: options.filename,
       secondaryDetail: detail,
@@ -103,12 +122,10 @@ export function formatResourceDisplay(
 
   // TranslationFirst: title shows Chinese translation (or raw name), detail shows filename / original
   const primaryTitle = zh || fallbackName;
-  const secondaryDetail =
-    orig !== options.filename
-      ? `${options.filename}`
-      : primaryTitle === options.filename
-        ? ''
-        : options.filename;
+  let secondaryDetail = options.filename;
+  if (orig === options.filename && primaryTitle === options.filename) {
+    secondaryDetail = '';
+  }
 
   return {
     primaryTitle,

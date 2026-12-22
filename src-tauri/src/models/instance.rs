@@ -9,6 +9,7 @@ pub enum InstanceStatus {
     Running,
     Installing,
     CancellingInstall,
+    InstallFailed,
     Updating,
     CancellingUpdate,
 }
@@ -36,6 +37,7 @@ impl<'de> Deserialize<'de> for InstanceStatus {
                     "running" => Ok(InstanceStatus::Running),
                     "installing" => Ok(InstanceStatus::Installing),
                     "cancellingInstall" => Ok(InstanceStatus::CancellingInstall),
+                    "installFailed" => Ok(InstanceStatus::InstallFailed),
                     "updating" => Ok(InstanceStatus::Updating),
                     "cancellingUpdate" => Ok(InstanceStatus::CancellingUpdate),
                     _ => Ok(InstanceStatus::Ready),
@@ -78,6 +80,10 @@ impl InstanceStatus {
         matches!(self, Self::Ready)
     }
 
+    pub fn is_install_failed(&self) -> bool {
+        matches!(self, Self::InstallFailed)
+    }
+
     pub fn can_transition_to(&self, next: InstanceStatus) -> bool {
         match (*self, next) {
             (a, b) if a == b => true,
@@ -85,10 +91,12 @@ impl InstanceStatus {
             (Self::Ready, Self::Running | Self::Installing | Self::Updating) => true,
             // From Running: can exit back to Ready
             (Self::Running, Self::Ready) => true,
-            // From Installing: can finish to Ready, or cancel to CancellingInstall
-            (Self::Installing, Self::Ready | Self::CancellingInstall) => true,
-            // From CancellingInstall: can finish cleanup to Ready
-            (Self::CancellingInstall, Self::Ready) => true,
+            // From Installing: can finish to Ready, cancel to CancellingInstall, or fail to InstallFailed
+            (Self::Installing, Self::Ready | Self::CancellingInstall | Self::InstallFailed) => true,
+            // From CancellingInstall: can finish cleanup to Ready or fail cleanup to InstallFailed
+            (Self::CancellingInstall, Self::Ready | Self::InstallFailed) => true,
+            // From InstallFailed: can retry to Installing or recover to Ready
+            (Self::InstallFailed, Self::Installing | Self::Ready) => true,
             // From Updating: can finish to Ready, or cancel to CancellingUpdate
             (Self::Updating, Self::Ready | Self::CancellingUpdate) => true,
             // From CancellingUpdate: can finish rollback to Ready
@@ -265,6 +273,16 @@ mod tests {
         assert!(status.is_busy());
         assert!(status.transition_to(InstanceStatus::Ready).is_ok());
 
+        // Ready -> Installing -> InstallFailed -> Installing -> Ready
+        assert!(status.transition_to(InstanceStatus::Installing).is_ok());
+        assert!(status.transition_to(InstanceStatus::InstallFailed).is_ok());
+        assert!(!status.is_busy());
+        assert!(status.is_install_failed());
+        assert!(status.transition_to(InstanceStatus::Installing).is_ok());
+        assert!(status.transition_to(InstanceStatus::CancellingInstall).is_ok());
+        assert!(status.transition_to(InstanceStatus::InstallFailed).is_ok());
+        assert!(status.transition_to(InstanceStatus::Ready).is_ok());
+
         // Ready -> Updating -> CancellingUpdate -> Ready
         assert!(status.transition_to(InstanceStatus::Updating).is_ok());
         assert!(status.transition_to(InstanceStatus::CancellingUpdate).is_ok());
@@ -274,6 +292,13 @@ mod tests {
         // Invalid transitions
         assert!(status.transition_to(InstanceStatus::CancellingUpdate).is_err());
         assert!(status.transition_to(InstanceStatus::CancellingInstall).is_err());
+        assert!(status.transition_to(InstanceStatus::InstallFailed).is_err());
+
+        let mut running_status = InstanceStatus::Running;
+        assert!(running_status.transition_to(InstanceStatus::InstallFailed).is_err());
+
+        let mut updating_status = InstanceStatus::Updating;
+        assert!(updating_status.transition_to(InstanceStatus::InstallFailed).is_err());
     }
 
     #[test]
@@ -289,5 +314,12 @@ mod tests {
 
         let parsed_updating: InstanceStatus = serde_json::from_str("\"updating\"").unwrap();
         assert_eq!(parsed_updating, InstanceStatus::Updating);
+
+        let parsed_failed: InstanceStatus = serde_json::from_str("\"installFailed\"").unwrap();
+        assert_eq!(parsed_failed, InstanceStatus::InstallFailed);
+        assert_eq!(
+            serde_json::to_string(&InstanceStatus::InstallFailed).unwrap(),
+            "\"installFailed\""
+        );
     }
 }

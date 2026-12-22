@@ -21,15 +21,20 @@
     "ok": "确定",
     "inputRequired": "请填写必填项",
     "selectAll": "全选",
-    "deselectAll": "取消全选"
+    "deselectAll": "取消全选",
+    "noMatchingOptions": "无匹配选项"
   },
   "sidebar": {
     "home": "主页",
     "instances": "实例",
+    "screenshots": "截图",
     "servers": "服务器",
     "accounts": "账号",
     "settings": "设置",
-    "downloads": "下载中心"
+    "downloads": "下载中心",
+    "taskCenter": "任务中心",
+    "switchToLight": "切换到亮色模式",
+    "switchToDark": "切换到暗色模式"
   },
   "home": {
     "playTime": "游玩 {hours} 小时",
@@ -85,6 +90,7 @@
     "settings": "实例设置",
     "mods": "模组",
     "resourcepacks": "资源包",
+    "screenshots": "截图",
     "folder": "文件夹",
     "folderSizeSkipped": "为保证性能，已跳过文件夹大小计算。",
     "searchCustomShaders": "搜索本地光影...",
@@ -92,6 +98,20 @@
     "customModGroup": "模组",
     "customShaders": "光影",
     "customResourcepacks": "资源包",
+    "applyPreset": "应用预设",
+    "manageDatapacks": "数据包",
+    "worldsSubTab": "存档列表",
+    "datapacksSubTab": "数据包管理",
+    "presetResolve": {
+      "title": "应用预设确认",
+      "desc": "根据当前实例的版本和加载器，已为您匹配以下资源。",
+      "matched": "匹配成功 ({count})",
+      "unmatched": "无法匹配此版本 ({count})",
+      "noneMatched": "没有成功匹配任何资源，该预设可能不兼容当前实例。",
+      "startDownload": "开始下载",
+      "taskAdded": "预设应用任务已添加，请在任务列表查看进度",
+      "applyFailed": "应用预设失败: {error}"
+    },
     "rename": "重命名",
     "renameDialog": {
       "title": "重命名实例",
@@ -147,7 +167,13 @@
       "editTranslationTitle": "自定义中文译名",
       "customZhLabel": "中文译名 / 别名",
       "customZhPlaceholder": "例如：机械动力 (Create)",
-      "customZhHint": "用户自定义译名拥有最高优先级，不会被自动同步覆盖；重命名文件名时会自动截取括号前短名。"
+      "customZhHint": "用户自定义译名拥有最高优先级，不会被自动同步覆盖；重命名文件名时会自动截取括号前短名。",
+      "renameCompleted": "已完成 {count} 项重命名",
+      "renameCompletedWithFailures": "已完成 {count} 项重命名，{failed} 项失败",
+      "missingZhFallback": "未找到译名，保持原名",
+      "unchanged": "无需变更",
+      "zhNameRequired": "请输入中文名称",
+      "customZhSaved": "已保存自定义译名"
     },
     "downloadMoreMods": "下载更多模组",
     "noLocalMods": "该实例还没有安装任何模组",
@@ -175,18 +201,19 @@
     "deleteConfirm": "确定要删除吗？",
     "deleteConfirmDesc": "此操作无法撤销，文件将被永久删除。",
     "modGroup": "模组预设",
-    "noCustomResourcepacks": "未找到任何全局资源包预设。",
-    "noCustomShaders": "未找到任何全局光影包预设。",
-    "noCustomMods": "未找到任何全局模组预设。",
-    "customResourcepacksHint": "您可以将常用的资源包放置在 global_assets 目录下，以便快速应用到任何实例中。",
-    "customShadersHint": "您可以将常用的光影包放置在 global_assets 目录下，以便快速应用到任何实例中。",
-    "customModsHint": "您可以将常用的模组预设放置在 global_assets 目录下，以便快速应用到任何实例中。",
+    "noCustomResourcepacks": "暂无资源包预设",
+    "noCustomShaders": "暂无光影包预设",
+    "noCustomMods": "暂无模组预设",
+    "customResourcepacksHint": "请在下载中心将常用资源包「添加到预设」生成在线配置，应用时将自动匹配当前实例的游戏版本进行下载。",
+    "customShadersHint": "请在下载中心将常用光影「添加到预设」生成在线配置，应用时将自动匹配当前实例的游戏版本与加载器进行下载。",
+    "customModsHint": "请在下载中心将常用模组「添加到预设」生成在线配置，应用时将自动匹配当前实例的游戏版本与加载器进行下载。",
+    "goToDownloadsForPresets": "前往下载中心添加预设",
     "applying": "应用中...",
     "applyToInstance": "应用",
     "assetAppliedSuccess": "资源已成功应用到当前实例",
-    "presetGroup": "预设组",
+    "presetGroup": "在线预设",
     "singleAsset": "单文件",
-    "presetGroupHint": "在线预设配置",
+    "presetGroupHint": "在线预设 · 自动匹配版本与加载器",
     "deleteGlobalAssetConfirmDesc": "此操作无法撤销，该全局预设文件将被永久删除。",
     "editPreset": "编辑预设",
     "removeFromPreset": "移除",
@@ -308,6 +335,7 @@
     "cancelling": "取消中...",
     "cancellingUpdate": "取消更新中...",
     "cancellingInstall": "取消安装中...",
+    "installFailed": "安装失败",
     "updating": "更新中...",
     "installing": "安装中...",
     "running": "运行中",
@@ -489,7 +517,11 @@
       "noDescription": "暂无介绍 (No description provided)",
       "authAuthlib": "验证方式: 外置登录 (Authlib)",
       "custom": "自定义",
-      "authOffline": "离线模式"
+      "authOffline": "离线模式",
+      "missingBackendUrl": "后端地址未配置，无法生成分享链接。",
+      "copyIpFailed": "无法复制 IP 到剪贴板，请检查系统权限。",
+      "copyLinkFailed": "无法复制链接到剪贴板，请检查系统权限。",
+      "shareServer": "分享此服务器"
     },
     "publishError": "发布服务器失败: {error}"
   },
@@ -547,7 +579,14 @@
     "back": "返回",
     "saving": "保存中...",
     "confirmAdd": "确认添加",
-    "addAccount": "添加账号"
+    "addAccount": "添加账号",
+    "manageAuthlibServers": "管理外置服务器",
+    "authlibServersTitle": "外置登录认证服务器",
+    "authlibServerAdded": "已添加认证服务器",
+    "authlibServerRemoved": "已移除认证服务器",
+    "skinClassic": "Steve (经典)",
+    "skinSlim": "Alex (纤细)",
+    "copyCode": "复制验证码"
   },
   "errors": {
     "conflictingTask": "有冲突的任务正在运行: {taskName}",
@@ -557,7 +596,9 @@
     "instanceExists": "名称为 '{instanceName}' 的实例已存在",
     "invalidImageFormat": "不支持的图片格式或文件已损坏，请选择 PNG、JPG、WebP 或 GIF 图片。",
     "imageTooLarge": "所选图片超过 20 MB 大小上限，请压缩后再试。",
-    "imageDimensionsTooLarge": "所选图片分辨率或动画帧数过大，请缩小尺寸后重试。"
+    "imageDimensionsTooLarge": "所选图片分辨率或动画帧数过大，请缩小尺寸后重试。",
+    "instanceInstallFailed": "该实例安装失败且文件不完整，无法启动。请在任务中心重试安装，或重新安装该实例。",
+    "microsoftReauthRequired": "微软账号登录已过期，请重新登录。"
   },
   "settings": {
     "title": "设置",
@@ -611,8 +652,188 @@
       "general": "常用设置",
       "appearance": "外观",
       "java": "Java",
+      "storage": "存储与清理",
+      "experimental": "实验性功能",
       "logs": "日志中心",
       "about": "关于"
+    },
+    "storage": {
+      "tabName": "存储与清理",
+      "title": "存储与清理",
+      "subtitle": "统计黎明大陆在所有目录（.minecraft、.dawnland、应用数据、自定义 JDK）的真实磁盘占用并安全清理冗余文件。",
+      "rescan": "重新扫描",
+      "scanning": "正在扫描...",
+      "scanProgress": "正在扫描 {stage} ({progress}/{total})",
+      "scanFailed": "扫描存储占用失败",
+      "lastScanned": "上次扫描",
+      "totalPhysical": "物理总占用（已去重）",
+      "totalLogical": "逻辑总大小",
+      "hardlinkSaved": "硬链接已节省",
+      "hardlinkSavedTip": "全局模组缓存池与多个实例共享同一份物理文件时，系统仅占用一份磁盘空间。",
+      "reclaimableTotal": "可安全释放",
+      "diskSpaceTitle": "磁盘空间",
+      "diskFree": "可用",
+      "diskUsed": "已用",
+      "diskTotal": "总计",
+      "primaryVolume": "主目录所在盘",
+      "volumeRoles": {
+        "minecraft": "游戏目录",
+        "dawnland": "启动器数据",
+        "app_data": "应用背景数据",
+        "custom_jdk": "自定义 JDK"
+      },
+      "tiers": {
+        "safe": "可安全清理",
+        "optional": "按需单项删除",
+        "protected": "核心数据受保护"
+      },
+      "categories": {
+        "instances": "游戏实例",
+        "shared_game_files": "共享游戏资源与运行库",
+        "mod_pool": "全局模组缓存池",
+        "ai_models": "本地 AI 模型",
+        "ai_engine": "本地 AI 引擎",
+        "portable_jdks": "内置便携 JDK",
+        "caches": "缓存与缩略图",
+        "temp_files": "临时文件",
+        "logs_and_crashes": "日志与崩溃报告",
+        "instance_natives": "实例原生库 (Natives)",
+        "databases_and_configs": "数据库与配置",
+        "global_assets": "全局资源预设"
+      },
+      "cleanable": {
+        "title": "一键安全清理",
+        "desc": "仅清理可再生或已无引用的冗余文件，绝不影响存档、模组、配置和当天活跃日志。",
+        "selectAll": "全选",
+        "clearSelection": "清空选择",
+        "selectedSummary": "已选 {count} 项，预计可释放 {size}",
+        "cleanButton": "一键安全清理",
+        "cleaning": "正在清理...",
+        "cleanSuccess": "已安全释放 {freed}（共清理 {count} 个文件/条目）",
+        "cleanSkipped": "有 {skipped} 项因运行中或任务占用已安全跳过",
+        "noSelection": "请先勾选至少一个清理项",
+        "pool_orphans": "未引用模组池对象",
+        "shared_assets_libraries": "未引用共享资源与运行库",
+        "temp_files": "临时下载与解压目录",
+        "caches": "缓存、缩略图与旧背景",
+        "logs_and_crashes": "历史日志与崩溃报告",
+        "instance_natives": "实例临时 Natives"
+      },
+      "cleanableDesc": {
+        "pool_orphans": "清理 .dawnland/pools/objects 中硬链接数为 1 且无任何实例引用的孤立对象。",
+        "shared_assets_libraries": "清理 .minecraft/assets 与 libraries 中无任何已安装实例引用的旧文件。",
+        "temp_files": "清理 .dawnland/temp 中残留的下载与解压临时文件。",
+        "caches": "清理版本缓存、模组图标缓存、截图缩略图及未使用的旧背景图片。",
+        "logs_and_crashes": "清理旧启动器日志（保留今日活跃日志）、实例日志、崩溃报告及空闲时的 AI 引擎日志。",
+        "instance_natives": "清理非运行中实例解压的原生动态库目录，下次启动会自动重建。"
+      },
+      "skipReasons": {
+        "active_task": "存在活跃下载或安装任务，已跳过",
+        "instance_running": "该实例正在运行中，已跳过",
+        "ai_engine_busy": "本地 AI 引擎正在使用中，已跳过",
+        "background_config_unreadable": "背景配置无法读取或解析，已跳过以保护当前背景",
+        "internal_error": "清理时发生内部错误"
+      },
+      "breakdown": {
+        "title": "空间占用分布",
+        "openFolder": "打开目录",
+        "openFolderFailed": "无法打开目录",
+        "filesCount": "{count} 个文件",
+        "empty": "暂无数据",
+        "noItems": "暂无可展示项目"
+      },
+      "instances": {
+        "title": "游戏实例明细",
+        "logical": "逻辑大小",
+        "exclusive": "独享可释放",
+        "shared": "硬链接共享",
+        "cleanable": "可清日志/原生库",
+        "running": "运行中",
+        "empty": "未检测到游戏实例"
+      },
+      "ai": {
+        "title": "本地 AI 模型与推理引擎",
+        "modelsTitle": "已下载的 GGUF 模型",
+        "engineTitle": "llama.cpp 推理引擎",
+        "engineInstalled": "已安装",
+        "engineNotInstalled": "未安装",
+        "engineBusy": "推理中",
+        "engineLog": "引擎日志",
+        "deleteModel": "删除模型",
+        "deleteEngine": "删除引擎",
+        "deleteConfirmTitle": "确认删除本地 AI 文件",
+        "deleteModelConfirmDesc": "确定要删除模型 {name} 吗？删除后如需使用本地崩溃分析需重新下载。",
+        "deleteEngineConfirmDesc": "确定要删除本地 llama.cpp 推理引擎吗？不会删除你的 GGUF 模型文件。",
+        "emptyModels": "未检测到本地 AI 模型文件"
+      },
+      "jdks": {
+        "title": "内置便携 JDK",
+        "sourceDefault": "默认目录",
+        "sourceCustom": "自定义目录",
+        "inUse": "使用中",
+        "deleteJdk": "删除",
+        "deleteConfirmTitle": "确认删除便携 JDK",
+        "deleteConfirmDesc": "确定要删除 {name} 吗？不会影响系统已安装的其他 Java 版本。",
+        "empty": "未检测到便携 JDK 目录"
+      },
+      "databases": {
+        "title": "数据库与配置文件",
+        "configsLabel": "配置文件与元数据",
+        "walShmLabel": "WAL/SHM",
+        "clearFinishedTasks": "同时清理已完成/已失败/已取消的历史任务记录",
+        "compactButton": "压缩数据库 (VACUUM)",
+        "compacting": "正在压缩...",
+        "compactSuccess": "压缩完成：{before} → {after}（释放 {freed}）",
+        "compactPartial": "已压缩 {count} 个数据库（释放 {freed}），部分数据库未能压缩",
+        "dbNames": {
+          "tasks": "任务历史库",
+          "crash_history": "崩溃分析历史库",
+          "statistics": "游玩统计库",
+          "screenshots": "截图元数据库",
+          "translations": "模组译名库"
+        }
+      },
+      "cacheDetails": {
+        "modCache": "模组缓存",
+        "versionCache": "版本缓存",
+        "screenshotThumbs": "截图缩略图",
+        "staleBackgrounds": "旧背景图",
+        "activeBackground": "当前背景图",
+        "launcherLogs": "启动器日志",
+        "instanceLogs": "实例日志",
+        "instanceCrashes": "崩溃报告",
+        "instanceNatives": "原生库"
+      },
+      "policy": {
+        "title": "缓存池与自动清理策略",
+        "desc": "控制新下载文件是否进入全局硬链接模组缓存池，以及启动器何时自动回收无引用文件。"
+      },
+      "delete": {
+        "confirm": "确认删除",
+        "cancel": "取消",
+        "success": "已删除 {name}，释放 {freed}",
+        "failed": "删除失败",
+        "busyAi": "本地 AI 引擎正在运行或执行推理，请稍后再试。",
+        "jdkInUse": "该便携 JDK 正在被运行中的游戏实例使用，请先关闭游戏。"
+      },
+      "stages": {
+        "instances": "游戏实例",
+        "shared_game_files": "共享资源与运行库",
+        "mod_pool": "全局模组缓存池",
+        "caches_and_logs": "缓存、日志与背景",
+        "ai_and_java": "本地 AI 与便携 JDK",
+        "databases_and_configs": "数据库与配置文件"
+      }
+    },
+    "experimental": {
+      "bannerTitle": "实验性功能提醒",
+      "bannerDesc": "以下功能仍在打磨中或会直接改写文件，默认保持关闭。关闭开关后将停止执行对应逻辑，但会保留您已保存的配置和本地模型文件。",
+      "embeddedLlmTitle": "本地嵌入式 AI 推理引擎与模型下载",
+      "embeddedLlmDesc": "启用后可在 AI 分析设置中选择使用内置 llama-server 引擎，并下载本地 GGUF 模型进行离线崩溃诊断（对内存和显卡要求较高）。",
+      "goToAiLocal": "前往 AI 设置配置本地模型",
+      "autoRenameTitle": "磁盘资源自动重命名与命名模板",
+      "autoRenameDesc": "启用后在安装或批量整理资源时自动按规则重命名磁盘文件（如添加中文前缀）；关闭后仅保留界面中文译名显示，不再修改原始文件名。",
+      "goToAiSettings": "前往 AI 设置"
     },
     "appearance": {
       "backgroundTitle": "自定义启动器背景图",
@@ -712,7 +933,11 @@
       "concurrentDownloadsTitle": "最大并发下载数",
       "concurrentDownloadsDesc": "允许的最大同时下载任务数量",
       "telemetryTitle": "遥测数据收集",
-      "telemetryDesc": "允许收集纯匿名的使用数据，帮助我们持续改善启动器体验"
+      "telemetryDesc": "允许收集纯匿名的使用数据，帮助我们持续改善启动器体验",
+      "translationDisplayTitle": "界面中文译名显示",
+      "translationDisplayDesc": "在下载中心与本地资源列表中显示社区中文译名并支持中文搜索。不会修改磁盘上的原始文件名。",
+      "advancedTitle": "高级设置",
+      "advancedDesc": "并发下载数、智能 JVM 调优、缓存自动清理策略与列表显示样式"
     },
     "java": {
       "title": "Java 管理",
@@ -756,7 +981,8 @@
       "recommendedForSystem": "推荐",
       "memoryTight": "内存偏紧",
       "memoryInsufficient": "内存不足",
-      "minRamRequired": "需要至少"
+      "minRamRequired": "需要至少",
+      "embeddedHint": "需要使用本地离线大模型？可在「实验性功能」中开启本地推理引擎。"
     },
     "authlib": {
       "tab": "外置登录",
@@ -873,6 +1099,8 @@
     "finish": "完成",
     "cancelFailed": "取消安装失败，请重试。",
     "missingOnlineUrl": "缺失在线整合包下载链接",
+    "cancelInstall": "取消安装",
+    "changeVersion": "更换版本",
     "missingZipPath": "缺失整合包压缩包文件",
     "emptyInstanceName": "请输入实例名称",
     "updateButton": "更新整合包",
@@ -928,6 +1156,8 @@
     "selectModVersion": "请选择要下载的文件版本",
     "mcVersion": "游戏版本 (MC Version)",
     "fetchingVersions": "正在获取版本列表...",
+    "queryRestrictedTitle": "查询受限",
+    "queryRestrictedDesc": "在使用游戏版本进行精确过滤时，必须同时选择至少一个模组加载器",
     "modFileVersion": "文件版本",
     "checkingDependencies": "正在检测依赖...",
     "detectedDependencies": "检测到前置依赖",
@@ -993,7 +1223,13 @@
       "retry": "重试",
       "analyzing": "AI 正在深度分析...",
       "analyze": "一键 AI 智能分析",
-      "noLogContext": "未找到可供分析的崩溃日志。"
+      "noLogContext": "未找到可供分析的崩溃日志。",
+      "notConfiguredTitle": "尚未配置 AI 远程 API",
+      "notConfiguredDesc": "当前默认使用云端远程 API 进行诊断，请先前往设置页填写 API Base URL 或 Key。",
+      "goToAiSettings": "前往配置 AI",
+      "engineDownloading": "正在下载... ({pct}%)",
+      "engineDownloadError": "引擎下载出错: {error}",
+      "engineDownloadFailed": "引擎下载失败: {error}"
     },
     "actions": {
       "searchMod": "搜索模组: {mod}",
@@ -1031,7 +1267,9 @@
   "titlebar": {
     "minimize": "最小化",
     "maximize": "最大化",
-    "close": "关闭"
+    "close": "关闭",
+    "announcements": "系统公告",
+    "notifications": "通知中心"
   },
   "modpacks": {
     "searchPlaceholder": "搜索整合包名称...",
@@ -1050,6 +1288,8 @@
     "noVersions": "该整合包暂无可用版本"
   },
   "task": {
+    "clearHistory": "清除历史记录",
+    "noHistory": "暂无任务历史",
     "goToPage": "前往任务页面",
     "viewTask": "查看页面",
     "actions": {
@@ -1318,5 +1558,93 @@
     "modpackConfirm": "立即安装",
     "serverConfirm": "立即连接",
     "authlibConfirm": "立即添加"
+  },
+  "announcements": {
+    "title": "系统公告",
+    "refresh": "刷新公告",
+    "empty": "暂无公告",
+    "loadFailed": "获取公告失败，请稍后重试"
+  },
+  "notifications": {
+    "title": "通知中心",
+    "clearRead": "清除已读通知",
+    "empty": "暂无通知"
+  },
+  "screenshots": {
+    "pageTitle": "游戏截图",
+    "pageSubtitle": "按游戏实例浏览、管理、收藏与导出你的精彩瞬间",
+    "allInstances": "全部实例",
+    "countSuffix": "{count} 张",
+    "searchInstancePlaceholder": "筛选实例...",
+    "searchGlobalPlaceholder": "按文件名或实例名搜索截图...",
+    "searchInstanceFilesPlaceholder": "按文件名搜索截图...",
+    "favorites": "收藏",
+    "favoritesOnly": "仅看收藏",
+    "favorite": "收藏",
+    "unfavorite": "取消收藏",
+    "multiSelect": "批量选择",
+    "selectMode": "多选",
+    "selectItem": "选择截图",
+    "selectedCount": "已选择 {count} 张截图",
+    "exportSelected": "批量导出",
+    "exportSingle": "另存为",
+    "exportDialogTitle": "选择截图导出目标文件夹",
+    "openFolder": "打开截图目录",
+    "refresh": "刷新列表",
+    "copyToClipboard": "复制图片",
+    "setAsBackground": "设为背景",
+    "rename": "重命名",
+    "revealInFolder": "在文件夹中显示",
+    "moveToTrash": "移至回收站",
+    "imageUnavailable": "无法加载截图预览",
+    "emptyTitle": "暂无游戏截图",
+    "emptyHint": "在 Minecraft 游戏中按下 F2 即可拍摄截图",
+    "noMatching": "没有符合当前条件的截图",
+    "noMatchingHint": "尝试调整实例筛选、收藏状态或搜索关键词",
+    "clearFilters": "重置筛选",
+    "loadFailed": "加载截图失败: {error}",
+    "favoriteFailed": "更新收藏状态失败: {error}",
+    "copySuccess": "已将截图复制到剪贴板",
+    "copyFailed": "复制截图失败: {error}",
+    "setBackgroundSuccess": "已将截图设为启动器背景",
+    "setBackgroundFailed": "设为启动器背景失败: {error}",
+    "revealFailed": "打开截图位置失败: {error}",
+    "openFolderFailed": "打开截图目录失败: {error}",
+    "renameSuccess": "截图重命名成功",
+    "deleteSuccess": "已将 {count} 张截图移至回收站",
+    "deleteFailed": "移至回收站失败: {error}",
+    "deletePartialError": "已移至回收站 {deleted} 张，{failed} 张失败: {error}",
+    "exportSuccess": "成功导出 {count} 张截图",
+    "exportFailed": "导出截图失败: {error}",
+    "exportPartialError": "已导出 {exported} 张，{failed} 张失败",
+    "deleteConfirmTitle": "确定将此截图移至回收站吗？",
+    "deleteConfirmDesc": "截图将被移至系统回收站，可在需要时从回收站恢复。",
+    "deleteConfirmBatchTitle": "确定将选中的 {count} 张截图移至回收站吗？",
+    "deleteConfirmBatchDesc": "选中的截图将被移至系统回收站，可在需要时从回收站恢复。",
+    "sort": {
+      "newest": "最新拍摄",
+      "oldest": "最早拍摄",
+      "name": "按文件名",
+      "size": "按文件大小"
+    },
+    "meta": {
+      "resolution": "分辨率",
+      "size": "大小",
+      "takenAt": "拍摄时间"
+    },
+    "lightbox": {
+      "zoomIn": "放大 (+)",
+      "zoomOut": "缩小 (-)",
+      "resetZoom": "重置缩放 (0)",
+      "prev": "上一张 (←)",
+      "next": "下一张 (→)"
+    },
+    "renameDialog": {
+      "title": "重命名截图",
+      "description": "输入新的截图名称（将自动保留原文件扩展名）。",
+      "placeholder": "输入截图名称",
+      "emptyError": "截图名称不能为空",
+      "invalidCharsError": "名称包含不支持的字符（如 \\ / : * ? \" < > |）"
+    }
   }
 }

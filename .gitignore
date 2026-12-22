@@ -22,3 +22,9 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Coverage & static analysis artifacts
+coverage
+.scannerwork
+src-tauri/clippy-report.json
+src-tauri/lcov.info

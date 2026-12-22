@@ -87,15 +87,15 @@ async function copyLogs() {
           <div v-if="isOpenJ9" class="mx-6 mt-4 p-4 bg-yellow-50 dark:bg-yellow-900/30 border border-yellow-200 dark:border-yellow-700/50 rounded-lg flex items-start gap-3 text-yellow-800 dark:text-yellow-200">
             <AlertTriangle class="h-5 w-5 shrink-0 mt-0.5" />
             <div class="space-y-1">
-              <h4 class="font-semibold">{{ $t('crash.openj9Title', 'OpenJ9 兼容性警告 (OpenJ9 Compatibility Warning)') }}</h4>
-              <p class="text-sm opacity-90">{{ $t('crash.openj9Desc', '游戏在使用 OpenJ9 虚拟机时崩溃。OpenJ9 与部分 Minecraft 版本及 Mod（特别是 Forge）存在已知的兼容性问题。我们强烈建议您前往“设置 -> Java 管理”中，使用 HotSpot 架构的 Java（如 Eclipse Temurin 或 Microsoft Build of OpenJDK）。') }}</p>
+              <h4 class="font-semibold">{{ $t('crash.openj9Title') }}</h4>
+              <p class="text-sm opacity-90">{{ $t('crash.openj9Desc') }}</p>
             </div>
           </div>
 
           <!-- Crash Log Display -->
           <div class="flex-1 mt-4 mb-2 overflow-hidden flex flex-col min-h-0">
             <div class="flex items-center justify-between mb-2">
-              <label class="text-sm font-medium">{{ $t('crash.viewLog') }}</label>
+              <label for="crash-report-log-viewer" class="text-sm font-medium">{{ $t('crash.viewLog') }}</label>
               <button
                 @click="copyLogs"
                 class="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border rounded-md hover:bg-muted transition-colors"
@@ -105,6 +105,7 @@ async function copyLogs() {
               </button>
             </div>
             <textarea
+              id="crash-report-log-viewer"
               readonly
               :value="formattedLogs"
               class="crash-log-scrollbar flex-1 w-full px-3 py-2 font-mono text-xs bg-black text-green-400 rounded-lg resize-none border-0 focus:ring-0"

@@ -37,7 +37,7 @@ export function setUpdateAvailable(update: CustomUpdate | null) {
 }
 
 export function parseUpdateData(data: any, targetOS: string): CustomUpdate | null {
-  if (!data || !data.version) return null;
+  if (!data?.version) return null;
 
   const platformData = data.platforms?.[targetOS];
   if (!platformData) {

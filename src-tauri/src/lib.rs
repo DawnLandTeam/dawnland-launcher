@@ -12,7 +12,7 @@ fn greet(name: &str) -> String {
     format!("Hello, {name}! You've been greeted from Rust!")
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(feature = "e2e")))]
 fn register_deep_link() {
     use std::env;
     use winreg::enums::*;
@@ -153,6 +153,235 @@ fn configure_webview2_settings(window: &tauri::WebviewWindow) {
     }
 }
 
+fn spawn_frontend_log_broadcaster(app_handle: tauri::AppHandle) {
+    use tauri::Emitter;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
+    if logger::frontend::LOG_TX.set(tx).is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut batch = Vec::with_capacity(32);
+        while let Some(event) = rx.recv().await {
+            batch.push(event);
+            while let Ok(next) = rx.try_recv() {
+                batch.push(next);
+                if batch.len() >= 50 {
+                    break;
+                }
+            }
+            let hit_cap = batch.len() >= 50;
+            if batch.len() == 1 {
+                let _ = app_handle.emit("app-log", &batch[0]);
+            } else {
+                let _ = app_handle.emit("app-logs-batch", &batch);
+            }
+            batch.clear();
+            if !hit_cap {
+                tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+            }
+        }
+    });
+}
+
+fn configure_asset_protocol_scopes(app: &tauri::App, base_dir: &std::path::Path) {
+    use tauri::Manager;
+    let cache_dir = base_dir.join(".mod_cache");
+    if let Err(e) = app.asset_protocol_scope().allow_directory(&cache_dir, true) {
+        tracing::warn!(
+            "Failed to allow asset protocol scope for directory {}: {}",
+            cache_dir.display(),
+            e
+        );
+    }
+
+    if let Ok(storage_root) = core::background::get_background_storage_root(app.handle()) {
+        let backgrounds_dir = core::background::backgrounds_dir_from_root(&storage_root);
+        std::fs::create_dir_all(&backgrounds_dir).unwrap_or_default();
+        if let Err(e) = app
+            .asset_protocol_scope()
+            .allow_directory(&backgrounds_dir, false)
+        {
+            tracing::warn!(
+                "Failed to allow asset protocol scope for directory {}: {}",
+                crate::logger::redact::redact_user_paths(&backgrounds_dir.display().to_string()),
+                e
+            );
+        }
+    } else {
+        tracing::warn!("Failed to resolve writable user data directory for backgrounds");
+    }
+
+    let thumbs_dir = core::screenshots::get_thumbnail_cache_dir(base_dir);
+    std::fs::create_dir_all(&thumbs_dir).unwrap_or_default();
+    if let Err(e) = app.asset_protocol_scope().allow_directory(&thumbs_dir, false) {
+        tracing::warn!(
+            "Failed to allow asset protocol scope for screenshot thumbnails {}: {}",
+            crate::logger::redact::redact_user_paths(&thumbs_dir.display().to_string()),
+            e
+        );
+    }
+}
+
+async fn init_app_databases(app_handle: tauri::AppHandle, app_dir: std::path::PathBuf) {
+    use tauri::Manager;
+    match core::task::db::TaskDatabase::new(app_dir.join("tasks.db")).await {
+        Ok(db) => {
+            cleanup_orphan_temp_files(&app_dir, &db).await;
+            let manager = core::task::TaskManager::new(app_handle.clone(), db).await;
+            app_handle.manage(manager);
+        }
+        Err(e) => tracing::error!("Failed to initialize task database: {}", e),
+    }
+
+    match core::crash_history::CrashHistoryDb::new(app_dir.join("crash_history.db")).await {
+        Ok(crash_db) => {
+            app_handle.manage(crash_db);
+        }
+        Err(e) => tracing::error!("Failed to initialize crash history database: {}", e),
+    }
+
+    match core::statistics::StatisticsDb::new(app_dir.join("statistics.db")).await {
+        Ok(stats_db) => {
+            app_handle.manage(stats_db);
+        }
+        Err(e) => tracing::error!("Failed to initialize statistics database: {}", e),
+    }
+
+    match core::screenshots::ScreenshotsDb::new(app_dir.join("screenshots.db")).await {
+        Ok(screenshots_db) => {
+            app_handle.manage(screenshots_db);
+        }
+        Err(e) => tracing::error!("Failed to initialize screenshots database: {}", e),
+    }
+}
+
+#[cfg(feature = "e2e")]
+fn apply_e2e_webview_options<'a, R: tauri::Runtime, M: tauri::Manager<R>>(
+    mut builder: tauri::WebviewWindowBuilder<'a, R, M>,
+) -> tauri::WebviewWindowBuilder<'a, R, M> {
+    if let Some(data_dir) = std::env::var("DAWNLAND_E2E_WEBVIEW_DATA_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        builder = builder.data_directory(std::path::PathBuf::from(data_dir));
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some(port) = std::env::var("DAWNLAND_E2E_CDP_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+    {
+        let args = format!(
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port={port}"
+        );
+        tracing::info!("Configuring E2E WebView2 CDP port programmatically: {port}");
+        builder = builder.additional_browser_args(&args);
+    }
+
+    builder
+}
+
+#[cfg(not(feature = "e2e"))]
+fn apply_e2e_webview_options<'a, R: tauri::Runtime, M: tauri::Manager<R>>(
+    builder: tauri::WebviewWindowBuilder<'a, R, M>,
+) -> tauri::WebviewWindowBuilder<'a, R, M> {
+    builder
+}
+
+fn build_main_window(app: &tauri::App) -> Option<tauri::WebviewWindow> {
+    use tauri::Manager;
+    if let Some(existing) = app.get_webview_window("main") {
+        return Some(existing);
+    }
+    let window_config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .or_else(|| app.config().app.windows.first())?;
+    let builder = match tauri::WebviewWindowBuilder::from_config(app.handle(), window_config) {
+        Ok(b) => apply_e2e_webview_options(b),
+        Err(e) => {
+            tracing::error!("Failed to prepare main window builder from config: {:?}", e);
+            return None;
+        }
+    };
+    match builder.build() {
+        Ok(window) => Some(window),
+        Err(e) => {
+            tracing::error!("Failed to build main window: {:?}", e);
+            None
+        }
+    }
+}
+
+fn setup_main_window(app: &tauri::App) {
+    let Some(window) = build_main_window(app) else {
+        return;
+    };
+    #[cfg(target_os = "windows")]
+    configure_webview2_settings(&window);
+
+    if let Ok(Some(monitor)) = window.current_monitor() {
+        let size = monitor.size();
+        let scale_factor = monitor.scale_factor();
+        let width = ((size.width as f64 / scale_factor * 0.6) as u32).clamp(800, 1200);
+        let height = ((size.height as f64 / scale_factor * 0.7) as u32).clamp(600, 800);
+        let _ = window.set_size(tauri::LogicalSize::new(width, height));
+    }
+
+    let _ = window.center();
+    let _ = window.show();
+}
+
+#[cfg(not(feature = "e2e"))]
+fn apply_single_instance_plugin(
+    builder: tauri::Builder<tauri::Wry>,
+) -> tauri::Builder<tauri::Wry> {
+    builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        use tauri::Manager;
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }))
+}
+
+#[cfg(feature = "e2e")]
+fn apply_single_instance_plugin(
+    builder: tauri::Builder<tauri::Wry>,
+) -> tauri::Builder<tauri::Wry> {
+    builder
+}
+
+fn apply_aptabase_plugin(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
+    let aptabase_key = option_env!("APTABASE_KEY")
+        .map(String::from)
+        .or_else(|| std::env::var("APTABASE_KEY").ok())
+        .filter(|k| !k.trim().is_empty());
+    let Some(key) = aptabase_key else {
+        return builder;
+    };
+
+    let aptabase_url = option_env!("APTABASE_URL")
+        .map(String::from)
+        .or_else(|| std::env::var("APTABASE_URL").ok())
+        .filter(|u| !u.trim().is_empty());
+    let mut opts = tauri_plugin_aptabase::InitOptions::default();
+    if let Some(url) = aptabase_url {
+        opts.host = Some(url);
+    }
+    builder.plugin(
+        tauri_plugin_aptabase::Builder::new(&key)
+            .with_options(opts)
+            .build(),
+    )
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Initialize the logging system before anything else.
@@ -161,41 +390,13 @@ pub fn run() {
         eprintln!("Warning: failed to initialize logger: {e}");
     }
 
-    let mut builder = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .manage(core::launcher::RunningInstances(std::sync::Arc::new(
             tokio::sync::Mutex::new(std::collections::HashMap::new()),
         )))
         .setup(|app| {
-            use tauri::{Manager, Emitter};
             let app_handle = app.handle().clone();
-
-            // Set up frontend logger broadcast with bounded channel and batching to prevent IPC flooding
-            let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
-            if logger::frontend::LOG_TX.set(tx).is_ok() {
-                let app_handle_clone = app_handle.clone();
-                tokio::spawn(async move {
-                    let mut batch = Vec::with_capacity(32);
-                    while let Some(event) = rx.recv().await {
-                        batch.push(event);
-                        while let Ok(next) = rx.try_recv() {
-                            batch.push(next);
-                            if batch.len() >= 50 {
-                                break;
-                            }
-                        }
-                        let hit_cap = batch.len() >= 50;
-                        if batch.len() == 1 {
-                            let _ = app_handle_clone.emit("app-log", &batch[0]);
-                        } else {
-                            let _ = app_handle_clone.emit("app-logs-batch", &batch);
-                        }
-                        batch.clear();
-                        if !hit_cap {
-                            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-                        }
-                    }
-                });
-            }
+            spawn_frontend_log_broadcaster(app_handle.clone());
 
             let retention_days = core::settings::get_launcher_settings_sync()
                 .log_retention_days
@@ -204,135 +405,41 @@ pub fn run() {
                 logger::cleanup_old_logs(retention_days, logger::MAX_LOG_DIR_BYTES).await;
             });
 
-            #[cfg(target_os = "windows")]
+            #[cfg(all(target_os = "windows", not(feature = "e2e")))]
             register_deep_link();
 
-            let app_handle_for_gc = app.handle().clone();
             let base_dir = core::mojang::get_minecraft_base();
-            let cache_dir = base_dir.join(".mod_cache");
-            if let Err(e) = app.asset_protocol_scope().allow_directory(&cache_dir, true) {
-                tracing::warn!("Failed to allow asset protocol scope for directory {}: {}", cache_dir.display(), e);
-            }
-
-            if let Ok(storage_root) = core::background::get_background_storage_root(app.handle()) {
-                let backgrounds_dir = core::background::backgrounds_dir_from_root(&storage_root);
-                std::fs::create_dir_all(&backgrounds_dir).unwrap_or_default();
-                if let Err(e) = app
-                    .asset_protocol_scope()
-                    .allow_directory(&backgrounds_dir, false)
-                {
-                    tracing::warn!(
-                        "Failed to allow asset protocol scope for directory {}: {}",
-                        crate::logger::redact::redact_user_paths(
-                            &backgrounds_dir.display().to_string()
-                        ),
-                        e
-                    );
-                }
-            } else {
-                tracing::warn!("Failed to resolve writable user data directory for backgrounds");
-            }
+            configure_asset_protocol_scopes(app, base_dir);
 
             let app_dir = base_dir
                 .parent()
                 .unwrap_or_else(|| std::path::Path::new("."))
                 .join(".dawnland");
             std::fs::create_dir_all(&app_dir).unwrap_or_default();
-            let db_path = app_dir.join("tasks.db");
-            let crash_db_path = app_dir.join("crash_history.db");
+            tauri::async_runtime::block_on(init_app_databases(app_handle, app_dir));
 
-            tauri::async_runtime::block_on(async move {
-                match core::task::db::TaskDatabase::new(db_path).await {
-                    Ok(db) => {
-                        cleanup_orphan_temp_files(&app_dir, &db).await;
-
-                        let manager = core::task::TaskManager::new(app_handle.clone(), db).await;
-                        app_handle.manage(manager);
+            crate::core::cache::trigger_startup_gc(app.handle().clone());
+            {
+                use tracing::Instrument;
+                tokio::spawn(
+                    async move {
+                        core::backend::warm_up_backend_endpoint().await;
                     }
-                    Err(e) => {
-                        tracing::error!("Failed to initialize task database: {}", e);
-                    }
-                }
-
-                match core::crash_history::CrashHistoryDb::new(crash_db_path).await {
-                    Ok(crash_db) => {
-                        app_handle.manage(crash_db);
-                    }
-                    Err(e) => {
-                        tracing::error!("Failed to initialize crash history database: {}", e);
-                    }
-                }
-
-                let stats_db_path = app_dir.join("statistics.db");
-                match core::statistics::StatisticsDb::new(stats_db_path).await {
-                    Ok(stats_db) => {
-                        app_handle.manage(stats_db);
-                    }
-                    Err(e) => {
-                        tracing::error!("Failed to initialize statistics database: {}", e);
-                    }
-                }
-            });
-
-            crate::core::cache::trigger_startup_gc(app_handle_for_gc);
-
-            if let Some(window) = app.get_webview_window("main") {
-                #[cfg(target_os = "windows")]
-                configure_webview2_settings(&window);
-
-                if let Ok(Some(monitor)) = window.current_monitor() {
-                    let size = monitor.size();
-                    let scale_factor = monitor.scale_factor();
-
-                    // Convert physical size to logical size based on scale factor
-                    let mut width = (size.width as f64 / scale_factor * 0.6) as u32;
-                    let mut height = (size.height as f64 / scale_factor * 0.7) as u32;
-
-                    width = width.clamp(800, 1200);
-                    height = height.clamp(600, 800);
-
-                    let _ = window.set_size(tauri::LogicalSize::new(width, height));
-                }
-
-                let _ = window.center();
-                let _ = window.show();
+                    .instrument(tracing::Span::current()),
+                );
             }
+
+            setup_main_window(app);
             Ok(())
-        })
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            use tauri::Manager;
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-        }))
+        });
+
+    let builder = apply_single_instance_plugin(builder)
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init());
 
-    let aptabase_key = option_env!("APTABASE_KEY")
-        .map(String::from)
-        .or_else(|| std::env::var("APTABASE_KEY").ok())
-        .filter(|k| !k.trim().is_empty());
-
-    let aptabase_url = option_env!("APTABASE_URL")
-        .map(String::from)
-        .or_else(|| std::env::var("APTABASE_URL").ok())
-        .filter(|u| !u.trim().is_empty());
-
-    if let Some(key) = aptabase_key {
-        let mut opts = tauri_plugin_aptabase::InitOptions::default();
-        if let Some(url) = aptabase_url {
-            opts.host = Some(url);
-        }
-        builder = builder.plugin(
-            tauri_plugin_aptabase::Builder::new(&key)
-                .with_options(opts)
-                .build(),
-        );
-    }
+    let builder = apply_aptabase_plugin(builder);
 
     builder
         .invoke_handler(tauri::generate_handler![
@@ -494,8 +601,11 @@ pub fn run() {
             core::server::download_pack_file,
             core::server::install_server_modpack,
             core::server::get_filter_options,
+            core::backend::get_active_backend_url,
             core::server::fetch_client_config,
             core::server::fetch_launcher_announcement,
+            core::server::get_read_announcements,
+            core::server::mark_announcements_read,
             core::server::check_launcher_update,
             core::ping::ping_server,
             // Task commands
@@ -517,6 +627,16 @@ pub fn run() {
             core::background::pick_and_set_launcher_background,
             core::background::update_launcher_background_style,
             core::background::reset_launcher_background,
+            // Screenshot management commands
+            core::screenshots::list_screenshots,
+            core::screenshots::get_screenshot_thumbnail,
+            core::screenshots::set_screenshot_favorite,
+            core::screenshots::rename_screenshot,
+            core::screenshots::delete_screenshots,
+            core::screenshots::copy_screenshot_to_clipboard,
+            core::screenshots::set_screenshot_as_background,
+            core::screenshots::reveal_screenshot,
+            core::screenshots::export_screenshots,
             // Resource naming & translation commands
             core::resource_naming::preview_resource_template,
             core::translation::search_translation_candidates,
@@ -549,6 +669,12 @@ pub fn run() {
             commands::log::read_log_file,
             commands::log::open_log_directory,
             commands::log::export_diagnostic_logs,
+            // Storage & Cleanup Commands
+            core::storage::scan_storage_overview,
+            core::storage::clean_storage_categories,
+            core::storage::delete_storage_item,
+            core::storage::compact_storage_databases,
+            core::storage::open_storage_path,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

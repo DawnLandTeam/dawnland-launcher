@@ -1,0 +1,460 @@
+name: E2E Tests
+
+on:
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  checks: write
+  pull-requests: write
+
+concurrency:
+  group: e2e-main-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e-windows:
+    name: E2E Tests (Windows)
+    runs-on: [ 'self-hosted', 'Windows' ]
+    timeout-minutes: 45
+    env:
+      NODE_OPTIONS: "--use-system-ca"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+
+      - name: Detect docs-only changes
+        id: changes
+        shell: powershell
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          function Add-GitHubOutput {
+            param([string]$Line)
+            [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "$Line`n", $utf8NoBom)
+          }
+
+          if ($env:EVENT_NAME -ne 'pull_request') {
+            Add-GitHubOutput "should_run=true"
+            exit 0
+          }
+
+          $prevErrorAction = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $baseSpec = $null
+          $changedFiles = $null
+
+          if (-not [string]::IsNullOrWhiteSpace($env:BASE_SHA)) {
+            $null = git cat-file -e "$($env:BASE_SHA)^{commit}" 2>$null
+            if ($LASTEXITCODE -eq 0) {
+              $baseSpec = $env:BASE_SHA
+            }
+          }
+
+          if (-not $baseSpec -and -not [string]::IsNullOrWhiteSpace($env:BASE_REF)) {
+            $null = git fetch --no-tags --depth=1 origin "$env:BASE_REF" 2>$null
+            if ($LASTEXITCODE -eq 0) {
+              $baseSpec = 'FETCH_HEAD'
+            }
+          }
+
+          if ($baseSpec) {
+            $changedFiles = git -c core.quotepath=false diff --name-only "$baseSpec...HEAD" 2>$null
+            if ($LASTEXITCODE -ne 0) {
+              $changedFiles = git -c core.quotepath=false diff --name-only "$baseSpec" HEAD 2>$null
+            }
+            if ($LASTEXITCODE -ne 0) {
+              $changedFiles = $null
+            }
+          }
+
+          $ErrorActionPreference = $prevErrorAction
+
+          if (-not $changedFiles) {
+            Write-Host "Could not compute changed files against base commit/ref (or diff empty); running E2E to be safe."
+            Add-GitHubOutput "should_run=true"
+            exit 0
+          }
+
+          $nonDocs = @()
+          foreach ($file in $changedFiles) {
+            $norm = ($file -replace '\\', '/').Trim()
+            if ([string]::IsNullOrWhiteSpace($norm)) { continue }
+            $isDoc = ($norm -like '*.md') -or ($norm -like 'docs/*') -or ($norm -eq 'LICENSE') -or ($norm -eq '.editorconfig')
+            if (-not $isDoc) {
+              $nonDocs += $norm
+            }
+          }
+
+          if ($nonDocs.Count -eq 0) {
+            Write-Host "Docs-only PR detected; skipping E2E build and tests."
+            Add-GitHubOutput "should_run=false"
+          } else {
+            Write-Host "Detected $($nonDocs.Count) non-doc file(s); E2E will run."
+            Add-GitHubOutput "should_run=true"
+          }
+
+      - name: Write skipped summary and PR comment
+        if: steps.changes.outputs.should_run == 'false'
+        shell: powershell
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if (Get-Command node -ErrorAction SilentlyContinue) {
+            node e2e/scripts/generate-ci-report.mjs --skipped --reason "Docs-only change detected"
+          } else {
+            New-Item -ItemType Directory -Force -Path "test-results" | Out-Null
+            $msg = "### ⏭️ E2E Tests Skipped`n`n> **Reason**: Docs-only change detected`n"
+            $msg | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+            "<!-- dawnland-e2e-report -->`n$msg" | Set-Content -Path "test-results/e2e-pr-comment.md" -Encoding UTF8
+          }
+
+      - name: Ensure Rust toolchain is available
+        if: steps.changes.outputs.should_run == 'true'
+        shell: powershell
+        run: |
+          $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+          if (Test-Path $cargoBin) {
+            [System.IO.File]::AppendAllText($env:GITHUB_PATH, "$cargoBin`n", [System.Text.UTF8Encoding]::new($false))
+            $env:Path = "$cargoBin;$env:Path"
+          }
+          cargo --version
+          rustc --version
+
+      - name: Setup pnpm
+        if: steps.changes.outputs.should_run == 'true'
+        uses: pnpm/action-setup@a3252b78c470c02df07e9d59298aecedc3ccdd6d # v3
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        if: steps.changes.outputs.should_run == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: lts/*
+
+      - name: Ensure Java 21 is available
+        if: steps.changes.outputs.should_run == 'true'
+        shell: powershell
+        run: |
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          function Test-Java21Home {
+            param([string]$CandidateHome)
+            if ([string]::IsNullOrWhiteSpace($CandidateHome)) { return $null }
+            $javaExe = Join-Path $CandidateHome "bin\java.exe"
+            if (-not (Test-Path $javaExe)) { return $null }
+            $out = cmd.exe /c "`"$javaExe`" -version 2>&1"
+            if ($LASTEXITCODE -ne 0) { return $null }
+            $text = ($out -join "`n")
+            if ($text -match 'version\s+"21(?:\.|")') {
+              return (Resolve-Path $CandidateHome).Path
+            }
+            return $null
+          }
+
+          $cacheRoot = Join-Path $env:USERPROFILE ".dawnland-e2e-java21"
+          $candidates = New-Object System.Collections.Generic.List[string]
+          if (-not [string]::IsNullOrWhiteSpace($env:JAVA_HOME)) {
+            $candidates.Add($env:JAVA_HOME)
+          }
+          if (Test-Path $cacheRoot) {
+            $candidates.Add($cacheRoot)
+            Get-ChildItem -Path $cacheRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+              $candidates.Add($_.FullName)
+            }
+          }
+
+          $searchRoots = @(
+            "C:\Program Files\Microsoft",
+            "C:\Program Files\Eclipse Adoptium",
+            "C:\Program Files\Java",
+            "C:\Program Files\Zulu",
+            (Join-Path $env:USERPROFILE ".dawnland\runtimes"),
+            (Join-Path $env:LOCALAPPDATA "Programs\Java"),
+            (Join-Path $env:LOCALAPPDATA "Programs\Eclipse Adoptium")
+          )
+          foreach ($root in $searchRoots) {
+            if ($root -and (Test-Path $root)) {
+              Get-ChildItem -Path $root -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                $candidates.Add($_.FullName)
+              }
+            }
+          }
+
+          $whereOutput = cmd.exe /c "where.exe java 2>nul"
+          if ($LASTEXITCODE -eq 0 -and $whereOutput) {
+            foreach ($line in $whereOutput) {
+              $trimmed = $line.Trim()
+              if ($trimmed -and (Test-Path $trimmed)) {
+                $binDir = Split-Path -Parent $trimmed
+                $homeDir = Split-Path -Parent $binDir
+                if ($homeDir) { $candidates.Add($homeDir) }
+              }
+            }
+          }
+
+          $java21Home = $null
+          $seen = @{}
+          foreach ($cand in $candidates) {
+            if (-not $cand -or $seen.ContainsKey($cand)) { continue }
+            $seen[$cand] = $true
+            $found = Test-Java21Home $cand
+            if ($found) {
+              $java21Home = $found
+              Write-Host "Found existing Java 21 at: $java21Home"
+              break
+            }
+          }
+
+          if (-not $java21Home) {
+            $jdkUrl = "https://aka.ms/download-jdk/microsoft-jdk-21-windows-x64.zip"
+            $shaUrl = "https://aka.ms/download-jdk/microsoft-jdk-21-windows-x64.zip.sha256sum.txt"
+            $tmpZip = Join-Path $env:TEMP ("microsoft-jdk-21-" + [guid]::NewGuid().ToString("N") + ".zip")
+            $tmpExtract = Join-Path $env:TEMP ("microsoft-jdk-21-extract-" + [guid]::NewGuid().ToString("N"))
+
+            try {
+              Write-Host "No local Java 21 found. Downloading Microsoft OpenJDK 21 from $jdkUrl ..."
+              & curl.exe -fSL --retry 3 --retry-delay 5 --connect-timeout 30 --max-time 300 -o $tmpZip $jdkUrl
+              if ($LASTEXITCODE -ne 0) {
+                throw "Failed to download Microsoft OpenJDK 21 (curl exit code $LASTEXITCODE)."
+              }
+
+              $expectedRaw = (& curl.exe -fSL --retry 3 --retry-delay 5 --connect-timeout 30 --max-time 60 $shaUrl)
+              if ($LASTEXITCODE -ne 0 -or -not $expectedRaw) {
+                throw "Failed to download Microsoft OpenJDK 21 SHA-256 checksum."
+              }
+              $expectedHash = (($expectedRaw -join " ").Trim() -split '\s+')[0].ToLowerInvariant()
+              if ($expectedHash -notmatch '^[0-9a-f]{64}$') {
+                throw "Invalid SHA-256 checksum received: $expectedHash"
+              }
+
+              $actualHash = (Get-FileHash -Path $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actualHash -ne $expectedHash) {
+                throw "SHA-256 checksum mismatch: expected $expectedHash, got $actualHash"
+              }
+              Write-Host "SHA-256 verified: $actualHash"
+
+              New-Item -ItemType Directory -Force -Path $tmpExtract | Out-Null
+              if (Get-Command tar.exe -ErrorAction SilentlyContinue) {
+                & tar.exe -xf $tmpZip -C $tmpExtract
+                if ($LASTEXITCODE -ne 0) {
+                  throw "tar.exe extraction failed (exit code $LASTEXITCODE)."
+                }
+              } else {
+                Expand-Archive -Path $tmpZip -DestinationPath $tmpExtract -Force
+              }
+
+              $extractedRoot = Get-ChildItem -Path $tmpExtract -Directory | Select-Object -First 1
+              if (-not $extractedRoot) {
+                throw "Extracted JDK archive did not contain a top-level directory."
+              }
+
+              $tmpCache = "$cacheRoot.tmp-" + [guid]::NewGuid().ToString("N")
+              New-Item -ItemType Directory -Force -Path $tmpCache | Out-Null
+              Move-Item -Path $extractedRoot.FullName -Destination (Join-Path $tmpCache $extractedRoot.Name)
+              if (Test-Path $cacheRoot) {
+                Remove-Item -Recurse -Force $cacheRoot
+              }
+              Move-Item -Path $tmpCache -Destination $cacheRoot
+
+              $java21Home = Test-Java21Home (Join-Path $cacheRoot $extractedRoot.Name)
+              if (-not $java21Home) {
+                throw "Extracted archive does not contain a valid Java 21 runtime."
+              }
+              Write-Host "Installed Microsoft OpenJDK 21 to: $java21Home"
+            } finally {
+              if (Test-Path $tmpZip) { Remove-Item -Force -ErrorAction SilentlyContinue $tmpZip }
+              if (Test-Path $tmpExtract) { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpExtract }
+              if ($tmpCache -and (Test-Path $tmpCache)) { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpCache }
+            }
+          }
+
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "JAVA_HOME=$java21Home`n", $utf8NoBom)
+          [System.IO.File]::AppendAllText($env:GITHUB_PATH, "$(Join-Path $java21Home 'bin')`n", $utf8NoBom)
+          Write-Host "Exported JAVA_HOME=$java21Home"
+          $javaExeFinal = Join-Path $java21Home "bin\java.exe"
+          cmd.exe /c "`"$javaExeFinal`" -version 2>&1" | ForEach-Object { Write-Host $_ }
+
+      - name: Configure pnpm store directory
+        if: steps.changes.outputs.should_run == 'true'
+        run: pnpm config set store-dir ~/.pnpm-store
+
+      - name: Install dependencies
+        if: steps.changes.outputs.should_run == 'true'
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright Chromium
+        if: steps.changes.outputs.should_run == 'true'
+        run: pnpm exec playwright install chromium
+
+      - name: Clean stale E2E outputs
+        if: steps.changes.outputs.should_run == 'true'
+        shell: powershell
+        run: |
+          foreach ($dir in @("e2e/.temp", "test-results", "playwright-report")) {
+            if (Test-Path $dir) {
+              Remove-Item -Recurse -Force $dir
+            }
+          }
+          Remove-Item -Force -ErrorAction SilentlyContinue "e2e/tauri-worker-*-last.log"
+
+      - name: Verify Windows interactive desktop session & WebView2
+        if: steps.changes.outputs.should_run == 'true'
+        shell: powershell
+        run: |
+          $sessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+          $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Host "Runner User: $env:USERDOMAIN\$env:USERNAME"
+          Write-Host "Windows SessionId: $sessionId"
+          Write-Host "Runner Elevated (Admin): $isAdmin"
+
+          $wv2Keys = @(
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+            'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+            'HKCU:\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          )
+          $wv2Version = $null
+          foreach ($key in $wv2Keys) {
+            if (Test-Path $key) {
+              $pv = (Get-ItemProperty -Path $key -ErrorAction SilentlyContinue).pv
+              if ($pv) {
+                $wv2Version = $pv
+                break
+              }
+            }
+          }
+          if ($wv2Version) {
+            Write-Host "WebView2 Runtime Version: $wv2Version"
+          } else {
+            Write-Host "::warning::Microsoft Edge WebView2 Runtime was not detected in standard registry paths."
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:JAVA_HOME)) {
+            Write-Host "::error::JAVA_HOME is not set. Java 21 is required for instance launch E2E tests."
+            exit 1
+          }
+          $javaExe = Join-Path $env:JAVA_HOME "bin\java.exe"
+          if (-not (Test-Path $javaExe)) {
+            Write-Host "::error::java.exe not found at $javaExe."
+            exit 1
+          }
+          Write-Host "JAVA_HOME: $env:JAVA_HOME"
+          $javaVersionOutput = cmd.exe /c "`"$javaExe`" -version 2>&1"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::Failed to run '$javaExe -version' (exit code $LASTEXITCODE)."
+            exit 1
+          }
+          $javaVersionOutput | ForEach-Object { Write-Host $_ }
+
+          if ($sessionId -eq 0) {
+            Write-Host "::error::Self-hosted Windows runner is running in Session 0 (Windows Service / non-interactive). WebView2 cannot initialize a GUI window or expose --remote-debugging-port in Session 0. Stop the runner service and run it interactively in an active desktop session (e.g., .\run.cmd)."
+            exit 1
+          }
+
+      - name: Build E2E binary
+        id: build
+        if: steps.changes.outputs.should_run == 'true'
+        run: pnpm run build:e2e
+
+      - name: Run Playwright E2E tests
+        id: e2e
+        if: steps.changes.outputs.should_run == 'true' && steps.build.outcome == 'success'
+        continue-on-error: true
+        run: pnpm run test:e2e
+
+      - name: Generate CI summary and PR comment
+        if: always() && steps.changes.outputs.should_run == 'true'
+        shell: powershell
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          if ($env:BUILD_OUTCOME -ne 'success') {
+            node e2e/scripts/generate-ci-report.mjs --build-failed
+          } else {
+            node e2e/scripts/generate-ci-report.mjs
+          }
+
+      - name: Publish E2E test report to PR Checks
+        if: always() && steps.changes.outputs.should_run == 'true' && hashFiles('test-results/e2e-junit.xml') != ''
+        uses: dorny/test-reporter@v1
+        continue-on-error: true
+        with:
+          name: E2E Test Report (Playwright)
+          path: test-results/e2e-junit.xml
+          reporter: java-junit
+          fail-on-error: false
+
+      - name: Upload E2E report artifacts
+        if: always() && steps.changes.outputs.should_run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-report-pr-${{ github.event.pull_request.number || github.run_id }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            playwright-report/
+            test-results/
+            e2e/tauri-worker-*-last.log
+
+      - name: Create or update PR E2E comment
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const fs = require('fs');
+            const commentPath = 'test-results/e2e-pr-comment.md';
+            if (!fs.existsSync(commentPath)) {
+              core.info('No PR comment file found; skipping comment update.');
+              return;
+            }
+            const marker = '<!-- dawnland-e2e-report -->';
+            const body = fs.readFileSync(commentPath, 'utf8');
+            const issueNumber = context.payload.pull_request?.number;
+            if (!issueNumber) {
+              core.info('No pull_request number in context; skipping comment update.');
+              return;
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              per_page: 100,
+            });
+            const existing = comments.find((c) => typeof c.body === 'string' && c.body.includes(marker));
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+              core.info(`Updated existing E2E comment #${existing.id}.`);
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issueNumber,
+                body,
+              });
+              core.info('Created new E2E comment.');
+            }
+
+      - name: Fail job if build or E2E failed
+        if: steps.changes.outputs.should_run == 'true' && (steps.build.outcome != 'success' || steps.e2e.outcome != 'success')
+        shell: powershell
+        run: |
+          Write-Host "Build outcome: ${{ steps.build.outcome }}"
+          Write-Host "E2E outcome: ${{ steps.e2e.outcome }}"
+          exit 1

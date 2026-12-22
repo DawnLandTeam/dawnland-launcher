@@ -109,4 +109,41 @@ describe('useResourceNaming helpers', () => {
     });
     expect(res.projects[0]?.zhTitle).toBe('机械动力 (Create)');
   });
+
+  it('refreshes naming settings, notifies listeners, and handles translationFirst identical filename', async () => {
+    const {
+      refreshResourceNamingSettings,
+      notifyResourceNamingUpdated,
+      useResourceNaming,
+    } = await import('./useResourceNaming');
+
+    invokeMock.mockResolvedValueOnce({
+      resourceNaming: { filenameMode: 'manual' },
+      experimental: { enableAutoRenameResources: true },
+    });
+    const refreshed = await refreshResourceNamingSettings();
+    expect(refreshed.filenameMode).toBe('manual');
+
+    const { autoRenameEnabled } = useResourceNaming();
+    expect(autoRenameEnabled.value).toBe(true);
+
+    const listener = vi.fn();
+    globalThis.window.addEventListener('dawnland:resource-naming-updated', listener);
+    try {
+      notifyResourceNamingUpdated(undefined, false);
+      expect(autoRenameEnabled.value).toBe(false);
+      expect(listener).toHaveBeenCalledTimes(1);
+    } finally {
+      globalThis.window.removeEventListener('dawnland:resource-naming-updated', listener);
+    }
+
+    const same = formatResourceDisplay(
+      'translationFirst',
+      { filename: 'plain.jar', originalFilename: 'plain.jar' },
+      false,
+    );
+    expect(same.primaryTitle).toBe('plain.jar');
+    expect(same.secondaryDetail).toBe('');
+    expect(same.hasTranslation).toBe(false);
+  });
 });

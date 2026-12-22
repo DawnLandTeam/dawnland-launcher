@@ -1217,9 +1217,15 @@ async fn verify_instance_idle(
             .map_err(|e| DawnlandError::Unknown(format!("Failed to read instance config: {}", e)))?;
         let cfg = serde_json::from_str::<crate::core::launcher::InstanceConfig>(&content)
             .map_err(|e| DawnlandError::Unknown(format!("Malformed instance config: {}", e)))?;
-        if cfg.effective_status().is_busy() {
+        let status = cfg.effective_status();
+        if status.is_busy() {
             return Err(DawnlandError::Unknown(
                 "Instance is currently installing or updating".to_string(),
+            ));
+        }
+        if status.is_install_failed() {
+            return Err(DawnlandError::Unknown(
+                "Cannot modify instance because its installation failed".to_string(),
             ));
         }
     }

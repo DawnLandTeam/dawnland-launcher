@@ -102,4 +102,68 @@ describe('DTooltip', () => {
     expect(tooltip).not.toBeNull();
     expect(tooltip?.querySelector('.custom-content')?.textContent).toBe('Custom slot content');
   });
+
+  it('uses theme-adaptive frosted glass classes and high z-index, and hides on mousedown', async () => {
+    const wrapper = mount(DTooltip, {
+      props: {
+        content: 'Sidebar item',
+        delay: 0
+      },
+      slots: {
+        default: '<button>Nav</button>'
+      },
+      attachTo: document.body
+    });
+
+    const triggerSpan = wrapper.find('span.inline-flex');
+    await triggerSpan.trigger('mouseenter');
+    await vi.advanceTimersByTimeAsync(10);
+    await wrapper.vm.$nextTick();
+
+    const tooltip = document.querySelector('[role="tooltip"]');
+    expect(tooltip).not.toBeNull();
+    expect(tooltip?.className).toContain('z-[100000]');
+    expect(tooltip?.className).toContain('bg-white/95');
+    expect(tooltip?.className).toContain('dark:bg-zinc-900/95');
+    expect(tooltip?.className).toContain('text-neutral-800');
+    expect(tooltip?.className).toContain('dark:text-zinc-100');
+
+    await triggerSpan.trigger('mousedown');
+    await wrapper.vm.$nextTick();
+    expect(document.querySelector('[role="tooltip"]')).toBeNull();
+  });
+
+  it('hides immediately and cancels pending timer when disabled becomes true', async () => {
+    const wrapper = mount(DTooltip, {
+      props: {
+        content: 'Dynamic disabled tooltip',
+        disabled: false,
+        delay: 50
+      },
+      slots: {
+        default: '<button>Action</button>'
+      },
+      attachTo: document.body
+    });
+
+    const triggerSpan = wrapper.find('span.inline-flex');
+    await triggerSpan.trigger('mouseenter');
+    await vi.advanceTimersByTimeAsync(60);
+    await wrapper.vm.$nextTick();
+    expect(document.querySelector('[role="tooltip"]')).not.toBeNull();
+
+    // Turning disabled on while visible should hide immediately
+    await wrapper.setProps({ disabled: true });
+    await wrapper.vm.$nextTick();
+    expect(document.querySelector('[role="tooltip"]')).toBeNull();
+
+    // Re-enable, start pending timer, then disable before delay elapses
+    await wrapper.setProps({ disabled: false });
+    await triggerSpan.trigger('mouseenter');
+    await vi.advanceTimersByTimeAsync(20);
+    await wrapper.setProps({ disabled: true });
+    await vi.advanceTimersByTimeAsync(100);
+    await wrapper.vm.$nextTick();
+    expect(document.querySelector('[role="tooltip"]')).toBeNull();
+  });
 });

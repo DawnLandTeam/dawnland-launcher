@@ -13,15 +13,34 @@ const IDENTIFIER_REGEX = /^[0-9A-Za-z-]+$/;
 const NUMERIC_IDENTIFIER_REGEX = /^(0|[1-9]\d*)$/;
 const ALL_DIGITS_REGEX = /^\d+$/;
 
+function parsePrereleaseParts(preRaw: string | undefined): string[] | null {
+  if (preRaw === undefined) {
+    return [];
+  }
+  const pre = preRaw.split('.');
+  for (const part of pre) {
+    if (!part || !IDENTIFIER_REGEX.test(part)) {
+      return null;
+    }
+    if (ALL_DIGITS_REGEX.test(part) && !NUMERIC_IDENTIFIER_REGEX.test(part)) {
+      return null;
+    }
+  }
+  return pre;
+}
+
+function hasValidBuildMetadata(buildRaw: string | undefined): boolean {
+  if (buildRaw === undefined) {
+    return true;
+  }
+  return buildRaw.split('.').every((part) => Boolean(part) && IDENTIFIER_REGEX.test(part));
+}
+
 function parseLauncherSemver(raw: string): ParsedSemver | null {
   const trimmed = raw.trim();
   const normalized =
     trimmed.startsWith('v') || trimmed.startsWith('V') ? trimmed.slice(1) : trimmed;
-  if (!normalized) {
-    return null;
-  }
-
-  const match = SEMVER_REGEX.exec(normalized);
+  const match = normalized ? SEMVER_REGEX.exec(normalized) : null;
   if (!match) {
     return null;
   }
@@ -33,31 +52,17 @@ function parseLauncherSemver(raw: string): ParsedSemver | null {
     return null;
   }
 
-  const preRaw = match[4];
-  let pre: string[] = [];
-  if (preRaw !== undefined) {
-    pre = preRaw.split('.');
-    for (const part of pre) {
-      if (!part || !IDENTIFIER_REGEX.test(part)) {
-        return null;
-      }
-      if (ALL_DIGITS_REGEX.test(part) && !NUMERIC_IDENTIFIER_REGEX.test(part)) {
-        return null;
-      }
-    }
-  }
-
-  const buildRaw = match[5];
-  if (buildRaw !== undefined) {
-    const buildParts = buildRaw.split('.');
-    for (const part of buildParts) {
-      if (!part || !IDENTIFIER_REGEX.test(part)) {
-        return null;
-      }
-    }
+  const pre = parsePrereleaseParts(match[4]);
+  if (!pre || !hasValidBuildMetadata(match[5])) {
+    return null;
   }
 
   return { major, minor, patch, pre };
+}
+
+function compareNumber(a: number, b: number): number {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
 }
 
 function compareNumericStrings(a: string, b: string): number {
@@ -70,52 +75,48 @@ function compareNumericStrings(a: string, b: string): number {
   return a < b ? -1 : 1;
 }
 
-function compareParsedSemver(a: ParsedSemver, b: ParsedSemver): number {
-  if (a.major !== b.major) {
-    return a.major < b.major ? -1 : 1;
-  }
-  if (a.minor !== b.minor) {
-    return a.minor < b.minor ? -1 : 1;
-  }
-  if (a.patch !== b.patch) {
-    return a.patch < b.patch ? -1 : 1;
-  }
-
-  const aHasPre = a.pre.length > 0;
-  const bHasPre = b.pre.length > 0;
-  if (!aHasPre && !bHasPre) {
+function comparePrereleasePart(partA: string, partB: string): number {
+  if (partA === partB) {
     return 0;
   }
-  if (!aHasPre && bHasPre) {
-    return 1;
+  const aIsNum = ALL_DIGITS_REGEX.test(partA);
+  const bIsNum = ALL_DIGITS_REGEX.test(partB);
+  if (aIsNum && bIsNum) {
+    return compareNumericStrings(partA, partB);
   }
-  if (aHasPre && !bHasPre) {
-    return -1;
+  if (aIsNum !== bIsNum) {
+    return aIsNum ? -1 : 1;
   }
+  return partA < partB ? -1 : 1;
+}
 
-  const len = Math.min(a.pre.length, b.pre.length);
+function comparePrereleaseArrays(preA: string[], preB: string[]): number {
+  const aHasPre = preA.length > 0;
+  const bHasPre = preB.length > 0;
+  if (!aHasPre && !bHasPre) return 0;
+  if (aHasPre !== bHasPre) return aHasPre ? -1 : 1;
+
+  const len = Math.min(preA.length, preB.length);
   for (let i = 0; i < len; i++) {
-    const partA = a.pre[i];
-    const partB = b.pre[i];
-    if (partA === partB) {
-      continue;
+    const cmp = comparePrereleasePart(preA[i], preB[i]);
+    if (cmp !== 0) {
+      return cmp;
     }
-
-    const aIsNum = ALL_DIGITS_REGEX.test(partA);
-    const bIsNum = ALL_DIGITS_REGEX.test(partB);
-    if (aIsNum && bIsNum) {
-      return compareNumericStrings(partA, partB);
-    }
-    if (aIsNum !== bIsNum) {
-      return aIsNum ? -1 : 1;
-    }
-    return partA < partB ? -1 : 1;
   }
+  return compareNumber(preA.length, preB.length);
+}
 
-  if (a.pre.length === b.pre.length) {
-    return 0;
+function compareParsedSemver(a: ParsedSemver, b: ParsedSemver): number {
+  const coreComparisons = [
+    compareNumber(a.major, b.major),
+    compareNumber(a.minor, b.minor),
+    compareNumber(a.patch, b.patch),
+  ];
+  const coreDiff = coreComparisons.find((cmp) => cmp !== 0);
+  if (coreDiff !== undefined) {
+    return coreDiff;
   }
-  return a.pre.length < b.pre.length ? -1 : 1;
+  return comparePrereleaseArrays(a.pre, b.pre);
 }
 
 export function normalizeUpdateChannel(channel: string | null): UpdateChannel {

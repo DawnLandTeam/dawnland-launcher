@@ -8,14 +8,14 @@
  * @param decimals Number of decimal places (default: 1)
  */
 export function formatBytes(bytes: number | undefined | null, decimals = 1): string {
-  if (bytes === undefined || bytes === null || bytes <= 0 || isNaN(bytes)) {
+  if (bytes === undefined || bytes === null || bytes <= 0 || Number.isNaN(bytes)) {
     return '0 B';
   }
   const k = 1024;
-  const dm = decimals < 0 ? 0 : decimals;
+  const dm = Math.max(0, decimals);
   const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
   const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1);
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`;
+  return `${Number.parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`;
 }
 
 /**
@@ -24,12 +24,12 @@ export function formatBytes(bytes: number | undefined | null, decimals = 1): str
  * @param decimals Number of decimal places (default: 1)
  */
 export function formatSpeed(speed: number | undefined | null, decimals = 1): string {
-  if (speed === undefined || speed === null || speed <= 0 || isNaN(speed)) {
+  if (speed === undefined || speed === null || speed <= 0 || Number.isNaN(speed)) {
     return '';
   }
   const k = 1024;
-  const dm = decimals < 0 ? 0 : decimals;
+  const dm = Math.max(0, decimals);
   const sizes = ['B/s', 'KB/s', 'MB/s', 'GB/s'];
   const i = Math.min(Math.floor(Math.log(speed) / Math.log(k)), sizes.length - 1);
-  return `${parseFloat((speed / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`;
+  return `${Number.parseFloat((speed / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`;
 }

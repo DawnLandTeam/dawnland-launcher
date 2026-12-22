@@ -257,9 +257,9 @@ async function handleConfirm() {
 
       <!-- Select Loader Type (Only visible in 'install' mode) -->
       <div v-if="mode === 'install'" class="space-y-2">
-        <label class="text-xs font-semibold text-neutral-700 dark:text-neutral-300">
+        <span class="block text-xs font-semibold text-neutral-700 dark:text-neutral-300">
           {{ t('instances.loaderManagement.selectLoader', 'Select Mod Loader') }}
-        </label>
+        </span>
         <div class="grid grid-cols-3 gap-2">
           <button
             v-for="loader in loaderTypes"
@@ -273,7 +273,7 @@ async function handleConfirm() {
                 : 'border-neutral-200 dark:border-zinc-800 hover:bg-neutral-50 dark:hover:bg-zinc-800/50 text-neutral-700 dark:text-neutral-300',
             ]"
           >
-            <img :src="loader.icon" class="w-6 h-6 object-contain" />
+            <img :src="loader.icon" :alt="loader.name" class="w-6 h-6 object-contain" />
             <span>{{ loader.name }}</span>
           </button>
         </div>
@@ -293,9 +293,9 @@ async function handleConfirm() {
       <!-- Select Loader Version -->
       <div class="space-y-2">
         <div class="flex items-center justify-between">
-          <label class="text-xs font-semibold text-neutral-700 dark:text-neutral-300">
+          <span class="text-xs font-semibold text-neutral-700 dark:text-neutral-300">
             {{ t('instances.loaderManagement.selectVersion', 'Select Version') }}
-          </label>
+          </span>
           <span
             v-if="versionChangeType && versionChangeType !== 'same'"
             class="text-[10px] px-2 py-0.5 rounded-full font-bold uppercase"

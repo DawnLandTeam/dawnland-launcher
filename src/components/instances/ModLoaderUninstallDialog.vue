@@ -141,12 +141,12 @@ async function handleConfirm() {
 
       <!-- Mod Handling Options -->
       <div class="space-y-2">
-        <label class="text-xs font-semibold text-neutral-800 dark:text-neutral-200 flex items-center justify-between">
+        <div class="text-xs font-semibold text-neutral-800 dark:text-neutral-200 flex items-center justify-between">
           <span>{{ t('instances.loaderManagement.modHandlingTitle', 'How to handle existing mod files?') }}</span>
           <span v-if="modsCount > 0" class="text-[11px] font-normal text-muted-foreground">
             {{ modsCount }} mods detected
           </span>
-        </label>
+        </div>
 
         <div class="space-y-2">
           <!-- Option: Disable -->

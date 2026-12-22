@@ -1,3 +1,4 @@
+pub mod backend;
 pub mod background;
 pub mod cache;
 pub mod crash_history;
@@ -32,6 +33,8 @@ pub mod hash;
 pub mod jvm_tuner;
 pub mod resource_naming;
 pub mod resource_rename_ops;
+pub mod screenshots;
 pub mod statistics;
+pub mod storage;
 pub mod drop_install;
 pub mod translation;

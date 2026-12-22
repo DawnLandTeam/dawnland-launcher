@@ -3,6 +3,7 @@ import { mount, flushPromises } from '@vue/test-utils';
 import ResourceTranslationEditModal, {
   type TranslationEditTarget,
 } from './ResourceTranslationEditModal.vue';
+import i18n from '../../i18n';
 import { invoke } from '@tauri-apps/api/core';
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -31,6 +32,7 @@ describe('ResourceTranslationEditModal', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    i18n.global.locale.value = 'en';
   });
 
   function mountModal(open = true, editTarget: TranslationEditTarget | null = target) {
@@ -40,12 +42,9 @@ describe('ResourceTranslationEditModal', () => {
         target: editTarget,
       },
       global: {
+        plugins: [i18n],
         stubs: {
           Teleport: true,
-        },
-        mocks: {
-          $t: (key: string, defaultOrParams?: string | Record<string, unknown>) =>
-            typeof defaultOrParams === 'string' ? defaultOrParams : key,
         },
       },
     });
@@ -77,7 +76,7 @@ describe('ResourceTranslationEditModal', () => {
     await input.setValue('互补光影重制版');
 
     const buttons = wrapper.findAll('button');
-    const saveButton = buttons.find((b) => b.text().includes('保存'));
+    const saveButton = buttons.find((b) => b.text().includes('Save'));
     expect(saveButton).toBeDefined();
     await saveButton!.trigger('click');
     await flushPromises();

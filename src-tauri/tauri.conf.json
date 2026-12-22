@@ -12,6 +12,8 @@
   "app": {
     "windows": [
       {
+        "label": "main",
+        "create": false,
         "title": "Dawnland Launcher",
         "width": 1024,
         "height": 700,
@@ -31,7 +33,13 @@
       "assetProtocol": {
         "enable": true,
         "scope": {
-          "allow": ["**/.mod_cache/**/*", "**/versions/*/icon.*", "$APPDATA/backgrounds/*"],
+          "allow": [
+            "**/.mod_cache/**/*",
+            "**/versions/*/icon.*",
+            "**/versions/*/screenshots/*",
+            "**/.dawnland/cache/screenshot_thumbs/*",
+            "$APPDATA/backgrounds/*"
+          ],
           "requireLiteralLeadingDot": false
         }
       },

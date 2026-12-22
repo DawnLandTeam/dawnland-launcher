@@ -21,15 +21,20 @@
     "ok": "OK",
     "inputRequired": "Please fill in the required field",
     "selectAll": "Select All",
-    "deselectAll": "Deselect All"
+    "deselectAll": "Deselect All",
+    "noMatchingOptions": "No matching options"
   },
   "sidebar": {
     "home": "Home",
     "instances": "Instances",
+    "screenshots": "Screenshots",
     "servers": "Servers",
     "accounts": "Accounts",
     "settings": "Settings",
-    "downloads": "Downloads"
+    "downloads": "Downloads",
+    "taskCenter": "Task Center",
+    "switchToLight": "Switch to Light Mode",
+    "switchToDark": "Switch to Dark Mode"
   },
   "home": {
     "playTime": "{hours}h played",
@@ -85,6 +90,7 @@
     "settings": "Settings",
     "mods": "Mods",
     "resourcepacks": "Resource Packs",
+    "screenshots": "Screenshots",
     "folder": "Folder",
     "folderSizeSkipped": "Directory size calculation is skipped for performance.",
     "searchCustomShaders": "Search custom shaders...",
@@ -92,6 +98,20 @@
     "customModGroup": "Mod Groups",
     "customShaders": "Shaders",
     "customResourcepacks": "Resource Packs",
+    "applyPreset": "Apply Preset",
+    "manageDatapacks": "Datapacks",
+    "worldsSubTab": "Worlds",
+    "datapacksSubTab": "Datapacks",
+    "presetResolve": {
+      "title": "Confirm Preset Application",
+      "desc": "Matched the following resources based on this instance's Minecraft version and loader.",
+      "matched": "Matched ({count})",
+      "unmatched": "No Compatible Version ({count})",
+      "noneMatched": "No resources matched. This preset may not be compatible with the current instance.",
+      "startDownload": "Start Download",
+      "taskAdded": "Preset application task added. Check Task Center for progress.",
+      "applyFailed": "Failed to apply preset: {error}"
+    },
     "rename": "Rename",
     "renameDialog": {
       "title": "Rename Instance",
@@ -147,7 +167,13 @@
       "editTranslationTitle": "Custom Display Name",
       "customZhLabel": "Localized Name / Alias",
       "customZhPlaceholder": "e.g. 机械动力 (Create)",
-      "customZhHint": "User overrides take highest priority and are never overwritten by automatic sync; brackets are stripped when renaming files."
+      "customZhHint": "User overrides take highest priority and are never overwritten by automatic sync; brackets are stripped when renaming files.",
+      "renameCompleted": "Renamed {count} item(s)",
+      "renameCompletedWithFailures": "Renamed {count} item(s), {failed} failed",
+      "missingZhFallback": "No translation found, kept original",
+      "unchanged": "No change needed",
+      "zhNameRequired": "Please enter a localized name",
+      "customZhSaved": "Custom translation saved"
     },
     "downloadMoreMods": "Download More Mods",
     "noLocalMods": "No mods installed for this instance",
@@ -175,18 +201,19 @@
     "deleteConfirm": "Are you sure you want to delete this?",
     "deleteConfirmDesc": "This action cannot be undone. The file will be permanently deleted.",
     "modGroup": "Mod Group",
-    "noCustomResourcepacks": "No global custom resourcepack presets found.",
-    "noCustomShaders": "No global custom shaderpack presets found.",
-    "noCustomMods": "No global custom mod presets found.",
-    "customResourcepacksHint": "You can place your favorite resourcepacks in the global_assets folder to quickly apply them to any instance.",
-    "customShadersHint": "You can place your favorite shaderpacks in the global_assets folder to quickly apply them to any instance.",
-    "customModsHint": "You can place your favorite mod presets in the global_assets folder to quickly apply them to any instance.",
+    "noCustomResourcepacks": "No resource pack presets yet.",
+    "noCustomShaders": "No shader presets yet.",
+    "noCustomMods": "No mod presets yet.",
+    "customResourcepacksHint": "Add resource packs to a preset from the Download Center to auto-match and download compatible versions for any MC version.",
+    "customShadersHint": "Add shaders to a preset from the Download Center to auto-match and download compatible versions for your instance version and loader.",
+    "customModsHint": "Add mods to a preset from the Download Center to auto-match and download compatible versions across different MC versions and mod loaders.",
+    "goToDownloadsForPresets": "Add Presets in Download Center",
     "applying": "Applying...",
     "applyToInstance": "Apply",
     "assetAppliedSuccess": "Resource applied to instance successfully",
-    "presetGroup": "Preset Group",
+    "presetGroup": "Online Preset",
     "singleAsset": "Single File",
-    "presetGroupHint": "Online preset pack",
+    "presetGroupHint": "Online preset · auto-matches version & loader",
     "deleteGlobalAssetConfirmDesc": "This action cannot be undone. The global preset file will be permanently deleted.",
     "editPreset": "Edit Preset",
     "removeFromPreset": "Remove",
@@ -308,6 +335,7 @@
     "cancelling": "Cancelling...",
     "cancellingUpdate": "Cancelling update...",
     "cancellingInstall": "Cancelling installation...",
+    "installFailed": "Installation failed",
     "updating": "Updating...",
     "installing": "Installing...",
     "running": "Running",
@@ -489,7 +517,11 @@
       "noDescription": "No description provided",
       "authAuthlib": "Auth: Authlib",
       "custom": "Custom",
-      "authOffline": "Offline Mode"
+      "authOffline": "Offline Mode",
+      "missingBackendUrl": "Backend URL is not configured; cannot generate share link.",
+      "copyIpFailed": "Failed to copy IP to clipboard. Please check clipboard permissions.",
+      "copyLinkFailed": "Failed to copy link to clipboard. Please check clipboard permissions.",
+      "shareServer": "Share Server"
     },
     "publishError": "Failed to publish server: {error}"
   },
@@ -547,7 +579,14 @@
     "back": "Back",
     "saving": "Saving...",
     "confirmAdd": "Confirm Add",
-    "addAccount": "Add Account"
+    "addAccount": "Add Account",
+    "manageAuthlibServers": "Manage Auth Servers",
+    "authlibServersTitle": "Authlib Authentication Servers",
+    "authlibServerAdded": "Authentication server added",
+    "authlibServerRemoved": "Authentication server removed",
+    "skinClassic": "Steve (Classic)",
+    "skinSlim": "Alex (Slim)",
+    "copyCode": "Copy verification code"
   },
   "errors": {
     "conflictingTask": "Conflicting task is running: {taskName}",
@@ -557,7 +596,9 @@
     "instanceExists": "Instance with name '{instanceName}' already exists",
     "invalidImageFormat": "Unsupported or corrupted image file. Please choose a PNG, JPG, WebP, or GIF image.",
     "imageTooLarge": "The selected image exceeds the 20 MB size limit.",
-    "imageDimensionsTooLarge": "The selected image resolution or animation frame count is too large. Please use a smaller image."
+    "imageDimensionsTooLarge": "The selected image resolution or animation frame count is too large. Please use a smaller image.",
+    "instanceInstallFailed": "This instance failed to install and is incomplete. Please retry the installation in the Task Center or reinstall it.",
+    "microsoftReauthRequired": "Your Microsoft session has expired. Please sign in again."
   },
   "settings": {
     "title": "Settings",
@@ -611,8 +652,188 @@
       "general": "General",
       "appearance": "Appearance",
       "java": "Java",
+      "storage": "Storage & Cleanup",
+      "experimental": "Experimental",
       "logs": "Log Center",
       "about": "About"
+    },
+    "storage": {
+      "tabName": "Storage & Cleanup",
+      "title": "Storage & Cleanup",
+      "subtitle": "Inspect real disk usage across all Dawnland locations (.minecraft, .dawnland, app data, and custom JDK directory) and safely reclaim space.",
+      "rescan": "Rescan",
+      "scanning": "Scanning...",
+      "scanProgress": "Scanning {stage} ({progress}/{total})",
+      "scanFailed": "Failed to scan storage usage",
+      "lastScanned": "Last scanned",
+      "totalPhysical": "Physical Usage (Deduplicated)",
+      "totalLogical": "Logical Size",
+      "hardlinkSaved": "Saved by Hard Links",
+      "hardlinkSavedTip": "Files shared between the global mod cache pool and multiple instances only occupy disk space once.",
+      "reclaimableTotal": "Safely Reclaimable",
+      "diskSpaceTitle": "Disk Space",
+      "diskFree": "Free",
+      "diskUsed": "Used",
+      "diskTotal": "Total",
+      "primaryVolume": "Primary Volume",
+      "volumeRoles": {
+        "minecraft": "Game Dir",
+        "dawnland": "Launcher Data",
+        "app_data": "Background Data",
+        "custom_jdk": "Custom JDK"
+      },
+      "tiers": {
+        "safe": "Safe Cleanup",
+        "optional": "Delete Individually",
+        "protected": "Protected Core Data"
+      },
+      "categories": {
+        "instances": "Game Instances",
+        "shared_game_files": "Shared Assets & Libraries",
+        "mod_pool": "Global Mod Cache Pool",
+        "ai_models": "Local AI Models",
+        "ai_engine": "Local AI Engine",
+        "portable_jdks": "Portable JDKs",
+        "caches": "Caches & Thumbnails",
+        "temp_files": "Temporary Files",
+        "logs_and_crashes": "Logs & Crash Reports",
+        "instance_natives": "Instance Natives",
+        "databases_and_configs": "Databases & Configs",
+        "global_assets": "Global Asset Presets"
+      },
+      "cleanable": {
+        "title": "One-Click Safe Cleanup",
+        "desc": "Only regenerable or unreferenced files are removed. Saves, mods, configs, and today's active log are never touched.",
+        "selectAll": "Select All",
+        "clearSelection": "Clear Selection",
+        "selectedSummary": "{count} selected · estimated {size} reclaimable",
+        "cleanButton": "Clean Selected",
+        "cleaning": "Cleaning...",
+        "cleanSuccess": "Safely freed {freed} ({count} files/entries removed)",
+        "cleanSkipped": "Skipped {skipped} item(s) due to running games or active tasks",
+        "noSelection": "Please select at least one category to clean",
+        "pool_orphans": "Orphan Mod Pool Objects",
+        "shared_assets_libraries": "Unreferenced Assets & Libraries",
+        "temp_files": "Temporary Download & Extract Files",
+        "caches": "Caches, Thumbnails & Stale Backgrounds",
+        "logs_and_crashes": "Historical Logs & Crash Reports",
+        "instance_natives": "Instance Natives"
+      },
+      "cleanableDesc": {
+        "pool_orphans": "Remove objects in .dawnland/pools/objects with link count 1 and no instance references.",
+        "shared_assets_libraries": "Remove unreferenced files in .minecraft/assets and libraries.",
+        "temp_files": "Clear leftover download and extraction staging files in .dawnland/temp.",
+        "caches": "Clear version caches, mod icon cache, screenshot thumbnails, and unused background images.",
+        "logs_and_crashes": "Clear older launcher logs (keeps today's active log), instance logs, crash reports, and idle AI engine logs.",
+        "instance_natives": "Remove extracted native library folders for stopped instances; they are rebuilt on launch."
+      },
+      "skipReasons": {
+        "active_task": "Skipped due to active download or install task",
+        "instance_running": "Skipped because the instance is running",
+        "ai_engine_busy": "Skipped because the local AI engine is busy",
+        "background_config_unreadable": "Background config could not be read or parsed; skipped to protect active background",
+        "internal_error": "Internal error during cleanup"
+      },
+      "breakdown": {
+        "title": "Storage Breakdown",
+        "openFolder": "Open Folder",
+        "openFolderFailed": "Failed to open folder",
+        "filesCount": "{count} files",
+        "empty": "No data available",
+        "noItems": "No items found"
+      },
+      "instances": {
+        "title": "Game Instances",
+        "logical": "Logical",
+        "exclusive": "Exclusive Reclaimable",
+        "shared": "Shared Hard Links",
+        "cleanable": "Cleanable Logs/Natives",
+        "running": "Running",
+        "empty": "No game instances found"
+      },
+      "ai": {
+        "title": "Local AI Models & Engine",
+        "modelsTitle": "Downloaded GGUF Models",
+        "engineTitle": "llama.cpp Inference Engine",
+        "engineInstalled": "Installed",
+        "engineNotInstalled": "Not Installed",
+        "engineBusy": "Busy",
+        "engineLog": "Engine Log",
+        "deleteModel": "Delete Model",
+        "deleteEngine": "Delete Engine",
+        "deleteConfirmTitle": "Confirm Local AI Removal",
+        "deleteModelConfirmDesc": "Delete model {name}? You will need to download it again to use local crash analysis.",
+        "deleteEngineConfirmDesc": "Delete the local llama.cpp engine? Your GGUF model files will remain intact.",
+        "emptyModels": "No local AI models found"
+      },
+      "jdks": {
+        "title": "Portable JDKs",
+        "sourceDefault": "Default Dir",
+        "sourceCustom": "Custom Dir",
+        "inUse": "In Use",
+        "deleteJdk": "Delete",
+        "deleteConfirmTitle": "Confirm Portable JDK Removal",
+        "deleteConfirmDesc": "Delete {name}? System-installed Java runtimes will not be affected.",
+        "empty": "No portable JDK directories found"
+      },
+      "databases": {
+        "title": "Databases & Config Files",
+        "configsLabel": "Configs & Metadata",
+        "walShmLabel": "WAL/SHM",
+        "clearFinishedTasks": "Also clear completed/failed/cancelled task history",
+        "compactButton": "Compact Databases (VACUUM)",
+        "compacting": "Compacting...",
+        "compactSuccess": "Compacted: {before} → {after} (freed {freed})",
+        "compactPartial": "Compacted {count} database(s) (freed {freed}); some could not be compacted",
+        "dbNames": {
+          "tasks": "Task History DB",
+          "crash_history": "Crash History DB",
+          "statistics": "Playtime Statistics DB",
+          "screenshots": "Screenshots Metadata DB",
+          "translations": "Mod Translations DB"
+        }
+      },
+      "cacheDetails": {
+        "modCache": "Mod Cache",
+        "versionCache": "Version Cache",
+        "screenshotThumbs": "Screenshot Thumbs",
+        "staleBackgrounds": "Stale Backgrounds",
+        "activeBackground": "Active Background",
+        "launcherLogs": "Launcher Logs",
+        "instanceLogs": "Instance Logs",
+        "instanceCrashes": "Crash Reports",
+        "instanceNatives": "Natives"
+      },
+      "policy": {
+        "title": "Mod Cache Pool & Auto-GC Policy",
+        "desc": "Configure whether new downloads use the global hard-link cache pool and when unreferenced files are automatically reclaimed."
+      },
+      "delete": {
+        "confirm": "Delete",
+        "cancel": "Cancel",
+        "success": "Deleted {name}, freed {freed}",
+        "failed": "Delete Failed",
+        "busyAi": "The local AI engine is currently running or busy. Please try again later.",
+        "jdkInUse": "This portable JDK is currently used by a running instance. Close the game first."
+      },
+      "stages": {
+        "instances": "game instances",
+        "shared_game_files": "shared assets & libraries",
+        "mod_pool": "global mod cache pool",
+        "caches_and_logs": "caches, logs & backgrounds",
+        "ai_and_java": "local AI & portable JDKs",
+        "databases_and_configs": "databases & configs"
+      }
+    },
+    "experimental": {
+      "bannerTitle": "Experimental Features Notice",
+      "bannerDesc": "These features are either still maturing or modify files directly and are disabled by default. Turning a switch off disables its runtime behavior while preserving your saved configs and local model files.",
+      "embeddedLlmTitle": "Local Embedded AI Engine & Model Hub",
+      "embeddedLlmDesc": "Unlocks the built-in llama-server engine and local GGUF model downloads inside AI Settings for offline crash analysis (requires significant RAM/GPU).",
+      "goToAiLocal": "Configure Local Models in AI Settings",
+      "autoRenameTitle": "Disk Resource Auto-Rename & Naming Templates",
+      "autoRenameDesc": "Automatically renames newly downloaded or organized resource files on disk using custom naming rules. When disabled, UI localization still works without altering original filenames.",
+      "goToAiSettings": "Go to AI Settings"
     },
     "appearance": {
       "backgroundTitle": "Custom Launcher Background",
@@ -712,7 +933,11 @@
       "concurrentDownloadsTitle": "Max Concurrent Downloads",
       "concurrentDownloadsDesc": "Maximum number of simultaneous download tasks allowed",
       "telemetryTitle": "Telemetry Data Collection",
-      "telemetryDesc": "Allow collection of anonymous usage data to help us improve the launcher experience"
+      "telemetryDesc": "Allow collection of anonymous usage data to help us improve the launcher experience",
+      "translationDisplayTitle": "Chinese Translation Display",
+      "translationDisplayDesc": "Show community Chinese translations and support Chinese search in Download Center and local resource lists without renaming files on disk.",
+      "advancedTitle": "Advanced Settings",
+      "advancedDesc": "Concurrent downloads, Smart JVM Tuning, cache retention policies, and list display style"
     },
     "java": {
       "title": "Java Management",
@@ -775,7 +1000,8 @@
       "recommendedForSystem": "Recommended",
       "memoryTight": "RAM Tight",
       "memoryInsufficient": "Insufficient RAM",
-      "minRamRequired": "Requires at least"
+      "minRamRequired": "Requires at least",
+      "embeddedHint": "Want offline local LLM inference? Enable it under Experimental settings."
     },
     "authlib": {
       "tab": "Authlib",
@@ -873,6 +1099,8 @@
     "finish": "Finish",
     "cancelFailed": "Failed to cancel installation. Please try again.",
     "missingOnlineUrl": "Missing online modpack download URL",
+    "cancelInstall": "Cancel installation",
+    "changeVersion": "Change version",
     "missingZipPath": "Missing modpack archive file",
     "emptyInstanceName": "Please enter an instance name",
     "updateButton": "Update Modpack",
@@ -927,6 +1155,8 @@
     "selectModVersion": "Please select a file version to download",
     "mcVersion": "MC Version",
     "fetchingVersions": "Fetching version list...",
+    "queryRestrictedTitle": "Filter Restricted",
+    "queryRestrictedDesc": "Select at least one mod loader when filtering by Minecraft version.",
     "modFileVersion": "File Version",
     "checkingDependencies": "Checking dependencies...",
     "detectedDependencies": "Detected Dependencies",
@@ -993,7 +1223,13 @@
       "retry": "Retry",
       "analyzing": "AI is analyzing deeply...",
       "analyze": "One-click AI Smart Analysis",
-      "noLogContext": "No crash log found for analysis."
+      "noLogContext": "No crash log found for analysis.",
+      "notConfiguredTitle": "AI Remote API Not Configured",
+      "notConfiguredDesc": "Remote API is the default diagnostic provider. Configure your Base URL or API key in AI Settings first.",
+      "goToAiSettings": "Configure AI",
+      "engineDownloading": "Downloading... ({pct}%)",
+      "engineDownloadError": "Engine download error: {error}",
+      "engineDownloadFailed": "Engine download failed: {error}"
     },
     "actions": {
       "searchMod": "Search Mod: {mod}",
@@ -1031,7 +1267,9 @@
   "titlebar": {
     "minimize": "Minimize",
     "maximize": "Maximize",
-    "close": "Close"
+    "close": "Close",
+    "announcements": "Announcements",
+    "notifications": "Notifications"
   },
   "modpacks": {
     "searchPlaceholder": "Search modpack name...",
@@ -1050,6 +1288,8 @@
     "noVersions": "No versions available for this modpack"
   },
   "task": {
+    "clearHistory": "Clear History",
+    "noHistory": "No task history",
     "goToPage": "Go to Task Page",
     "viewTask": "View Page",
     "actions": {
@@ -1318,5 +1558,93 @@
     "modpackConfirm": "Install Now",
     "serverConfirm": "Join Now",
     "authlibConfirm": "Add Server"
+  },
+  "announcements": {
+    "title": "Announcements",
+    "refresh": "Refresh Announcements",
+    "empty": "No announcements",
+    "loadFailed": "Failed to load announcements. Please try again."
+  },
+  "notifications": {
+    "title": "Notifications",
+    "clearRead": "Clear read notifications",
+    "empty": "No notifications"
+  },
+  "screenshots": {
+    "pageTitle": "Screenshots",
+    "pageSubtitle": "Browse, organize, favorite, and export your Minecraft moments by instance",
+    "allInstances": "All Instances",
+    "countSuffix": "{count}",
+    "searchInstancePlaceholder": "Filter instances...",
+    "searchGlobalPlaceholder": "Search screenshots by filename or instance...",
+    "searchInstanceFilesPlaceholder": "Search screenshots by filename...",
+    "favorites": "Favorites",
+    "favoritesOnly": "Favorites only",
+    "favorite": "Favorite",
+    "unfavorite": "Unfavorite",
+    "multiSelect": "Batch Select",
+    "selectMode": "Select",
+    "selectItem": "Select screenshot",
+    "selectedCount": "{count} selected",
+    "exportSelected": "Export Selected",
+    "exportSingle": "Save As",
+    "exportDialogTitle": "Select Export Destination Folder",
+    "openFolder": "Open Screenshots Folder",
+    "refresh": "Refresh",
+    "copyToClipboard": "Copy Image",
+    "setAsBackground": "Set as Background",
+    "rename": "Rename",
+    "revealInFolder": "Reveal in Folder",
+    "moveToTrash": "Move to Trash",
+    "imageUnavailable": "Preview unavailable",
+    "emptyTitle": "No Screenshots Yet",
+    "emptyHint": "Press F2 in Minecraft to capture a screenshot",
+    "noMatching": "No Matching Screenshots",
+    "noMatchingHint": "Try adjusting the instance filter, favorites toggle, or search query",
+    "clearFilters": "Reset Filters",
+    "loadFailed": "Failed to load screenshots: {error}",
+    "favoriteFailed": "Failed to update favorite status: {error}",
+    "copySuccess": "Screenshot copied to clipboard",
+    "copyFailed": "Failed to copy screenshot: {error}",
+    "setBackgroundSuccess": "Screenshot set as launcher background",
+    "setBackgroundFailed": "Failed to set screenshot as background: {error}",
+    "revealFailed": "Failed to reveal screenshot: {error}",
+    "openFolderFailed": "Failed to open screenshots folder: {error}",
+    "renameSuccess": "Screenshot renamed successfully",
+    "deleteSuccess": "Moved {count} screenshot(s) to Trash",
+    "deleteFailed": "Failed to move screenshot(s) to Trash: {error}",
+    "deletePartialError": "Moved {deleted} to Trash, {failed} failed: {error}",
+    "exportSuccess": "Exported {count} screenshot(s)",
+    "exportFailed": "Failed to export screenshots: {error}",
+    "exportPartialError": "Exported {exported}, {failed} failed",
+    "deleteConfirmTitle": "Move this screenshot to Trash?",
+    "deleteConfirmDesc": "The screenshot will be moved to your system Recycle Bin / Trash and can be restored from there.",
+    "deleteConfirmBatchTitle": "Move {count} screenshots to Trash?",
+    "deleteConfirmBatchDesc": "The selected screenshots will be moved to your system Recycle Bin / Trash and can be restored from there.",
+    "sort": {
+      "newest": "Newest First",
+      "oldest": "Oldest First",
+      "name": "Filename",
+      "size": "File Size"
+    },
+    "meta": {
+      "resolution": "Resolution",
+      "size": "Size",
+      "takenAt": "Captured"
+    },
+    "lightbox": {
+      "zoomIn": "Zoom In (+)",
+      "zoomOut": "Zoom Out (-)",
+      "resetZoom": "Reset Zoom (0)",
+      "prev": "Previous (←)",
+      "next": "Next (→)"
+    },
+    "renameDialog": {
+      "title": "Rename Screenshot",
+      "description": "Enter a new screenshot name (the original extension is preserved).",
+      "placeholder": "Enter screenshot name",
+      "emptyError": "Screenshot name cannot be empty",
+      "invalidCharsError": "Name contains unsupported characters (\\ / : * ? \" < > |)"
+    }
   }
 }

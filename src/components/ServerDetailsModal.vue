@@ -12,6 +12,7 @@ const emit = defineEmits(['update:open']);
 import { useI18n } from 'vue-i18n';
 import { toast } from '../composables/useToast';
 import { createLogger } from '../utils/logger';
+import { resolveActiveBackendUrl } from '../utils/backend';
 const logger = createLogger('ServerDetailsModal');
 const { t } = useI18n();
 
@@ -33,14 +34,19 @@ const copyIp = async () => {
     }, 2000);
   } catch (err) {
     logger.error("Failed to write to clipboard:", err);
-    toast.error('无法复制 IP 到剪贴板，请检查浏览器权限。');
+    toast.error(t('servers.details.copyIpFailed'));
   }
 };
 
 const shareServer = async () => {
   if (!props.server?.id) return;
+  const backendUrl = await resolveActiveBackendUrl();
+  if (!backendUrl) {
+    logger.error('Cannot share server: VITE_WEB_BACKEND_URL is not configured.');
+    toast.error(t('servers.details.missingBackendUrl'));
+    return;
+  }
   const rawLink = `dlml://server/view?id=${encodeURIComponent(props.server.id)}`;
-  const backendUrl = import.meta.env.VITE_WEB_BACKEND_URL || 'https://api.dawnland.cn';
   const b64 = btoa(unescape(encodeURIComponent(rawLink)));
   const link = `${backendUrl}/link?b64=${b64}`;
   
@@ -52,7 +58,7 @@ const shareServer = async () => {
     }, 2000);
   } catch (err) {
     logger.error("Failed to write to clipboard:", err);
-    toast.error('无法复制链接到剪贴板，请检查浏览器权限。');
+    toast.error(t('servers.details.copyLinkFailed'));
   }
 };
 
@@ -91,14 +97,14 @@ const renderedDescription = computed(() => {
                   MC {{ server?.version }}
                 </span>
                 <span class="inline-flex items-center rounded-full bg-neutral-100 px-2 py-0.5 text-xs font-semibold text-neutral-800 dark:bg-zinc-800 dark:text-neutral-300">
-                  {{ server?.serverType === 'vanilla' ? t('servers.details.vanilla') : server?.serverType === 'modded' ? t('servers.details.modded') : t('servers.details.custom', '自定义 (Custom)') }}
+                  {{ server?.serverType === 'vanilla' ? t('servers.details.vanilla') : server?.serverType === 'modded' ? t('servers.details.modded') : t('servers.details.custom') }}
                 </span>
 
               </div>
             </div>
           </div>
           <div class="flex items-center gap-2">
-            <button @click="shareServer" class="p-2 text-neutral-500 hover:text-primary dark:text-neutral-400 dark:hover:text-primary transition-colors rounded-lg hover:bg-neutral-200 dark:hover:bg-zinc-800" title="分享此服务器 (Share Server)">
+            <button @click="shareServer" class="p-2 text-neutral-500 hover:text-primary dark:text-neutral-400 dark:hover:text-primary transition-colors rounded-lg hover:bg-neutral-200 dark:hover:bg-zinc-800" :title="t('servers.details.shareServer')">
               <Check v-if="copiedShareLink" class="w-6 h-6 text-green-500" />
               <Share2 v-else class="w-6 h-6" />
             </button>
@@ -137,7 +143,7 @@ const renderedDescription = computed(() => {
               <p class="text-sm font-medium text-neutral-500 dark:text-neutral-400 mb-1">{{ t('servers.details.auth') }}</p>
               <div class="text-neutral-900 dark:text-white font-medium truncate" :title="server?.motd">{{ server?.motd || '-' }}</div>
               <div class="text-xs text-neutral-500 dark:text-neutral-400 mt-1">
-                {{ server?.authType === 'microsoft' ? t('servers.details.authMicrosoft') : server?.authType === 'offline' ? t('servers.details.authOffline', '验证方式: 离线 (Offline)') : t('servers.details.authAuthlib') }}
+                {{ server?.authType === 'microsoft' ? t('servers.details.authMicrosoft') : server?.authType === 'offline' ? t('servers.details.authOffline') : t('servers.details.authAuthlib') }}
               </div>
             </div>
           </div>

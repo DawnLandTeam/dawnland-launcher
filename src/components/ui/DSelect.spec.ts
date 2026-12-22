@@ -183,22 +183,21 @@ describe('DSelect', () => {
       props: { options },
     });
 
-    const originalInnerHeight = window.innerHeight;
-    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 600 });
+    const originalInnerHeight = globalThis.innerHeight;
+    Object.defineProperty(globalThis, 'innerHeight', { configurable: true, value: 600 });
 
     const triggerButton = wrapper.find('button').element as HTMLButtonElement;
-    triggerButton.getBoundingClientRect = () =>
-      ({
-        top: 520,
-        bottom: 560,
-        left: 100,
-        right: 340,
-        width: 240,
-        height: 40,
-        x: 100,
-        y: 520,
-        toJSON: () => ({}),
-      }) as DOMRect;
+    triggerButton.getBoundingClientRect = () => ({
+      top: 520,
+      bottom: 560,
+      left: 100,
+      right: 340,
+      width: 240,
+      height: 40,
+      x: 100,
+      y: 520,
+      toJSON: () => ({}),
+    });
 
     try {
       await wrapper.find('button').trigger('click');
@@ -209,7 +208,7 @@ describe('DSelect', () => {
       expect(dropdown?.style.bottom).toBe('84px');
       expect(dropdown?.style.width).toBe('240px');
     } finally {
-      Object.defineProperty(window, 'innerHeight', {
+      Object.defineProperty(globalThis, 'innerHeight', {
         configurable: true,
         value: originalInnerHeight,
       });
