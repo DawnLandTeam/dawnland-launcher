@@ -55,7 +55,7 @@ test.describe.serial('Shell, Home, Announcement, Notification & Task Centers (E2
     const htmlEl = page.locator('html');
     const wasDark = await htmlEl.evaluate((el) => el.classList.contains('dark'));
     const themeBtn = page.locator(
-      'aside button[aria-label*="深色"], aside button[aria-label*="浅色"], aside button[aria-label*="Dark"], aside button[aria-label*="Light"]',
+      'aside button[aria-label*="暗色"], aside button[aria-label*="亮色"], aside button[aria-label*="深色"], aside button[aria-label*="浅色"], aside button[aria-label*="Dark"], aside button[aria-label*="Light"]',
     ).first();
     await expect(themeBtn).toBeVisible({ timeout: 5000 });
     await themeBtn.click();
