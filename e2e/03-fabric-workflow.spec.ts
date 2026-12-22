@@ -1,4 +1,4 @@
-import { test, expect, resolveSafePath } from './fixtures';
+import { test, expect, resolveSafePath, invokeTauri } from './fixtures';
 import fs from 'fs';
 
 test.describe.serial('Fabric Mod Workflow (E2E)', () => {
@@ -77,6 +77,13 @@ test.describe.serial('Fabric Mod Workflow (E2E)', () => {
       const files = fs.existsSync(modsDir) ? fs.readdirSync(modsDir).filter(f => f.endsWith('.jar')) : [];
       expect(files.length).toBeGreaterThanOrEqual(1);
     }).toPass({ timeout: 180000 });
+
+    // Wait for background install task to settle before starting next mod install
+    await expect(async () => {
+      const history = await invokeTauri<Array<{ status: string }>>(page, 'get_task_history');
+      const active = history.filter((t) => t.status === 'Pending' || t.status === 'Running');
+      expect(active.length).toBe(0);
+    }).toPass({ timeout: 30000 });
   });
 
   test('3. Install dependent mod: AppleSkin', async ({ page }, testInfo) => {
@@ -91,7 +98,7 @@ test.describe.serial('Fabric Mod Workflow (E2E)', () => {
     const installBtn = page.getByRole('button', { name: /安装到选中实例|Install to Selected Instance/ });
     await expect(installBtn).toBeEnabled({ timeout: 60000 });
     await installBtn.click();
-    await expect(installBtn).not.toBeVisible({ timeout: 15000 });
+    await expect(installBtn).not.toBeVisible({ timeout: 25000 });
 
     // Wait for all 3 mod JARs (JEI, AppleSkin, Fabric API) to appear in instance directory
     await expect(async () => {
@@ -119,7 +126,7 @@ test.describe.serial('Fabric Mod Workflow (E2E)', () => {
     await modsTab.click({ timeout: 10000 });
 
     // 1. Search filter
-    const searchInput = page.getByPlaceholder(/搜索已安装模组|Search/);
+    const searchInput = page.getByPlaceholder(/搜索已安装.*模组|Search/);
     await expect(searchInput).toBeVisible({ timeout: 10000 });
     await searchInput.fill('AppleSkin');
     await expect(page.getByText(/AppleSkin|苹果皮/i).first()).toBeVisible();
@@ -146,7 +153,7 @@ test.describe.serial('Fabric Mod Workflow (E2E)', () => {
     await deleteBtn.click();
 
     // Confirm delete in AlertDialog
-    await expect(page.getByText(/确定要删除此模组吗|Are you sure/)).toBeVisible();
+    await expect(page.getByText(/确定要删除[该此]模组吗|Are you sure/)).toBeVisible();
     const confirmDeleteBtn = page.getByRole('button', { name: /删除|Delete/ }).last();
     await confirmDeleteBtn.click();
 

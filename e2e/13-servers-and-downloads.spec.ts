@@ -91,7 +91,7 @@ test.describe.serial('Servers Lobby & Downloads Center All Tabs (E2E)', () => {
     await page.locator('a[href="/downloads"]').first().click({ timeout: 10000 });
 
     const tabLabels = [
-      /游戏版本|Instances|Game Versions/,
+      /实例|游戏版本|Instances|Game Versions/,
       /整合包|Modpacks/,
       /模组|Mods/,
       /资源包|Resource\s*Packs/i,
