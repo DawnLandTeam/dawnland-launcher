@@ -143,8 +143,8 @@ test.describe.serial('Instance Launch, Prelaunch Warnings & Crash Capture (E2E)'
     await expect(page.getByRole('heading', { name: /游戏输出|Game Output/ })).toBeVisible({ timeout: 15000 });
 
     // Verify process logs from our compiled Main class
-    await expect(page.getByText('Backend library: LWJGL 3.3.3')).toBeVisible({ timeout: 15000 });
-    await expect(page.getByText('Setting user: LaunchTester')).toBeVisible({ timeout: 15000 });
+    await expect(page.getByText('Backend library: LWJGL 3.3.3').first()).toBeVisible({ timeout: 15000 });
+    await expect(page.getByText('Setting user: LaunchTester').first()).toBeVisible({ timeout: 15000 });
 
     // Close the game log window overlay
     const closeLogBtn = page.locator('div:has(> h3:has-text("游戏输出"), > h3:has-text("Game Output")) button').first();
@@ -208,8 +208,8 @@ test.describe.serial('Instance Launch, Prelaunch Warnings & Crash Capture (E2E)'
     await playBtn.click();
 
     // Verify Crash Report Modal pops up
-    await expect(page.getByText(/游戏崩溃|游戏已崩溃|Game Crashed/)).toBeVisible({ timeout: 20000 });
-    await expect(page.getByText(/Fatal: E2E simulated game crash triggered|E2E simulated game crash triggered/)).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('heading', { name: /游戏崩溃|游戏已崩溃|Game Crashed/ }).first()).toBeVisible({ timeout: 20000 });
+    await expect(page.getByText(/Fatal: E2E simulated game crash triggered|E2E simulated game crash triggered/).first()).toBeVisible({ timeout: 10000 });
 
     // Close crash report modal specifically
     const closeCrashBtn = page.locator('div:has(h3:has-text("游戏崩溃"), h3:has-text("游戏已崩溃"), h3:has-text("Game Crashed")) button').first();

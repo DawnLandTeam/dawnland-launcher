@@ -145,6 +145,12 @@ jobs:
         with:
           node-version: lts/*
 
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
       - name: Ensure pnpm store dir
         run: pnpm config set store-dir ~/.pnpm-store
 
@@ -209,6 +215,27 @@ jobs:
           } else {
             Write-Host "::warning::Microsoft Edge WebView2 Runtime was not detected in standard registry paths."
           }
+
+          if ([string]::IsNullOrWhiteSpace($env:JAVA_HOME)) {
+            Write-Host "::error::JAVA_HOME is not set. Java 21 is required for instance launch E2E tests."
+            exit 1
+          }
+          $javaExe = Join-Path $env:JAVA_HOME "bin\java.exe"
+          if (-not (Test-Path $javaExe)) {
+            Write-Host "::error::java.exe not found at $javaExe."
+            exit 1
+          }
+          Write-Host "JAVA_HOME: $env:JAVA_HOME"
+          $prevErrorAction = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $javaVersionOutput = & $javaExe -version 2>&1
+          $javaExitCode = $LASTEXITCODE
+          $ErrorActionPreference = $prevErrorAction
+          if ($javaExitCode -ne 0) {
+            Write-Host "::error::Failed to run '$javaExe -version' (exit code $javaExitCode)."
+            exit 1
+          }
+          $javaVersionOutput | ForEach-Object { Write-Host $_ }
 
           if ($sessionId -eq 0) {
             Write-Host "::error::Self-hosted Windows runner is running in Session 0 (Windows Service / non-interactive). WebView2 cannot initialize a GUI window or expose --remote-debugging-port in Session 0. Stop the runner service and run it interactively in an active desktop session (e.g., .\run.cmd)."
